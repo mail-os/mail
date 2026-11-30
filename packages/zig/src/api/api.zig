@@ -129,6 +129,8 @@ pub const APIServer = struct {
                 try self.serveAdminPage(stream);
             } else if (std.mem.startsWith(u8, path, "/api/queue")) {
                 try self.handleGetQueue(stream);
+            } else if (std.mem.startsWith(u8, path, "/api/v1/messages/")) {
+                try self.handleGetTransactionalMessage(stream, path, request);
             } else if (std.mem.startsWith(u8, path, "/api/filters")) {
                 try self.handleGetFilters(stream);
             } else if (std.mem.startsWith(u8, path, "/api/search")) {
@@ -157,6 +159,12 @@ pub const APIServer = struct {
                 try self.send404(stream);
             }
         } else if (std.mem.eql(u8, method, "POST")) {
+            // Transactional send API (Bearer API key auth, no CSRF)
+            if (std.mem.eql(u8, path, "/api/v1/send")) {
+                try self.handleTransactionalSend(stream, request);
+                return;
+            }
+
             // GraphQL endpoint doesn't require CSRF (uses its own auth)
             if (std.mem.eql(u8, path, "/api/graphql") or std.mem.eql(u8, path, "/graphql")) {
                 try self.handleGraphQL(stream, request);
@@ -1661,6 +1669,154 @@ pub const APIServer = struct {
         defer self.allocator.free(response);
 
         _ = try stream.write(response);
+    }
+
+    fn extractBearerToken(request: []const u8) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, request, "\r\n");
+        _ = lines.next();
+        while (lines.next()) |line| {
+            if (line.len == 0) break;
+            if (line.len > 21 and std.ascii.eqlIgnoreCase(line[0..21], "authorization: bearer")) {
+                const token = std.mem.trim(u8, line[21..], " \t");
+                if (token.len > 0) return token;
+            }
+        }
+        return null;
+    }
+
+    fn authorizeTransactional(request: []const u8) bool {
+        const expected = std.posix.getenv("MAIL_API_KEY") orelse std.posix.getenv("STACKS_MAIL_API_KEY") orelse return true;
+        if (expected.len == 0) return true;
+        const provided = extractBearerToken(request) orelse return false;
+        if (provided.len != expected.len) return false;
+        return std.crypto.timing_safe.eql(u8, provided, expected);
+    }
+
+    fn isSafeHeaderValue(value: []const u8) bool {
+        for (value) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return false;
+        }
+        return value.len > 0;
+    }
+
+    fn handleTransactionalSend(self: *APIServer, stream: std.net.Stream, request: []const u8) !void {
+        if (!authorizeTransactional(request)) {
+            return self.sendError(stream, 401, "Invalid or missing bearer API key");
+        }
+
+        const body_start = std.mem.indexOf(u8, request, "\r\n\r\n") orelse {
+            return self.sendError(stream, 400, "No request body found");
+        };
+        const body = std.mem.trim(u8, request[body_start + 4 ..], " \t\r\n");
+        if (body.len == 0) {
+            return self.sendError(stream, 400, "Empty request body");
+        }
+
+        const FromField = struct {
+            name: ?[]const u8 = null,
+            address: []const u8,
+        };
+        const SendPayload = struct {
+            from: FromField,
+            to: []const []const u8,
+            subject: []const u8,
+            html: ?[]const u8 = null,
+            text: ?[]const u8 = null,
+            idempotencyKey: ?[]const u8 = null,
+            tenant: ?[]const u8 = null,
+        };
+
+        const parsed = std.json.parseFromSlice(SendPayload, self.allocator, body, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            return self.sendError(stream, 400, "Invalid transactional send JSON payload");
+        };
+        defer parsed.deinit();
+
+        const payload = parsed.value;
+        if (!isSafeHeaderValue(payload.from.address) or std.mem.indexOfScalar(u8, payload.from.address, '@') == null) {
+            return self.sendError(stream, 400, "Invalid sender address");
+        }
+        if (payload.to.len == 0 or payload.to.len > 50) {
+            return self.sendError(stream, 400, "At least one recipient (max 50) is required");
+        }
+        if (!isSafeHeaderValue(payload.subject)) {
+            return self.sendError(stream, 400, "Invalid or missing subject");
+        }
+
+        const content_body = payload.html orelse payload.text orelse "";
+        const content_type = if (payload.html != null) "text/html; charset=UTF-8" else "text/plain; charset=UTF-8";
+        const now_ts = time_compat.timestamp();
+
+        var first_id: ?[]const u8 = null;
+        var accepted: usize = 0;
+
+        for (payload.to) |recipient| {
+            if (!isSafeHeaderValue(recipient) or std.mem.indexOfScalar(u8, recipient, '@') == null) {
+                return self.sendError(stream, 400, "Invalid recipient address");
+            }
+
+            const mime = try std.fmt.allocPrint(
+                self.allocator,
+                "From: {s}\r\nTo: {s}\r\nSubject: {s}\r\nMIME-Version: 1.0\r\nContent-Type: {s}\r\n\r\n{s}",
+                .{ payload.from.address, recipient, payload.subject, content_type, content_body },
+            );
+            defer self.allocator.free(mime);
+
+            const queued_id = try self.message_queue.enqueue(payload.from.address, recipient, mime);
+            if (first_id == null) {
+                first_id = queued_id;
+            }
+            accepted += 1;
+        }
+
+        const json = try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"id\":\"{s}\",\"accepted\":true,\"queuedAt\":{d},\"recipients\":{d}}}",
+            .{ first_id orelse "", now_ts, accepted },
+        );
+        defer self.allocator.free(json);
+
+        try self.sendJSONResponse(stream, 202, json);
+    }
+
+    fn handleGetTransactionalMessage(self: *APIServer, stream: std.net.Stream, path: []const u8, request: []const u8) !void {
+        if (!authorizeTransactional(request)) {
+            return self.sendError(stream, 401, "Invalid or missing bearer API key");
+        }
+
+        const prefix = "/api/v1/messages/";
+        if (!std.mem.startsWith(u8, path, prefix)) {
+            return self.sendError(stream, 400, "Invalid message path");
+        }
+        var msg_id = path[prefix.len..];
+        if (std.mem.indexOf(u8, msg_id, "?")) |idx| {
+            msg_id = msg_id[0..idx];
+        }
+        if (msg_id.len == 0) {
+            return self.sendError(stream, 400, "Message ID is required");
+        }
+
+        const messages = try self.message_queue.listMessages(self.allocator);
+        defer {
+            for (messages) |*m| m.deinit(self.allocator);
+            self.allocator.free(messages);
+        }
+
+        for (messages) |m| {
+            if (std.mem.eql(u8, m.id, msg_id)) {
+                const json = try std.fmt.allocPrint(
+                    self.allocator,
+                    "{{\"id\":\"{s}\",\"from\":\"{s}\",\"to\":\"{s}\",\"status\":\"{s}\",\"attempts\":{d},\"maxAttempts\":{d},\"createdAt\":{d},\"updatedAt\":{d}}}",
+                    .{ m.id, m.from, m.to, m.status.toString(), m.attempts, m.max_attempts, m.created_at, m.updated_at },
+                );
+                defer self.allocator.free(json);
+                try self.sendJSONResponse(stream, 200, json);
+                return;
+            }
+        }
+
+        try self.sendError(stream, 404, "Message not found");
     }
 };
 

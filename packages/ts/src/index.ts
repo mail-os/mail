@@ -537,3 +537,15 @@ export class MailProvisioningClient {
 export function createMailProvisioningClient(options: MailProvisioningOptions): MailProvisioningClient {
   return new MailProvisioningClient(options)
 }
+
+export {
+  createMailTransactionalClient,
+  MailTransactionalClient,
+} from './transactional'
+export type {
+  MailTransactionalClientOptions,
+  TransactionalAddress,
+  TransactionalMessageStatus,
+  TransactionalSendRequest,
+  TransactionalSendResponse,
+} from './transactional'
