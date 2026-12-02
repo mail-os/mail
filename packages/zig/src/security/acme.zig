@@ -1164,9 +1164,11 @@ pub const CertificateManager = struct {
             return ACMEError.RenewalAlreadyRunning;
         }
 
-        var thread = CertRenewalThread.init(self);
-        try thread.start();
-        self.renewal_thread = thread;
+        // Emplace in self before starting so the spawned worker thread holds
+        // a pointer to the stable field address, not a local stack variable.
+        self.renewal_thread = CertRenewalThread.init(self);
+        errdefer self.renewal_thread = null;
+        try self.renewal_thread.?.start();
     }
 
     /// Stop the automatic renewal background thread

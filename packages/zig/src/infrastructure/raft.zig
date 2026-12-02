@@ -168,7 +168,7 @@ pub const RaftNode = struct {
     // Timing
     last_heartbeat: i64,
     election_timeout_ms: u64,
-    random: std.Random,
+    prng: std.Random.DefaultPrng,
 
     // Synchronization
     mutex: mutex_compat.Mutex,
@@ -184,10 +184,10 @@ pub const RaftNode = struct {
     pub fn init(allocator: std.mem.Allocator, config: RaftConfig) !*RaftNode {
         const node = try allocator.create(RaftNode);
 
-        // Initialize random for election timeout
+        // Initialize PRNG directly inside RaftNode (storing std.Random from a
+        // stack-local DefaultPrng would leave a dangling stack pointer).
         var seed: u64 = undefined;
         io_compat.randomBytes(std.mem.asBytes(&seed));
-        var prng = std.Random.DefaultPrng.init(seed);
 
         node.* = .{
             .allocator = allocator,
@@ -200,9 +200,9 @@ pub const RaftNode = struct {
             .state = std.atomic.Value(RaftState).init(.follower),
             .peers = std.StringHashMap(Peer).init(allocator),
             .snapshot = null,
-            .last_heartbeat = time_compat.timestamp(),
+            .last_heartbeat = time_compat.milliTimestamp(),
             .election_timeout_ms = 0,
-            .random = prng.random(),
+            .prng = std.Random.DefaultPrng.init(seed),
             .mutex = .{},
             .apply_callback = null,
             .rpc_callback = null,
@@ -268,6 +268,10 @@ pub const RaftNode = struct {
         defer self.mutex.unlock();
 
         const id_copy = try self.allocator.dupe(u8, peer_id);
+        errdefer self.allocator.free(id_copy);
+        const key_copy = try self.allocator.dupe(u8, peer_id);
+        errdefer self.allocator.free(key_copy);
+
         const peer = Peer{
             .id = id_copy,
             .next_index = self.getLastLogIndex() + 1,
@@ -275,7 +279,11 @@ pub const RaftNode = struct {
             .is_alive = true,
         };
 
-        try self.peers.put(try self.allocator.dupe(u8, peer_id), peer);
+        if (self.peers.fetchRemove(peer_id)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value.id);
+        }
+        try self.peers.put(key_copy, peer);
         logger.info("Added peer: {s}", .{peer_id});
     }
 
@@ -288,18 +296,21 @@ pub const RaftNode = struct {
             return error.NotLeader;
         }
 
+        const cmd_copy = try self.allocator.dupe(u8, command);
+        errdefer self.allocator.free(cmd_copy);
+
         const entry = LogEntry{
             .term = self.current_term,
             .index = self.getLastLogIndex() + 1,
-            .command = try self.allocator.dupe(u8, command),
+            .command = cmd_copy,
             .entry_type = .command,
         };
 
-        try self.log.append(entry);
+        try self.log.append(self.allocator, entry);
         logger.debug("Leader appended entry at index {d}, term {d}", .{ entry.index, entry.term });
 
-        // Trigger immediate replication
-        self.sendAppendEntriesToAll();
+        // Trigger immediate replication (caller already holds self.mutex)
+        self.sendAppendEntriesToAllLocked();
 
         return entry.index;
     }
@@ -523,9 +534,9 @@ pub const RaftNode = struct {
     }
 
     fn resetElectionTimeout(self: *RaftNode) void {
-        const range = self.config.election_timeout_max_ms - self.config.election_timeout_min_ms;
+        const range = self.config.election_timeout_max_ms -| self.config.election_timeout_min_ms;
         self.election_timeout_ms = self.config.election_timeout_min_ms +
-            self.random.uintLessThan(u64, range);
+            (if (range > 0) self.prng.random().uintLessThan(u64, range) else 0);
         self.last_heartbeat = time_compat.milliTimestamp();
     }
 
@@ -612,7 +623,8 @@ pub const RaftNode = struct {
 
         logger.info("Became LEADER for term {d}", .{self.current_term});
 
-        self.sendHeartbeats();
+        // Caller (startElection) already holds self.mutex.
+        self.sendAppendEntriesToAllLocked();
     }
 
     fn sendHeartbeats(self: *RaftNode) void {
@@ -622,7 +634,10 @@ pub const RaftNode = struct {
     fn sendAppendEntriesToAll(self: *RaftNode) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        self.sendAppendEntriesToAllLocked();
+    }
 
+    fn sendAppendEntriesToAllLocked(self: *RaftNode) void {
         if (self.state.load(.acquire) != .leader) {
             return;
         }

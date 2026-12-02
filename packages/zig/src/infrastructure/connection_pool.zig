@@ -128,6 +128,10 @@ pub fn ConnectionPool(comptime T: type) type {
         /// Acquire a connection from the pool (lock-free)
         /// Uses round-robin search starting from atomic counter
         pub fn acquire(self: *Self) AcquireError!*PooledConnection {
+            if (self.capacity == 0) {
+                _ = self.stats.acquire_failures.fetchAdd(1, .release);
+                return AcquireError.PoolExhausted;
+            }
             // Try up to capacity times to find a free connection
             var attempts: usize = 0;
             while (attempts < self.capacity) : (attempts += 1) {

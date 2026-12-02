@@ -790,6 +790,7 @@ pub const MilterClient = struct {
 
         // Read the SMFIR_OPTNEG response.
         const pkt = try self.readPacket();
+        defer if (pkt.data.len > 0) self.allocator.free(pkt.data);
 
         if (pkt.command != @backingInt(MilterResponse.option_negotiation)) {
             return error.UnexpectedResponse;
@@ -1067,7 +1068,8 @@ pub const MilterClient = struct {
         self.stats.packets_sent += 1;
     }
 
-    /// Read a single packet from the connection.
+    /// Read a single packet from the connection. Caller owns `pkt.data` (free
+    /// with `self.allocator.free(pkt.data)` when `pkt.data.len > 0`).
     fn readPacket(self: *MilterClient) !MilterPacket {
         const s = self.stream orelse return error.NotConnected;
 
@@ -1076,9 +1078,17 @@ pub const MilterClient = struct {
             if (self.read_pos >= 4) {
                 const payload_len = std.mem.readInt(u32, self.read_buf[0..4], .big);
                 const total: usize = 4 + @as(usize, payload_len);
+                if (total > self.read_buf.len) {
+                    return error.PacketTooLarge;
+                }
                 if (self.read_pos >= total) {
-                    // We have a complete packet.
+                    // Decode and copy payload BEFORE shifting self.read_buf,
+                    // otherwise copyForwards overwrites result.packet.data in place.
                     const result = try MilterPacket.decode(self.read_buf[0..self.read_pos]);
+                    const owned_data: []const u8 = if (result.packet.data.len > 0)
+                        try self.allocator.dupe(u8, result.packet.data)
+                    else
+                        &.{};
                     // Shift remaining data to the front.
                     const remaining = self.read_pos - result.consumed;
                     if (remaining > 0) {
@@ -1090,7 +1100,10 @@ pub const MilterClient = struct {
                     defer self.mutex.unlock();
                     self.stats.packets_received += 1;
 
-                    return result.packet;
+                    return MilterPacket{
+                        .command = result.packet.command,
+                        .data = owned_data,
+                    };
                 }
             }
 
@@ -1107,6 +1120,7 @@ pub const MilterClient = struct {
     /// Read a response packet and parse it into a MilterResponseData.
     fn readResponse(self: *MilterClient) !MilterResponseData {
         const pkt = try self.readPacket();
+        defer if (pkt.data.len > 0) self.allocator.free(pkt.data);
         return try self.parseResponsePacket(pkt);
     }
 
@@ -1115,6 +1129,7 @@ pub const MilterClient = struct {
         const resp = MilterResponse.fromByte(pkt.command) orelse return error.UnknownResponse;
 
         var result = MilterResponseData{ .response = resp };
+        errdefer result.deinit(self.allocator);
 
         switch (resp) {
             .add_header => {

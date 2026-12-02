@@ -208,8 +208,22 @@ pub const Greylist = struct {
 
             if (entry.allowed) {
                 // Already whitelisted - update last seen
-                try self.updateEntry(key, entry, now);
+                var updated_entry = entry;
+                updated_entry.last_seen = now;
+                try self.updateEntry(key, updated_entry, now);
                 return true;
+            }
+
+            // If retry window has elapsed without a timely retry, reset the triplet.
+            if (time_since_first > self.retry_window) {
+                const reset_entry = GreylistEntry{
+                    .first_seen = now,
+                    .last_seen = now,
+                    .allowed = false,
+                    .retry_count = 1,
+                };
+                try self.updateEntry(key, reset_entry, now);
+                return false;
             }
 
             // Check if initial delay has passed
@@ -290,22 +304,15 @@ pub const Greylist = struct {
         // Check if should be auto-whitelisted
         const time_since_first = now - entry.first_seen;
         var updated = entry;
+        updated.last_seen = now;
 
         if (time_since_first >= self.auto_whitelist_after) {
             updated.allowed = true;
         }
 
-        // Find the stored key and update
-        var it = self.entries.iterator();
-        while (it.next()) |kv| {
-            if (std.mem.eql(u8, kv.key_ptr.*, key)) {
-                kv.value_ptr.* = updated;
-
-                // Persist to database
-                try self.persistEntry(key, updated);
-
-                return;
-            }
+        if (self.entries.getPtr(key)) |val_ptr| {
+            val_ptr.* = updated;
+            try self.persistEntry(key, updated);
         }
     }
 
@@ -317,14 +324,14 @@ pub const Greylist = struct {
         const now = time_compat.timestamp();
         const cutoff = now - self.auto_whitelist_after - self.retry_window;
 
-        var to_remove = std.ArrayList([]const u8).init(self.allocator);
-        defer to_remove.deinit();
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(self.allocator);
 
         // Find entries to remove
         var it = self.entries.iterator();
         while (it.next()) |kv| {
             if (kv.value_ptr.last_seen < cutoff) {
-                try to_remove.append(kv.key_ptr.*);
+                try to_remove.append(self.allocator, kv.key_ptr.*);
             }
         }
 

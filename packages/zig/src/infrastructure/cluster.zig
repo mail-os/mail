@@ -336,6 +336,7 @@ pub const ClusterManager = struct {
         self.nodes_mutex.lock();
         var iter = self.nodes.iterator();
         while (iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
             entry.value_ptr.*.deinit(self.allocator);
             self.allocator.destroy(entry.value_ptr.*);
         }
@@ -429,27 +430,34 @@ pub const ClusterManager = struct {
     fn checkNodeHealth(self: *ClusterManager) !void {
         const now = time_compat.timestamp();
         const timeout = @divFloor(self.config.heartbeat_timeout_ms, 1000);
+        var need_election = false;
 
-        self.nodes_mutex.lock();
-        defer self.nodes_mutex.unlock();
+        {
+            self.nodes_mutex.lock();
+            defer self.nodes_mutex.unlock();
 
-        var iter = self.nodes.iterator();
-        while (iter.next()) |entry| {
-            const node = entry.value_ptr.*;
-            const elapsed = now - node.last_heartbeat.load(.acquire);
+            var iter = self.nodes.iterator();
+            while (iter.next()) |entry| {
+                const node = entry.value_ptr.*;
+                const elapsed = now - node.last_heartbeat.load(.acquire);
 
-            if (elapsed > timeout) {
-                node.status.store(.disconnected, .release);
-                std.log.warn("Node {s} marked as disconnected (last heartbeat: {d}s ago)", .{
-                    node.id,
-                    elapsed,
-                });
+                if (elapsed > timeout) {
+                    node.status.store(.disconnected, .release);
+                    std.log.warn("Node {s} marked as disconnected (last heartbeat: {d}s ago)", .{
+                        node.id,
+                        elapsed,
+                    });
 
-                // Trigger leader election if leader is disconnected
-                if (node.getRole() == .leader) {
-                    try self.startLeaderElection();
+                    // Trigger leader election after releasing nodes_mutex to avoid self-deadlock
+                    if (node.getRole() == .leader) {
+                        need_election = true;
+                    }
                 }
             }
+        }
+
+        if (need_election) {
+            try self.startLeaderElection();
         }
     }
 
@@ -484,15 +492,25 @@ pub const ClusterManager = struct {
         defer self.allocator.free(node_id);
 
         const node = try self.allocator.create(ClusterNode);
+        errdefer self.allocator.destroy(node);
+        const dup_id = try self.allocator.dupe(u8, node_id);
+        errdefer self.allocator.free(dup_id);
+        const dup_addr = try self.allocator.dupe(u8, host);
+        errdefer self.allocator.free(dup_addr);
+        const dup_ver = try self.allocator.dupe(u8, "unknown");
+        errdefer self.allocator.free(dup_ver);
+        const map_key = try self.allocator.dupe(u8, node_id);
+        errdefer self.allocator.free(map_key);
+
         node.* = .{
-            .id = try self.allocator.dupe(u8, node_id),
-            .address = try self.allocator.dupe(u8, host),
+            .id = dup_id,
+            .address = dup_addr,
             .port = port,
             .role = std.atomic.Value(NodeRole).init(.follower),
             .status = std.atomic.Value(NodeStatus).init(.healthy),
             .last_heartbeat = std.atomic.Value(i64).init(time_compat.timestamp()),
             .metadata = .{
-                .version = try self.allocator.dupe(u8, "unknown"),
+                .version = dup_ver,
                 .uptime_seconds = 0,
                 .active_connections = 0,
                 .messages_processed = 0,
@@ -505,7 +523,12 @@ pub const ClusterManager = struct {
 
         self.nodes_mutex.lock();
         defer self.nodes_mutex.unlock();
-        try self.nodes.put(try self.allocator.dupe(u8, node_id), node);
+        if (self.nodes.fetchRemove(node_id)) |old| {
+            self.allocator.free(old.key);
+            old.value.deinit(self.allocator);
+            self.allocator.destroy(old.value);
+        }
+        try self.nodes.put(map_key, node);
 
         std.log.info("Added peer node: {s} ({s}:{d})", .{ node_id, host, port });
     }
