@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = std.posix;
+const io_compat = @import("../core/io_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
 const dns_cache = @import("dns_cache.zig");
 
@@ -266,7 +267,9 @@ fn dnsQuery(
     comptime handler: fn (Ctx, msg: []const u8, rdata: []const u8) anyerror!void,
 ) DnsError!void {
     var qbuf: [512]u8 = undefined;
-    const id: u16 = @truncate(@as(u64, @bitCast(time_compat.milliTimestamp())));
+    var id_bytes: [2]u8 = undefined;
+    io_compat.randomBytes(&id_bytes);
+    const id: u16 = std.mem.readInt(u16, &id_bytes, .big);
     const qlen = buildQuery(id, name, qtype, &qbuf) catch return error.DNSFormatError;
 
     var recv: [4096]u8 = undefined;
@@ -275,8 +278,13 @@ fn dnsQuery(
 
     if (msg.len < 12) return error.DNSFormatError;
 
-    // RCODE is low nibble of byte 3.
+    // Verify response transaction ID and QR (response) bit (RFC 1035 §4.1.1).
+    const resp_id = std.mem.readInt(u16, msg[0..2], .big);
+    if (resp_id != id) return error.DNSFormatError;
+
+    // RCODE is low nibble of byte 3; QR is high bit (0x8000).
     const flags = std.mem.readInt(u16, msg[2..4], .big);
+    if ((flags & 0x8000) == 0) return error.DNSFormatError;
     const rcode: u4 = @truncate(flags & 0x000F);
     switch (rcode) {
         0 => {},
@@ -381,7 +389,14 @@ fn dnsQueryTxtUncached(
                 try combined.appendSlice(self.allocator, rdata[i .. i + seg_len]);
                 i += seg_len;
             }
-            if (self.prefix.len == 0 or std.mem.startsWith(u8, combined.items, self.prefix)) {
+            const matches = if (self.prefix.len == 0)
+                true
+            else if (std.ascii.eqlIgnoreCase(self.prefix, "v=spf1"))
+                std.ascii.startsWithIgnoreCase(combined.items, "v=spf1") and
+                    (combined.items.len == 6 or combined.items[6] == ' ')
+            else
+                std.mem.startsWith(u8, combined.items, self.prefix);
+            if (matches) {
                 self.result = try self.allocator.dupe(u8, combined.items);
             }
         }
@@ -689,21 +704,52 @@ pub const SPFValidator = struct {
         return email[at_pos + 1 ..];
     }
 
-    fn evaluateSPF(self: *SPFValidator, record: []const u8, ip_addr: []const u8, domain: []const u8, lookups: *u32) !SPFResult {
+    fn evaluateSPF(self: *SPFValidator, record: []const u8, ip_addr: []const u8, domain: []const u8, lookups: *u32) anyerror!SPFResult {
         // Parse SPF mechanisms
         var mechanisms = std.mem.splitScalar(u8, record, ' ');
 
-        // First should be version
+        // First should be version (RFC 7208 §4.5, case-insensitive)
         const version = mechanisms.next() orelse return error.InvalidSPF;
-        if (!std.mem.eql(u8, version, "v=spf1")) {
+        if (!std.ascii.eqlIgnoreCase(version, "v=spf1")) {
             return error.InvalidSPF;
         }
 
+        // RFC 7208 §6.1: redirect= modifier only takes effect if no mechanism
+        // matches and no `all` mechanism is present; duplicate redirect= is permerror.
+        var redirect_target: ?[]const u8 = null;
+        var saw_all = false;
+
         // Evaluate mechanisms in order
         while (mechanisms.next()) |mechanism| {
-            const result = try self.evaluateMechanism(mechanism, ip_addr, domain, lookups);
-            if (result != .neutral) {
+            const trimmed = std.mem.trim(u8, mechanism, " \t");
+            if (trimmed.len == 0) continue;
+
+            // Check modifiers (contain '=' before any ':')
+            if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq| {
+                const colon = std.mem.indexOfScalar(u8, trimmed, ':');
+                if (colon == null or eq < colon.?) {
+                    if (std.ascii.startsWithIgnoreCase(trimmed, "redirect=")) {
+                        if (redirect_target != null) return error.InvalidSPF;
+                        const target = trimmed["redirect=".len..];
+                        if (target.len == 0) return error.InvalidSPF;
+                        redirect_target = target;
+                    }
+                    continue;
+                }
+            }
+
+            if (try self.evaluateMechanism(trimmed, ip_addr, domain, lookups, &saw_all)) |result| {
                 return result;
+            }
+        }
+
+        if (!saw_all) {
+            if (redirect_target) |target| {
+                lookups.* += 1;
+                if (lookups.* > 10) return error.LookupLimitExceeded;
+                const redir = try self.checkHost(target, ip_addr, lookups);
+                // RFC 7208 §6.1: if the redirect target has no SPF record, return permerror.
+                return if (redir == .none) .permerror else redir;
             }
         }
 
@@ -713,27 +759,16 @@ pub const SPFValidator = struct {
 
     // Explicit error set (anyerror) breaks the inferred-error-set dependency
     // loop between checkHost -> evaluateSPF -> evaluateMechanism -> checkHost.
-    fn evaluateMechanism(self: *SPFValidator, mechanism: []const u8, ip_addr: []const u8, domain: []const u8, lookups: *u32) anyerror!SPFResult {
-        const trimmed = std.mem.trim(u8, mechanism, " \t");
-        if (trimmed.len == 0) return .neutral;
-
-        // Ignore modifiers (e.g. redirect=, exp=); they contain '='.
-        // A bare 'all'/ip4:/etc never contains '=' before the ':'.
-        if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq| {
-            // Distinguish ip4:1.2.3.4 (no '=') from redirect=... ; modifiers
-            // have '=' before any ':'. Skip them here (redirect handled below).
-            const colon = std.mem.indexOfScalar(u8, trimmed, ':');
-            if (colon == null or eq < colon.?) {
-                // It's a modifier — handle redirect, ignore others.
-                if (std.mem.startsWith(u8, trimmed, "redirect=")) {
-                    const target = trimmed["redirect=".len..];
-                    lookups.* += 1;
-                    if (lookups.* > 10) return error.LookupLimitExceeded;
-                    return self.checkHost(target, ip_addr, lookups);
-                }
-                return .neutral;
-            }
-        }
+    // Returns null when the mechanism does NOT match (distinct from `?` neutral match).
+    fn evaluateMechanism(
+        self: *SPFValidator,
+        trimmed: []const u8,
+        ip_addr: []const u8,
+        domain: []const u8,
+        lookups: *u32,
+        saw_all: *bool,
+    ) anyerror!?SPFResult {
+        if (trimmed.len == 0) return null;
 
         // Parse qualifier (+ - ~ ?)
         var qualifier: u8 = '+';
@@ -744,29 +779,35 @@ pub const SPFValidator = struct {
             mech = trimmed[1..];
         }
 
-        // Evaluate mechanism type
+        // Evaluate mechanism type (RFC 7208 §4.6: mechanism names are case-insensitive)
         const is_match = blk: {
-            if (std.mem.eql(u8, mech, "all")) {
+            if (std.ascii.eqlIgnoreCase(mech, "all")) {
+                saw_all.* = true;
                 break :blk true;
-            } else if (std.mem.startsWith(u8, mech, "ip4:")) {
+            } else if (std.ascii.startsWithIgnoreCase(mech, "ip4:")) {
                 break :blk self.matchIPv4(ip_addr, mech[4..]);
-            } else if (std.mem.startsWith(u8, mech, "ip6:")) {
+            } else if (std.ascii.startsWithIgnoreCase(mech, "ip6:")) {
                 break :blk self.matchIPv6(ip_addr, mech[4..]);
-            } else if (std.mem.eql(u8, mech, "a") or std.mem.startsWith(u8, mech, "a:") or std.mem.startsWith(u8, mech, "a/")) {
+            } else if (std.ascii.eqlIgnoreCase(mech, "a") or std.ascii.startsWithIgnoreCase(mech, "a:") or std.ascii.startsWithIgnoreCase(mech, "a/")) {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
                 break :blk try self.matchA(mech, ip_addr, domain);
-            } else if (std.mem.eql(u8, mech, "mx") or std.mem.startsWith(u8, mech, "mx:") or std.mem.startsWith(u8, mech, "mx/")) {
+            } else if (std.ascii.eqlIgnoreCase(mech, "mx") or std.ascii.startsWithIgnoreCase(mech, "mx:") or std.ascii.startsWithIgnoreCase(mech, "mx/")) {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
                 break :blk try self.matchMX(mech, ip_addr, domain);
-            } else if (std.mem.startsWith(u8, mech, "include:")) {
+            } else if (std.ascii.startsWithIgnoreCase(mech, "include:")) {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
                 const inc_domain = mech["include:".len..];
                 const inc_result = try self.checkHost(inc_domain, ip_addr, lookups);
-                // RFC 7208 §5.2: include matches only on a 'pass' result.
-                break :blk inc_result == .pass;
+                // RFC 7208 §5.2: propagate temperror/permerror/none; only pass matches.
+                switch (inc_result) {
+                    .pass => break :blk true,
+                    .temperror => return error.DNSTemporaryFailure,
+                    .permerror, .none => return error.InvalidSPF,
+                    .fail, .softfail, .neutral => break :blk false,
+                }
             } else {
                 // Unknown mechanism — ignore (do not match).
                 break :blk false;
@@ -774,7 +815,7 @@ pub const SPFValidator = struct {
         };
 
         if (!is_match) {
-            return .neutral;
+            return null;
         }
 
         // Return result based on qualifier
@@ -809,7 +850,11 @@ pub const SPFValidator = struct {
         const spec = parseDomainSpec(mech, 1, domain); // "a".len == 1
         var addrs: std.ArrayList([4]u8) = .empty;
         defer addrs.deinit(self.allocator);
-        dnsQueryA(spec.domain, &addrs, self.allocator) catch return false;
+        dnsQueryA(spec.domain, &addrs, self.allocator) catch |err| switch (err) {
+            error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
         return self.matchAnyAddr(ip_addr, addrs.items, spec.prefix);
     }
 
@@ -817,7 +862,11 @@ pub const SPFValidator = struct {
         const spec = parseDomainSpec(mech, 2, domain); // "mx".len == 2
         var addrs: std.ArrayList([4]u8) = .empty;
         defer addrs.deinit(self.allocator);
-        dnsQueryMxAddrs(spec.domain, &addrs, self.allocator) catch return false;
+        dnsQueryMxAddrs(spec.domain, &addrs, self.allocator) catch |err| switch (err) {
+            error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
         return self.matchAnyAddr(ip_addr, addrs.items, spec.prefix);
     }
 
@@ -997,4 +1046,28 @@ test "SPF record builder" {
     defer testing.allocator.free(record);
 
     try testing.expectEqualStrings("v=spf1 ip4:192.168.1.1 mx ~all", record);
+}
+
+test "SPF neutral qualifier, case-insensitive mechanisms, and deferred redirect" {
+    const testing = std.testing;
+    var validator = SPFValidator.init(testing.allocator);
+
+    // ? qualifier must return .neutral immediately instead of falling through to -all
+    var lookups: u32 = 0;
+    const neutral_res = try validator.evaluateSPF("v=spf1 ?ip4:192.0.2.1 -all", "192.0.2.1", "example.com", &lookups);
+    try testing.expectEqual(SPFResult.neutral, neutral_res);
+
+    // Case-insensitive version and mechanism names
+    lookups = 0;
+    const upper_res = try validator.evaluateSPF("V=SPF1 IP4:192.0.2.0/24 -ALL", "192.0.2.42", "example.com", &lookups);
+    try testing.expectEqual(SPFResult.pass, upper_res);
+
+    // redirect= before a matching mechanism is ignored (RFC 7208 §6.1)
+    lookups = 0;
+    const redir_ignored = try validator.evaluateSPF("v=spf1 redirect=nonexistent.invalid ip4:192.0.2.1 -all", "192.0.2.1", "example.com", &lookups);
+    try testing.expectEqual(SPFResult.pass, redir_ignored);
+
+    // Duplicate redirect= is a permerror (InvalidSPF)
+    lookups = 0;
+    try testing.expectError(error.InvalidSPF, validator.evaluateSPF("v=spf1 redirect=a.example redirect=b.example", "192.0.2.1", "example.com", &lookups));
 }

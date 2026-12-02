@@ -128,8 +128,15 @@ fn unwrapPkcs8(der: []const u8) ![]const u8 {
 
 const Split = struct { header_end: usize, body_start: usize };
 fn splitHeaderBody(msg: []const u8) Split {
-    if (std.mem.indexOf(u8, msg, "\r\n\r\n")) |i| return .{ .header_end = i + 2, .body_start = i + 4 };
-    if (std.mem.indexOf(u8, msg, "\n\n")) |i| return .{ .header_end = i + 1, .body_start = i + 2 };
+    const crlf = std.mem.indexOf(u8, msg, "\r\n\r\n");
+    const lf = std.mem.indexOf(u8, msg, "\n\n");
+    if (crlf) |c| {
+        if (lf) |l| {
+            if (l < c) return .{ .header_end = l + 1, .body_start = l + 2 };
+        }
+        return .{ .header_end = c + 2, .body_start = c + 4 };
+    }
+    if (lf) |l| return .{ .header_end = l + 1, .body_start = l + 2 };
     return .{ .header_end = msg.len, .body_start = msg.len };
 }
 

@@ -39,7 +39,7 @@ pub const AlignmentMode = enum {
 pub const DMARCRecord = struct {
     version: []const u8,
     policy: DMARCPolicy,
-    subdomain_policy: DMARCPolicy,
+    subdomain_policy: ?DMARCPolicy,
     percentage: u8, // 0-100
     dkim_alignment: AlignmentMode,
     spf_alignment: AlignmentMode,
@@ -50,10 +50,22 @@ pub const DMARCRecord = struct {
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *DMARCRecord) void {
-        self.allocator.free(self.version);
-        self.allocator.free(self.report_format);
+        if (self.version.len > 0) self.allocator.free(self.version);
+        if (self.report_format.len > 0) self.allocator.free(self.report_format);
         if (self.aggregate_report_uri) |uri| self.allocator.free(uri);
         if (self.forensic_report_uri) |uri| self.allocator.free(uri);
+    }
+
+    fn replaceSlice(allocator: std.mem.Allocator, slot: *[]const u8, value: []const u8) !void {
+        const dup = try allocator.dupe(u8, value);
+        if (slot.*.len > 0) allocator.free(slot.*);
+        slot.* = dup;
+    }
+
+    fn replaceOptSlice(allocator: std.mem.Allocator, slot: *?[]const u8, value: []const u8) !void {
+        const dup = try allocator.dupe(u8, value);
+        if (slot.*) |old| allocator.free(old);
+        slot.* = dup;
     }
 
     /// Parse DMARC record from DNS TXT
@@ -62,22 +74,19 @@ pub const DMARCRecord = struct {
         var dmarc = DMARCRecord{
             .version = "",
             .policy = .none,
-            .subdomain_policy = .none,
+            .subdomain_policy = null,
             .percentage = 100,
             .dkim_alignment = .relaxed,
             .spf_alignment = .relaxed,
-            .report_format = try allocator.dupe(u8, "afrf"),
+            .report_format = "",
             .report_interval = 86400, // 24 hours
             .aggregate_report_uri = null,
             .forensic_report_uri = null,
             .allocator = allocator,
         };
-        errdefer {
-            if (dmarc.version.len > 0) allocator.free(dmarc.version);
-            allocator.free(dmarc.report_format);
-            if (dmarc.aggregate_report_uri) |uri| allocator.free(uri);
-            if (dmarc.forensic_report_uri) |uri| allocator.free(uri);
-        }
+        errdefer dmarc.deinit();
+
+        dmarc.report_format = try allocator.dupe(u8, "afrf");
 
         // Parse tag=value pairs
         var tags = std.mem.splitScalar(u8, record, ';');
@@ -90,7 +99,7 @@ pub const DMARCRecord = struct {
             const tag_value = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
 
             if (std.mem.eql(u8, tag_name, "v")) {
-                dmarc.version = try allocator.dupe(u8, tag_value);
+                try replaceSlice(allocator, &dmarc.version, tag_value);
             } else if (std.mem.eql(u8, tag_name, "p")) {
                 dmarc.policy = DMARCPolicy.fromString(tag_value);
             } else if (std.mem.eql(u8, tag_name, "sp")) {
@@ -102,12 +111,11 @@ pub const DMARCRecord = struct {
             } else if (std.mem.eql(u8, tag_name, "aspf")) {
                 dmarc.spf_alignment = AlignmentMode.fromString(tag_value);
             } else if (std.mem.eql(u8, tag_name, "rua")) {
-                dmarc.aggregate_report_uri = try allocator.dupe(u8, tag_value);
+                try replaceOptSlice(allocator, &dmarc.aggregate_report_uri, tag_value);
             } else if (std.mem.eql(u8, tag_name, "ruf")) {
-                dmarc.forensic_report_uri = try allocator.dupe(u8, tag_value);
+                try replaceOptSlice(allocator, &dmarc.forensic_report_uri, tag_value);
             } else if (std.mem.eql(u8, tag_name, "rf")) {
-                allocator.free(dmarc.report_format);
-                dmarc.report_format = try allocator.dupe(u8, tag_value);
+                try replaceSlice(allocator, &dmarc.report_format, tag_value);
             } else if (std.mem.eql(u8, tag_name, "ri")) {
                 dmarc.report_interval = std.fmt.parseInt(u32, tag_value, 10) catch 86400;
             }
@@ -197,8 +205,11 @@ pub const DMARCValidator = struct {
         var used_org_policy = false;
         if (maybe_record == null) {
             const org = self.getOrganizationalDomain(from_domain);
-            if (!std.ascii.eqlIgnoreCase(org, from_domain)) {
-                maybe_record = self.queryDMARCRecord(org) catch null;
+            if (!std.ascii.eqlIgnoreCase(org, std.mem.trimEnd(u8, from_domain, "."))) {
+                maybe_record = self.queryDMARCRecord(org) catch |err| switch (err) {
+                    error.DNSTemporaryFailure => return .{ .result = .temperror },
+                    else => null,
+                };
                 used_org_policy = true;
             }
         }
@@ -213,10 +224,10 @@ pub const DMARCValidator = struct {
         }
 
         const record = maybe_record.?;
-        // For a subdomain falling back to the org record, sp= (if set)
-        // governs (RFC 7489 §6.3).
-        const policy = if (used_org_policy and record.subdomain_policy != .none)
-            record.subdomain_policy
+        // For a subdomain falling back to the org record, explicit sp= (even
+        // sp=none) governs; only when sp= is omitted does p= apply (RFC 7489 §6.3).
+        const policy = if (used_org_policy)
+            (record.subdomain_policy orelse record.policy)
         else
             record.policy;
 
@@ -257,16 +268,19 @@ pub const DMARCValidator = struct {
     }
 
     fn checkAlignment(self: *DMARCValidator, from_domain: []const u8, auth_domain: []const u8, mode: AlignmentMode) bool {
+        const clean_from = std.mem.trimEnd(u8, from_domain, ".");
+        const clean_auth = std.mem.trimEnd(u8, auth_domain, ".");
+        if (clean_from.len == 0 or clean_auth.len == 0) return false;
         switch (mode) {
             .strict => {
                 // Strict: domains must match exactly
-                return std.ascii.eqlIgnoreCase(from_domain, auth_domain);
+                return std.ascii.eqlIgnoreCase(clean_from, clean_auth);
             },
             .relaxed => {
                 // Relaxed: organizational domains must match
                 // e.g., mail.example.com and example.com both match
-                const from_org = self.getOrganizationalDomain(from_domain);
-                const auth_org = self.getOrganizationalDomain(auth_domain);
+                const from_org = self.getOrganizationalDomain(clean_from);
+                const auth_org = self.getOrganizationalDomain(clean_auth);
                 return std.ascii.eqlIgnoreCase(from_org, auth_org);
             },
         }
@@ -274,14 +288,15 @@ pub const DMARCValidator = struct {
 
     fn getOrganizationalDomain(self: *DMARCValidator, domain: []const u8) []const u8 {
         _ = self;
+        const clean = std.mem.trimEnd(u8, domain, ".");
         // Simple implementation: take last two labels
         // Real implementation would use Public Suffix List
-        var parts = std.mem.splitBackwardsScalar(u8, domain, '.');
-        const tld = parts.next() orelse return domain;
-        const sld = parts.next() orelse return domain;
+        var parts = std.mem.splitBackwardsScalar(u8, clean, '.');
+        const tld = parts.next() orelse return clean;
+        const sld = parts.next() orelse return clean;
 
-        const start = domain.len - tld.len - sld.len - 1;
-        return domain[start..];
+        const start = clean.len - tld.len - sld.len - 1;
+        return clean[start..];
     }
 };
 
@@ -378,4 +393,21 @@ test "DMARC alignment checking" {
     // Relaxed alignment
     try testing.expect(validator.checkAlignment("mail.example.com", "example.com", .relaxed));
     try testing.expect(validator.checkAlignment("example.com", "mail.example.com", .relaxed));
+    // Trailing dot FQDN must not collapse to TLD
+    try testing.expectEqualStrings("example.com", validator.getOrganizationalDomain("mail.example.com."));
+    try testing.expect(!validator.checkAlignment("a.example.com.", "b.other.com.", .relaxed));
+}
+
+test "DMARC record distinguishes omitted sp= from explicit sp=none and handles duplicates" {
+    const testing = std.testing;
+
+    var omitted = try DMARCRecord.parse(testing.allocator, "v=DMARC1; p=reject; rua=mailto:a@ex.com; rua=mailto:b@ex.com");
+    defer omitted.deinit();
+    try testing.expectEqual(@as(?DMARCPolicy, null), omitted.subdomain_policy);
+    try testing.expectEqualStrings("mailto:b@ex.com", omitted.aggregate_report_uri.?);
+
+    var explicit_none = try DMARCRecord.parse(testing.allocator, "v=DMARC1; p=reject; sp=none; rf=afrf; rf=iodef");
+    defer explicit_none.deinit();
+    try testing.expectEqual(@as(?DMARCPolicy, .none), explicit_none.subdomain_policy);
+    try testing.expectEqualStrings("iodef", explicit_none.report_format);
 }

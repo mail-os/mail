@@ -36,18 +36,25 @@ pub const DKIMSignature = struct {
     signature: []const u8, // b= tag
     canonicalization: []const u8, // c= tag (default: simple/simple)
     query_method: []const u8, // q= tag (default: dns/txt)
+    expiration: ?i64 = null, // x= tag (optional Unix timestamp)
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *DKIMSignature) void {
-        self.allocator.free(self.version);
-        self.allocator.free(self.algorithm);
-        self.allocator.free(self.domain);
-        self.allocator.free(self.selector);
-        self.allocator.free(self.headers);
-        self.allocator.free(self.body_hash);
-        self.allocator.free(self.signature);
-        self.allocator.free(self.canonicalization);
-        self.allocator.free(self.query_method);
+        if (self.version.len > 0) self.allocator.free(self.version);
+        if (self.algorithm.len > 0) self.allocator.free(self.algorithm);
+        if (self.domain.len > 0) self.allocator.free(self.domain);
+        if (self.selector.len > 0) self.allocator.free(self.selector);
+        if (self.headers.len > 0) self.allocator.free(self.headers);
+        if (self.body_hash.len > 0) self.allocator.free(self.body_hash);
+        if (self.signature.len > 0) self.allocator.free(self.signature);
+        if (self.canonicalization.len > 0) self.allocator.free(self.canonicalization);
+        if (self.query_method.len > 0) self.allocator.free(self.query_method);
+    }
+
+    fn replaceField(allocator: std.mem.Allocator, slot: *[]const u8, value: []const u8) !void {
+        const dup = try allocator.dupe(u8, value);
+        if (slot.*.len > 0) allocator.free(slot.*);
+        slot.* = dup;
     }
 
     /// Parse DKIM-Signature header value
@@ -60,21 +67,15 @@ pub const DKIMSignature = struct {
             .headers = "",
             .body_hash = "",
             .signature = "",
-            .canonicalization = try allocator.dupe(u8, "simple/simple"),
-            .query_method = try allocator.dupe(u8, "dns/txt"),
+            .canonicalization = "",
+            .query_method = "",
+            .expiration = null,
             .allocator = allocator,
         };
-        errdefer {
-            if (sig.version.len > 0) allocator.free(sig.version);
-            if (sig.algorithm.len > 0) allocator.free(sig.algorithm);
-            if (sig.domain.len > 0) allocator.free(sig.domain);
-            if (sig.selector.len > 0) allocator.free(sig.selector);
-            if (sig.headers.len > 0) allocator.free(sig.headers);
-            if (sig.body_hash.len > 0) allocator.free(sig.body_hash);
-            if (sig.signature.len > 0) allocator.free(sig.signature);
-            allocator.free(sig.canonicalization);
-            allocator.free(sig.query_method);
-        }
+        errdefer sig.deinit();
+
+        sig.canonicalization = try allocator.dupe(u8, "simple/simple");
+        sig.query_method = try allocator.dupe(u8, "dns/txt");
 
         // Parse tag=value pairs
         var tags = std.mem.splitScalar(u8, header_value, ';');
@@ -87,25 +88,25 @@ pub const DKIMSignature = struct {
             const tag_value = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
 
             if (std.mem.eql(u8, tag_name, "v")) {
-                sig.version = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.version, tag_value);
             } else if (std.mem.eql(u8, tag_name, "a")) {
-                sig.algorithm = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.algorithm, tag_value);
             } else if (std.mem.eql(u8, tag_name, "d")) {
-                sig.domain = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.domain, tag_value);
             } else if (std.mem.eql(u8, tag_name, "s")) {
-                sig.selector = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.selector, tag_value);
             } else if (std.mem.eql(u8, tag_name, "h")) {
-                sig.headers = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.headers, tag_value);
             } else if (std.mem.eql(u8, tag_name, "bh")) {
-                sig.body_hash = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.body_hash, tag_value);
             } else if (std.mem.eql(u8, tag_name, "b")) {
-                sig.signature = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.signature, tag_value);
             } else if (std.mem.eql(u8, tag_name, "c")) {
-                allocator.free(sig.canonicalization);
-                sig.canonicalization = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.canonicalization, tag_value);
             } else if (std.mem.eql(u8, tag_name, "q")) {
-                allocator.free(sig.query_method);
-                sig.query_method = try allocator.dupe(u8, tag_value);
+                try replaceField(allocator, &sig.query_method, tag_value);
+            } else if (std.mem.eql(u8, tag_name, "x")) {
+                sig.expiration = std.fmt.parseInt(i64, tag_value, 10) catch return error.InvalidDKIMSignature;
             }
         }
 
@@ -193,6 +194,16 @@ pub const DKIMValidator = struct {
             if (!std.mem.eql(u8, signature.version, "1")) {
                 best = strongerResult(best, .permerror);
                 continue;
+            }
+            if (!std.ascii.eqlIgnoreCase(signature.algorithm, "rsa-sha256")) {
+                best = strongerResult(best, .permerror);
+                continue;
+            }
+            if (signature.expiration) |exp| {
+                if (time_compat.timestamp() > exp) {
+                    best = strongerResult(best, .fail);
+                    continue;
+                }
             }
 
             const public_key = self.queryPublicKey(signature.domain, signature.selector) catch {
@@ -310,6 +321,7 @@ pub const DKIMValidator = struct {
     }
 
     fn verifySignature(self: *DKIMValidator, signature: *const DKIMSignature, headers: []const u8, dkim_sig_full: []const u8, public_key: []const u8) !bool {
+        if (!std.ascii.eqlIgnoreCase(signature.algorithm, "rsa-sha256")) return false;
         const relaxed = headerCanonRelaxed(signature.canonicalization);
         var input = std.ArrayList(u8).empty;
         defer input.deinit(self.allocator);
@@ -321,10 +333,12 @@ pub const DKIMValidator = struct {
         // nothing. Collect every header span once, then consume.
         var hdrs = try collectHeaders(self.allocator, headers);
         defer hdrs.deinit(self.allocator);
+        var signed_from = false;
         var hit = std.mem.splitScalar(u8, signature.headers, ':');
         while (hit.next()) |name_raw| {
             const name = std.mem.trim(u8, name_raw, " \t\r\n");
             if (name.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(name, "from")) signed_from = true;
             // Pick the lowest unconsumed header with this name.
             var idx: ?usize = null;
             var k = hdrs.items.len;
@@ -347,6 +361,9 @@ pub const DKIMValidator = struct {
             }
             try input.appendSlice(self.allocator, "\r\n");
         }
+        // RFC 6376 §5.4: the From header field MUST be signed; otherwise a
+        // signature covering unrelated headers would still pass DMARC alignment.
+        if (!signed_from) return false;
 
         // The DKIM-Signature header itself with the b= value emptied, NO CRLF.
         // Use the *specific* signature header being verified (a message may
@@ -533,7 +550,7 @@ fn stripBTag(allocator: std.mem.Allocator, hdr: []const u8) ![]u8 {
 }
 
 /// Simple body canonicalization (RFC 6376 §3.4.3): content as-is, trailing empty
-/// lines removed, non-empty body ends with a single CRLF.
+/// lines removed, ends with a single CRLF (empty body canonicalizes to CRLF).
 fn canonBodySimple(allocator: std.mem.Allocator, body: []const u8, out: *std.ArrayList(u8)) !void {
     var tmp = std.ArrayList(u8).empty;
     defer tmp.deinit(allocator);
@@ -546,7 +563,7 @@ fn canonBodySimple(allocator: std.mem.Allocator, body: []const u8, out: *std.Arr
     var end = tmp.items.len;
     while (end >= 2 and tmp.items[end - 2] == '\r' and tmp.items[end - 1] == '\n') end -= 2;
     try out.appendSlice(allocator, tmp.items[0..end]);
-    if (end > 0) try out.appendSlice(allocator, "\r\n");
+    try out.appendSlice(allocator, "\r\n");
 }
 
 test "dkim tag + canon mode parsing" {
@@ -876,37 +893,44 @@ pub const DKIMKeyManager = struct {
     /// Execute scheduled rotations
     pub fn executeScheduledRotations(self: *DKIMKeyManager) ![]const RotationResult {
         var results: std.ArrayList(RotationResult) = .empty;
+        errdefer results.deinit(self.allocator);
         const now = time_compat.timestamp();
 
-        for (self.keys.items) |*key| {
-            if (key.rotation_scheduled) |scheduled| {
-                if (now >= scheduled) {
-                    // Create new key with same domain/selector but new material
-                    const new_selector = try self.generateNewSelector(key.selector);
-                    defer self.allocator.free(new_selector);
+        // Snapshot initial length and index into self.keys.items rather than
+        // holding a pointer across generateKey(), which may reallocate self.keys.
+        const initial_len = self.keys.items.len;
+        var i: usize = 0;
+        while (i < initial_len) : (i += 1) {
+            const scheduled = self.keys.items[i].rotation_scheduled orelse continue;
+            if (now < scheduled) continue;
 
-                    const new_key = try self.generateKey(
-                        key.domain,
-                        new_selector,
-                        key.algorithm,
-                        if (key.expires_at) |exp| @as(u32, @intCast(@divFloor(exp - key.created_at, 24 * 60 * 60))) else null,
-                    );
+            const domain_copy = try self.allocator.dupe(u8, self.keys.items[i].domain);
+            defer self.allocator.free(domain_copy);
+            const algorithm = self.keys.items[i].algorithm;
+            const validity_days: ?u32 = if (self.keys.items[i].expires_at) |exp|
+                @as(u32, @intCast(@max(@divFloor(exp - self.keys.items[i].created_at, 24 * 60 * 60), 1)))
+            else
+                null;
 
-                    // Deactivate old key
-                    key.is_active = false;
-                    key.rotation_scheduled = null;
+            const new_selector = try self.generateNewSelector(self.keys.items[i].selector);
+            defer self.allocator.free(new_selector);
 
-                    try results.append(self.allocator, .{
-                        .old_key_id = key.id,
-                        .new_key_id = new_key.id,
-                        .domain = key.domain,
-                        .old_selector = key.selector,
-                        .new_selector = new_key.selector,
-                        .success = true,
-                        .message = "Key rotated successfully",
-                    });
-                }
-            }
+            const new_key = try self.generateKey(domain_copy, new_selector, algorithm, validity_days);
+
+            // Re-index after potential self.keys reallocation
+            const old_key = &self.keys.items[i];
+            old_key.is_active = false;
+            old_key.rotation_scheduled = null;
+
+            try results.append(self.allocator, .{
+                .old_key_id = old_key.id,
+                .new_key_id = new_key.id,
+                .domain = old_key.domain,
+                .old_selector = old_key.selector,
+                .new_selector = new_key.selector,
+                .success = true,
+                .message = "Key rotated successfully",
+            });
         }
 
         return results.toOwnedSlice(self.allocator);
@@ -1256,21 +1280,24 @@ pub const DKIMCli = struct {
 
         const key_id = args[0];
 
-        // Find and rotate the key
-        for (self.key_manager.keys.items) |*key| {
+        // Find and rotate the key (index instead of holding a pointer across generateKey)
+        for (self.key_manager.keys.items, 0..) |key, i| {
             if (std.mem.eql(u8, key.id, key_id)) {
-                const new_selector = try self.allocator.dupe(u8, key.selector);
+                const domain_copy = try self.allocator.dupe(u8, key.domain);
+                defer self.allocator.free(domain_copy);
+                const new_selector = try std.fmt.allocPrint(self.allocator, "{s}_{d}", .{ key.selector, time_compat.timestamp() });
                 defer self.allocator.free(new_selector);
 
                 const new_key = try self.key_manager.generateKey(
-                    key.domain,
-                    try std.fmt.allocPrint(self.allocator, "{s}_{d}", .{ new_selector, time_compat.timestamp() }),
+                    domain_copy,
+                    new_selector,
                     key.algorithm,
                     365,
                 );
 
-                // Deactivate old key
-                key.is_active = false;
+                // Re-index after potential self.key_manager.keys reallocation
+                self.key_manager.keys.items[i].is_active = false;
+                const old_key_id = self.key_manager.keys.items[i].id;
 
                 const output = try std.fmt.allocPrint(self.allocator,
                     \\Key rotated successfully:
@@ -1281,7 +1308,7 @@ pub const DKIMCli = struct {
                     \\ACTION REQUIRED: Update DNS record:
                     \\  {s}._domainkey.{s} TXT "v=DKIM1; k=rsa; p={s}"
                 , .{
-                    key.id,
+                    old_key_id,
                     new_key.id,
                     new_key.selector,
                     new_key.selector,
@@ -1554,4 +1581,31 @@ test "simple body canon and crlfNormalize agree on wire vs CR-stripped bodies" {
     defer canon_stripped.deinit(a);
     try canonBodySimple(a, stripped, &canon_stripped);
     try std.testing.expectEqualStrings(want, canon_stripped.items);
+}
+
+test "canonBodySimple canonicalizes empty body to single CRLF (RFC 6376 §3.4.3)" {
+    const a = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try canonBodySimple(a, "", &out);
+    try std.testing.expectEqualStrings("\r\n", out.items);
+
+    out.clearRetainingCapacity();
+    try canonBodySimple(a, "\r\n\r\n", &out);
+    try std.testing.expectEqualStrings("\r\n", out.items);
+}
+
+test "DKIMSignature.parse handles duplicate tags without leaking and parses x=" {
+    const a = std.testing.allocator;
+    var sig = try DKIMSignature.parse(
+        a,
+        "v=1; v=1; a=rsa-sha256; a=rsa-sha256; d=old.com; d=new.com; s=s1; s=s2; c=simple/simple; c=relaxed/relaxed; q=dns/txt; q=dns/txt; h=subject; h=from:to; bh=AAA=; bh=BBB=; b=SIG1; b=SIG2; x=1800000000",
+    );
+    defer sig.deinit();
+    try std.testing.expectEqualStrings("new.com", sig.domain);
+    try std.testing.expectEqualStrings("s2", sig.selector);
+    try std.testing.expectEqualStrings("relaxed/relaxed", sig.canonicalization);
+    try std.testing.expectEqualStrings("from:to", sig.headers);
+    try std.testing.expectEqualStrings("SIG2", sig.signature);
+    try std.testing.expectEqual(@as(?i64, 1800000000), sig.expiration);
 }

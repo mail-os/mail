@@ -166,9 +166,17 @@ pub fn appendMailboxes(a: std.mem.Allocator, list: []const u8, out: *std.ArrayLi
 /// Bcc lives only in the stored copy. Remove the field and any folded lines
 /// from a draft before submitting its MIME to recipients.
 pub fn withoutBcc(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    const body_start = if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |end| end + 4 else if (std.mem.indexOf(u8, raw, "\n\n")) |end| end + 2 else raw.len;
+    const crlf = std.mem.indexOf(u8, raw, "\r\n\r\n");
+    const lf = std.mem.indexOf(u8, raw, "\n\n");
+    const body_start = if (crlf) |c|
+        (if (lf) |l| (if (l < c) l + 2 else c + 4) else c + 4)
+    else if (lf) |l|
+        l + 2
+    else
+        raw.len;
     const headers = raw[0..body_start];
     var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
     var dropping = false;
     var pos: usize = 0;
     while (pos < headers.len) {
@@ -192,4 +200,12 @@ test "security: submission From has one unambiguous author" {
     }
     for ([_][]const u8{ "From: a@example.com\nFrom: b@example.com\n\n", "From: a@example.com, b@example.com\n\n", "From: victim@example.com, Alice <user@example.com>\n\n", "From: a@example.com\rBcc: b@example.com\n\n" }) |bad|
         try std.testing.expectError(error.InvalidFrom, author(a, bad));
+}
+
+test "withoutBcc preserves body when LF headers precede CRLF blank line in body" {
+    const a = std.testing.allocator;
+    const raw = "From: u@example.com\nBcc: secret@example.com\n\nBcc: not-a-header\r\n\r\nrest";
+    const stripped = try withoutBcc(a, raw);
+    defer a.free(stripped);
+    try std.testing.expectEqualStrings("From: u@example.com\n\nBcc: not-a-header\r\n\r\nrest", stripped);
 }
