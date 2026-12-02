@@ -1,5 +1,5 @@
 import ICAL from 'ical.js'
-import { utcDay, zonedDay } from './calendar-dates'
+import { allDayInstant, utcDay, zonedDay } from './calendar-dates'
 
 export type RepeatFrequency = 'none' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'custom'
 export type RepeatEnd = 'never' | 'count' | 'date'
@@ -63,7 +63,7 @@ export function recurrenceRule(repeat: CalendarRepeat, clock: CalendarWallTime, 
     source += `;COUNT=${repeat.count}`
   }
   if (repeat.end === 'date') {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(repeat.until) || repeat.until < clock.start.slice(0, 10))
+    if (allDayInstant(repeat.until) === null || repeat.until < clock.start.slice(0, 10))
       throw new Error('The last repeat date must be on or after the start.')
     let until: ICAL.Time
     if (clock.allDay || floating) {

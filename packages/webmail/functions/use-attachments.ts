@@ -17,6 +17,7 @@ export function useAttachments(account: () => string | undefined, limits: () => 
 
   function update(key: string, values: Partial<ComposeAttachment>): void { attachments.update(items => items.map(item => item.key === key ? { ...item, ...values } : item)) }
   async function runUpload(key: string): Promise<void> {
+    if (controllers.has(key)) return
     let file = files.get(key)
     const read = remoteFiles.get(key)
     const username = account()

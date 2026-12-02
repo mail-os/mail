@@ -211,3 +211,19 @@ test('respects repeat intervals and skips months that have no matching day', () 
     stamp('2026-03-02T00:00Z'), stamp('2028-03-02T00:00Z'),
   ])
 })
+
+test('rejects impossible repeat UNTIL dates and handles midnight DST transitions', () => {
+  expect(() => createSeriesSource('fixture', { start: '2026-02-01', end: '', zone, allDay: true },
+    { ...defaultRepeat, frequency: 'daily', end: 'date', until: '2026-02-31' }, {})).toThrow()
+
+  // America/Havana springs forward from 00:00 to 01:00 on 2026-03-08.
+  const havana = 'America/Havana'
+  const clock = { start: '2026-03-06T09:00', end: '', zone: havana, allDay: false }
+  const source = createSeriesSource('fixture', clock,
+    { ...defaultRepeat, frequency: 'daily', end: 'date', until: '2026-03-07' },
+    {}, calendarTimeZoneSource(havana)!)
+  expect(expand(source, '2026-03-01T00:00Z', '2026-03-10T00:00Z').map(event => event.start)).toEqual([
+    moment.tz('2026-03-06 09:00', havana).unix(),
+    moment.tz('2026-03-07 09:00', havana).unix(),
+  ])
+})

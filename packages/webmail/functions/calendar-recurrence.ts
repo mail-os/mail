@@ -1,5 +1,5 @@
 import ICAL from 'ical.js'
-import { addCalendarDays, eventOverlaps, instantForLocal, startOfZonedDay, utcDay, zonedDateTime } from './calendar-dates'
+import { addCalendarDays, allDayInstant, eventOverlaps, instantForLocal, startOfZonedDay, utcDay, zonedDateTime } from './calendar-dates'
 import { recurrenceRule, repeatFromEvent, timeFromStamp } from './calendar-repeat'
 import type { CalendarRepeat, CalendarWallTime } from './calendar-repeat'
 import { displayAlarms, reminderPreference, setReminder } from './calendar-alarms'
@@ -439,7 +439,8 @@ function setRepeat(event: Event, repeat: CalendarRepeat, clock: CalendarWallTime
   if (repeat.frequency === 'custom') return
   event.component.removeAllProperties('rrule')
   const cutoff = repeat.frequency !== 'none' && repeat.end === 'date' && repeat.until && !clock.allDay && !floating
-    ? instant(wallDate(`${repeat.until}T23:59:59`, false, event.startDate.zone), clock.zone, true) : undefined
+    ? (allDayInstant(repeat.until) !== null ? startOfZonedDay(addCalendarDays(repeat.until, 1), clock.zone) - 1 : null)
+    : undefined
   const rule = recurrenceRule(repeat, clock, floating, cutoff)
   if (rule) event.component.addPropertyWithValue('rrule', rule)
 }

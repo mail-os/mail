@@ -10,7 +10,7 @@ async function main(): Promise<void> {
     port: Number(process.env.PORT ?? 5173),
     async fetch(request) {
       const url = new URL(request.url)
-      if (url.pathname.startsWith('/webmail/api/') || url.pathname.startsWith('/webmail/auth/')) {
+      if (url.pathname.startsWith('/webmail/api/') || url.pathname.startsWith('/webmail/auth/') || url.pathname.startsWith('/webmail/public/')) {
         try {
           return await fetch(new URL(url.pathname + url.search, target), {
             method: request.method,
@@ -24,7 +24,21 @@ async function main(): Promise<void> {
       const appAsset = url.pathname.slice(1)
       if (Object.hasOwn(webmailAppAssets, appAsset))
         return new Response(Bun.file(`${dist}/${appAsset}`), { headers: { 'Content-Type': webmailAppAssets[appAsset] } })
-      const assets: Record<string, string> = { '/calendar': 'calendar.html', '/shared': 'shared.html', '/combined': 'combined.html', '/status': 'status.html', '/': 'index.html', '/login': 'login.html', '/forgot': 'recover.html', '/reset': 'recover.html', '/styles.css': 'styles.css' }
+      const assets: Record<string, string> = {
+        '/calendar': 'calendar.html',
+        '/shared': 'shared.html',
+        '/combined': 'combined.html',
+        '/status': 'status.html',
+        '/snapshot': 'snapshot.html',
+        '/file-link': 'file-link.html',
+        '/mailboxes': 'mailboxes.html',
+        '/': 'index.html',
+        '/login': 'login.html',
+        '/forgot': 'recover.html',
+        '/reset': 'recover.html',
+        '/styles.css': 'styles.css',
+        '/mail-notifications.js': 'mail-notifications.js',
+      }
       const file = assets[url.pathname]
       return file ? new Response(Bun.file(`${dist}/${file}`)) : new Response('Not found', { status: 404 })
     },

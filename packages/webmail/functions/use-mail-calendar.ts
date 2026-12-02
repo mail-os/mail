@@ -232,6 +232,7 @@ export function useMailCalendar(onAuthError: () => void, dialog: CalendarDialog)
   let settingsRequest: AbortController | undefined
   const api = createMailApi(account, () => {
     request?.abort()
+    mailSourceRequest?.abort()
     shareRequest?.abort()
     importRequest?.abort()
     settingsRequest?.abort()
@@ -246,6 +247,7 @@ export function useMailCalendar(onAuthError: () => void, dialog: CalendarDialog)
     calendarTasks.closeTasks()
     calendarTools.clearTools()
     freeTime.clearFreeTimeResults()
+    reminders.destroyReminders()
     onAuthError()
   })
   const showDayLabels = derived(() => !selectedShare() && !searchTerm() && calendars().length > 0)
@@ -734,6 +736,7 @@ export function useMailCalendar(onAuthError: () => void, dialog: CalendarDialog)
       calendarTasks.closeTasks()
       calendarTools.clearTools()
       freeTime.clearFreeTimeResults()
+      reminders.destroyReminders()
     },
   }
 }

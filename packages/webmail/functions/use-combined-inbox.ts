@@ -57,7 +57,7 @@ export function useCombinedInbox(signIn: () => void) {
     selection.set([])
   }
 
-  async function refresh() {
+  async function refresh(retries = 0) {
     if (!active || !user() || busy()) return
     pending?.abort()
     const request = new AbortController()
@@ -74,7 +74,12 @@ export function useCombinedInbox(signIn: () => void) {
       if (result.items.some(row => row.source.id && !available.has(row.source.id))) {
         // The accounts lookup can finish before or after the list lookup.
         hideStaleResults()
-        await refresh()
+        if (retries < 1) {
+          await refresh(retries + 1)
+          return
+        }
+        error.set('Combined inbox accounts are out of sync. Please try again.')
+        scanNotice = true
         return
       }
       accounts.set(linked.accounts)
@@ -87,9 +92,9 @@ export function useCombinedInbox(signIn: () => void) {
     }
     catch (cause) {
       if (pending !== request || !active) return
-      if (cause instanceof MailApiError && cause.code === 'linked_account_unavailable') {
+      if (cause instanceof MailApiError && cause.code === 'linked_account_unavailable' && retries < 1) {
         hideStaleResults()
-        void refresh()
+        void refresh(retries + 1)
         return
       }
       error.set(cause instanceof Error ? cause.message : 'The combined inbox could not be loaded.')
