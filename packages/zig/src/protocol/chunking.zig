@@ -18,8 +18,8 @@ pub const ChunkingHandler = struct {
     /// Process BDAT command
     /// Format: BDAT <chunk-size> [LAST]
     pub fn handleBDAT(self: *ChunkingHandler, command: []const u8, stream: anytype) !BDATResult {
-        // Parse BDAT command
-        var parts = std.mem.splitScalar(u8, command, ' ');
+        // Parse BDAT command (case-insensitive LAST, tolerate multiple spaces)
+        var parts = std.mem.tokenizeAny(u8, command, " \t\r\n");
         _ = parts.next(); // Skip "BDAT"
 
         const size_str = parts.next() orelse return error.InvalidBDATCommand;
@@ -28,8 +28,7 @@ pub const ChunkingHandler = struct {
         // Check if this is the LAST chunk
         const is_last = blk: {
             if (parts.next()) |next_part| {
-                const trimmed = std.mem.trim(u8, next_part, " \r\n");
-                break :blk std.mem.eql(u8, trimmed, "LAST");
+                break :blk std.ascii.eqlIgnoreCase(next_part, "LAST");
             }
             break :blk false;
         };
@@ -67,18 +66,26 @@ pub const ChunkingHandler = struct {
     /// capped at max_message_size; an announcement beyond that is hostile and
     /// the connection will be dropped anyway.
     pub fn drainBDAT(self: *ChunkingHandler, command: []const u8, stream: anytype) void {
-        var parts = std.mem.splitScalar(u8, command, ' ');
+        _ = self.drainBDATComplete(command, stream);
+    }
+
+    /// Returns true only when the full announced chunk was consumed. Returning
+    /// false signals the caller must close the connection rather than parse
+    /// leftover payload bytes as subsequent SMTP commands.
+    pub fn drainBDATComplete(self: *ChunkingHandler, command: []const u8, stream: anytype) bool {
+        var parts = std.mem.tokenizeAny(u8, command, " \t\r\n");
         _ = parts.next(); // Skip "BDAT"
-        const size_str = std.mem.trim(u8, parts.next() orelse return, " \t\r\n");
-        const chunk_size = std.fmt.parseInt(usize, size_str, 10) catch return;
+        const size_str = parts.next() orelse return true;
+        const chunk_size = std.fmt.parseInt(usize, size_str, 10) catch return true;
 
         var remaining = @min(chunk_size, self.max_message_size);
         var buf: [4096]u8 = undefined;
         while (remaining > 0) {
-            const n = stream.read(buf[0..@min(buf.len, remaining)]) catch return;
-            if (n == 0) return;
+            const n = stream.read(buf[0..@min(buf.len, remaining)]) catch return false;
+            if (n == 0) return false;
             remaining -= n;
         }
+        return chunk_size <= self.max_message_size;
     }
 
     /// Accumulate message chunks

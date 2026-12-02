@@ -910,88 +910,60 @@ pub const ConnectionWrapper = struct {
                     return to_copy;
                 }
 
-                // Try to decrypt pre-existing ciphertext first (e.g. leftover from STARTTLS handshake)
-                if (self.ciphertext_len > 0) {
-                    var decrypt_buf: [16384]u8 = undefined;
-                    const dec_result = tls_conn.decrypt(self.ciphertext_accum[0..self.ciphertext_len], &decrypt_buf) catch |err| {
-                        logger.err("TLS decrypt error (pre-existing): {}", .{err});
-                        return error.TlsDecryptFailed;
-                    };
-
-                    if (dec_result.ciphertext_pos > 0) {
-                        const remaining = self.ciphertext_len - dec_result.ciphertext_pos;
-                        if (remaining > 0) {
-                            std.mem.copyForwards(u8, &self.ciphertext_accum, self.ciphertext_accum[dec_result.ciphertext_pos..self.ciphertext_len]);
-                        }
-                        self.ciphertext_len = remaining;
-                    }
-
-                    if (dec_result.closed) return 0;
-
-                    if (dec_result.cleartext.len > 0) {
-                        const to_copy = @min(dec_result.cleartext.len, buffer.len);
-                        @memcpy(buffer[0..to_copy], dec_result.cleartext[0..to_copy]);
-                        if (dec_result.cleartext.len > to_copy) {
-                            const excess = dec_result.cleartext.len - to_copy;
-                            @memcpy(self.cleartext_buf[0..excess], dec_result.cleartext[to_copy..]);
-                            self.cleartext_start = 0;
-                            self.cleartext_end = excess;
-                        }
-                        return to_copy;
-                    }
-                    // Pre-existing data wasn't a complete TLS record, fall through to read more
-                }
-
-                // Need to read and decrypt more data
-                var recv_buf: [tls.input_buffer_len]u8 = undefined;
-                const bytes_read = self.tcp_conn.read(recv_buf[0..]) catch |err| {
-                    return err;
-                };
-                if (bytes_read == 0) return 0;
-
-                // Accumulate ciphertext
-                if (self.ciphertext_len + bytes_read <= self.ciphertext_accum.len) {
-                    @memcpy(self.ciphertext_accum[self.ciphertext_len..][0..bytes_read], recv_buf[0..bytes_read]);
-                    self.ciphertext_len += bytes_read;
-                } else {
-                    return error.BufferOverflow;
-                }
-
-                // Try to decrypt
                 var decrypt_buf: [16384]u8 = undefined;
-                const dec_result = tls_conn.decrypt(self.ciphertext_accum[0..self.ciphertext_len], &decrypt_buf) catch |err| {
-                    logger.err("TLS decrypt error: {}", .{err});
-                    return error.TlsDecryptFailed;
-                };
+                var recv_buf: [tls.input_buffer_len]u8 = undefined;
+                var empty_reads: usize = 0;
+                const max_empty_reads: usize = 256;
 
-                // Remove consumed ciphertext
-                if (dec_result.ciphertext_pos > 0) {
-                    const remaining = self.ciphertext_len - dec_result.ciphertext_pos;
-                    if (remaining > 0) {
-                        std.mem.copyForwards(u8, &self.ciphertext_accum, self.ciphertext_accum[dec_result.ciphertext_pos..self.ciphertext_len]);
+                while (true) {
+                    // Try to decrypt any buffered ciphertext first (e.g. leftover from STARTTLS handshake)
+                    if (self.ciphertext_len > 0) {
+                        const dec_result = tls_conn.decrypt(self.ciphertext_accum[0..self.ciphertext_len], &decrypt_buf) catch |err| {
+                            logger.err("TLS decrypt error: {}", .{err});
+                            return error.TlsDecryptFailed;
+                        };
+
+                        if (dec_result.ciphertext_pos > 0) {
+                            const remaining = self.ciphertext_len - dec_result.ciphertext_pos;
+                            if (remaining > 0) {
+                                std.mem.copyForwards(u8, &self.ciphertext_accum, self.ciphertext_accum[dec_result.ciphertext_pos..self.ciphertext_len]);
+                            }
+                            self.ciphertext_len = remaining;
+                        }
+
+                        if (dec_result.closed) return 0;
+
+                        if (dec_result.cleartext.len > 0) {
+                            const to_copy = @min(dec_result.cleartext.len, buffer.len);
+                            @memcpy(buffer[0..to_copy], dec_result.cleartext[0..to_copy]);
+                            if (dec_result.cleartext.len > to_copy) {
+                                const excess = dec_result.cleartext.len - to_copy;
+                                @memcpy(self.cleartext_buf[0..excess], dec_result.cleartext[to_copy..]);
+                                self.cleartext_start = 0;
+                                self.cleartext_end = excess;
+                            }
+                            return to_copy;
+                        }
                     }
-                    self.ciphertext_len = remaining;
-                }
 
-                if (dec_result.closed) return 0;
-
-                // Return decrypted data
-                if (dec_result.cleartext.len > 0) {
-                    const to_copy = @min(dec_result.cleartext.len, buffer.len);
-                    @memcpy(buffer[0..to_copy], dec_result.cleartext[0..to_copy]);
-
-                    // Buffer any excess cleartext for next read
-                    if (dec_result.cleartext.len > to_copy) {
-                        const excess = dec_result.cleartext.len - to_copy;
-                        @memcpy(self.cleartext_buf[0..excess], dec_result.cleartext[to_copy..]);
-                        self.cleartext_start = 0;
-                        self.cleartext_end = excess;
+                    empty_reads += 1;
+                    if (empty_reads > max_empty_reads) {
+                        return error.TlsDecryptFailed;
                     }
-                    return to_copy;
-                }
 
-                // No cleartext yet, try again (TLS record not complete)
-                return self.rawRead(buffer);
+                    // Need to read more ciphertext bytes from the TCP socket
+                    const bytes_read = self.tcp_conn.read(recv_buf[0..]) catch |err| {
+                        return err;
+                    };
+                    if (bytes_read == 0) return 0;
+
+                    if (self.ciphertext_len + bytes_read <= self.ciphertext_accum.len) {
+                        @memcpy(self.ciphertext_accum[self.ciphertext_len..][0..bytes_read], recv_buf[0..bytes_read]);
+                        self.ciphertext_len += bytes_read;
+                    } else {
+                        return error.BufferOverflow;
+                    }
+                }
             }
             return error.TlsNotActive;
         }
@@ -1001,27 +973,40 @@ pub const ConnectionWrapper = struct {
     pub fn write(self: *ConnectionWrapper, data: []const u8) !usize {
         if (self.using_tls) {
             if (self.tls_conn) |*tls_conn| {
-                // Encrypt the data
                 var send_buf: [tls.output_buffer_len]u8 = undefined;
-                const enc_result = tls_conn.encrypt(data, &send_buf) catch |err| {
-                    logger.err("TLS encrypt error: {}", .{err});
-                    return error.TlsEncryptFailed;
-                };
-
-                // Write encrypted data to socket
-                var sent: usize = 0;
-                while (sent < enc_result.ciphertext.len) {
-                    const n = self.tcp_conn.write(enc_result.ciphertext[sent..]) catch |err| {
-                        return err;
+                var offset: usize = 0;
+                while (offset < data.len) {
+                    const enc_result = tls_conn.encrypt(data[offset..], &send_buf) catch |err| {
+                        logger.err("TLS encrypt error: {}", .{err});
+                        return error.TlsEncryptFailed;
                     };
-                    if (n == 0) return error.ConnectionClosed;
-                    sent += n;
+                    if (enc_result.cleartext_pos == 0 and enc_result.ciphertext.len == 0) {
+                        return error.TlsEncryptFailed;
+                    }
+
+                    var sent: usize = 0;
+                    while (sent < enc_result.ciphertext.len) {
+                        const n = self.tcp_conn.write(enc_result.ciphertext[sent..]) catch |err| {
+                            return err;
+                        };
+                        if (n == 0) return error.ConnectionClosed;
+                        sent += n;
+                    }
+                    offset += enc_result.cleartext_pos;
                 }
                 return data.len;
             }
             return error.TlsNotActive;
         }
-        return self.tcp_conn.write(data);
+        var total_written: usize = 0;
+        while (total_written < data.len) {
+            const n = self.tcp_conn.write(data[total_written..]) catch |err| {
+                return err;
+            };
+            if (n == 0) return error.ConnectionClosed;
+            total_written += n;
+        }
+        return total_written;
     }
 
     pub fn upgradeToTls(self: *ConnectionWrapper, tls_conn_param: tls.nonblock.Connection) void {
@@ -1319,7 +1304,9 @@ pub const Session = struct {
             .MAIL => try self.handleMail(writer, line),
             .RCPT => try self.handleRcpt(writer, line),
             .DATA => try self.handleData(writer),
-            .BDAT => try self.handleBDAT(writer, line),
+            .BDAT => {
+                if (try self.handleBDAT(writer, line)) return true;
+            },
             .RSET => try self.handleRset(writer),
             .NOOP => try self.sendResponse(writer, 250, "OK", null),
             .QUIT => {
@@ -1494,38 +1481,57 @@ pub const Session = struct {
         const addr_start = std.mem.indexOf(u8, addr_part, "<");
         const addr_end = std.mem.indexOf(u8, addr_part, ">");
 
+        var size_overflow = false;
         if (addr_start != null and addr_end != null and addr_end.? > addr_start.?) {
             addr = addr_part[addr_start.? + 1 .. addr_end.?];
 
-            // Check for SIZE parameter after the address
+            // Check for SIZE parameter after the address (case-insensitive)
             const after_addr = addr_part[addr_end.? + 1 ..];
-            if (std.mem.indexOf(u8, after_addr, "SIZE=")) |size_pos| {
-                const size_part = after_addr[size_pos + 5 ..];
-                var size_end: usize = 0;
-                while (size_end < size_part.len and std.ascii.isDigit(size_part[size_end])) {
-                    size_end += 1;
-                }
-                // Cap at 15 digits to prevent overflow (max u64 is 20 digits)
-                if (size_end > 0 and size_end <= 15) {
-                    declared_size = std.fmt.parseInt(usize, size_part[0..size_end], 10) catch null;
+            var params = std.mem.tokenizeAny(u8, after_addr, " \t");
+            while (params.next()) |param| {
+                if (param.len > 5 and std.ascii.eqlIgnoreCase(param[0..5], "SIZE=")) {
+                    const size_str = param[5..];
+                    var size_end: usize = 0;
+                    while (size_end < size_str.len and std.ascii.isDigit(size_str[size_end])) {
+                        size_end += 1;
+                    }
+                    if (size_end > 0) {
+                        if (size_end > 15) {
+                            size_overflow = true;
+                        } else {
+                            declared_size = std.fmt.parseInt(usize, size_str[0..size_end], 10) catch {
+                                size_overflow = true;
+                                break;
+                            };
+                        }
+                    }
                 }
             }
         } else {
             // Fallback: trim the whole thing
             addr = std.mem.trim(u8, addr_part, " \t<>");
-            // Still check for SIZE
+            // Still check for SIZE (case-insensitive)
             if (std.mem.indexOf(u8, addr, " ")) |space_pos| {
                 const rest = addr[space_pos..];
                 addr = addr[0..space_pos];
-                if (std.mem.indexOf(u8, rest, "SIZE=")) |size_pos| {
-                    const size_part = rest[size_pos + 5 ..];
-                    var size_end: usize = 0;
-                    while (size_end < size_part.len and std.ascii.isDigit(size_part[size_end])) {
-                        size_end += 1;
-                    }
-                    // Cap at 15 digits to prevent overflow
-                    if (size_end > 0 and size_end <= 15) {
-                        declared_size = std.fmt.parseInt(usize, size_part[0..size_end], 10) catch null;
+                var params = std.mem.tokenizeAny(u8, rest, " \t");
+                while (params.next()) |param| {
+                    if (param.len > 5 and std.ascii.eqlIgnoreCase(param[0..5], "SIZE=")) {
+                        const size_str = param[5..];
+                        var size_end: usize = 0;
+                        while (size_end < size_str.len and std.ascii.isDigit(size_str[size_end])) {
+                            size_end += 1;
+                        }
+                        if (size_end > 0) {
+                            if (size_end > 15) {
+                                size_overflow = true;
+                            } else {
+                                declared_size = std.fmt.parseInt(usize, size_str[0..size_end], 10) catch {
+                                    size_overflow = true;
+                                    break;
+                                };
+                            }
+                        }
                     }
                 }
             }
@@ -1553,12 +1559,10 @@ pub const Session = struct {
         }
 
         // Validate declared size against max message size
-        if (declared_size) |size| {
-            if (size > self.config.max_message_size) {
-                try self.sendResponse(writer, 552, "Message size exceeds fixed maximum message size", null);
-                self.logger.logSecurityEvent(self.remote_addr, "Message size too large");
-                return;
-            }
+        if (size_overflow or (declared_size != null and declared_size.? > self.config.max_message_size)) {
+            try self.sendResponse(writer, 552, "Message size exceeds fixed maximum message size", null);
+            self.logger.logSecurityEvent(self.remote_addr, "Message size too large");
+            return;
         }
 
         if (self.mail_from) |old| {
@@ -1596,7 +1600,18 @@ pub const Session = struct {
         };
 
         const addr_part = line[to_start + 3 ..];
-        var addr = std.mem.trim(u8, addr_part, " \t<>");
+        const rcpt_start = std.mem.indexOfScalar(u8, addr_part, '<');
+        const rcpt_end = std.mem.indexOfScalar(u8, addr_part, '>');
+        var addr: []const u8 = undefined;
+        if (rcpt_start != null and rcpt_end != null and rcpt_end.? > rcpt_start.?) {
+            // Strip any trailing ESMTP parameters (e.g. NOTIFY=FAILURE, ORCPT=...)
+            addr = addr_part[rcpt_start.? + 1 .. rcpt_end.?];
+        } else {
+            addr = std.mem.trim(u8, addr_part, " \t<>");
+            if (std.mem.indexOfAny(u8, addr, " \t")) |space_pos| {
+                addr = addr[0..space_pos];
+            }
+        }
 
         if (addr.len == 0) {
             try self.sendResponse(writer, 501, "Invalid recipient address", null);
@@ -2127,16 +2142,16 @@ pub const Session = struct {
         return report;
     }
 
-    fn handleBDAT(self: *Session, writer: anytype, line: []const u8) !void {
+    fn handleBDAT(self: *Session, writer: anytype, line: []const u8) !bool {
         // Any rejection of a BDAT command must still consume the announced
         // payload (see drainBDAT): the client pipelines the chunk bytes right
         // behind the command, and without the drain they would be parsed as
         // SMTP commands. This is exactly what a greylist 451 at RCPT followed
         // by Gmail's pipelined BDAT used to do to the session.
         if (self.state != .RcptTo and self.state != .Data) {
-            self.chunking_handler.drainBDAT(line, &self.conn_wrapper);
+            const drained = self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
             try self.sendResponse(writer, 503, "Bad sequence of commands", null);
-            return;
+            return !drained;
         }
 
         // Initialize BDAT session if not already started
@@ -2147,39 +2162,34 @@ pub const Session = struct {
 
         // Check rate limit before accepting chunk
         const allowed = self.chargeMessageQuota() catch {
-            self.chunking_handler.drainBDAT(line, &self.conn_wrapper);
+            const drained = self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
             try self.sendResponse(writer, 451, "Internal error checking rate limit", null);
-            return;
+            return !drained;
         };
 
         if (!allowed) {
             self.logger.logSecurityEvent(self.remote_addr, "Rate limit exceeded");
-            self.chunking_handler.drainBDAT(line, &self.conn_wrapper);
+            const drained = self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
             try self.sendResponse(writer, 450, "Rate limit exceeded, try again later", null);
-            return;
+            return !drained;
         }
 
         // Process BDAT command
         const result = self.chunking_handler.handleBDAT(line, &self.conn_wrapper) catch |err| {
             // ChunkTooLarge fails before any payload byte is read — drain so
-            // the oversized chunk doesn't get parsed as commands. Other errors
-            // are parse failures (size unknown, nothing to drain) or read
-            // failures (connection already broken).
-            //
-            // Either way the transaction is over. Resetting it (rather than
-            // only dropping the chunks received so far) matters: the client
-            // has usually pipelined more BDATs, and with the state left at
-            // .Data they would start a fresh message and deliver its tail
-            // as if it were the whole thing. Reset, they get 503 and drain.
+            // the oversized chunk doesn't get parsed as commands. If the chunk
+            // exceeds max_message_size and cannot be drained cleanly, close
+            // the session to prevent SMTP command smuggling.
             self.logger.err("BDAT error: {}", .{err});
+            var close_session = false;
             if (err == error.ChunkTooLarge) {
-                self.chunking_handler.drainBDAT(line, &self.conn_wrapper);
+                close_session = !self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
                 try self.sendResponse(writer, 552, "5.3.4 Message size exceeds fixed maximum message size", null);
             } else {
                 try self.sendResponse(writer, 500, "BDAT command failed", null);
             }
             self.resetTransactionState();
-            return;
+            return close_session;
         };
 
         // Add chunk to session, enforcing the message size across chunks:
@@ -2190,14 +2200,14 @@ pub const Session = struct {
                 self.logger.warn("SMTP: BDAT message from {s} over the {d}-byte limit, rejected", .{ self.remote_addr, self.config.max_message_size });
                 try self.sendResponse(writer, 552, "5.3.4 Message size exceeds fixed maximum message size", null);
                 self.resetTransactionState();
-                return;
+                return false;
             }
             session.addChunk(result.chunk_data, result.is_last) catch |err| {
                 self.chunking_handler.freeChunk(result.chunk_data);
                 self.logger.err("BDAT session error: {}", .{err});
                 try self.sendResponse(writer, 554, "5.3.0 Transaction failed", null);
                 self.resetTransactionState();
-                return;
+                return false;
             };
         }
 
@@ -2210,7 +2220,7 @@ pub const Session = struct {
                     var s = session.*;
                     s.deinit();
                     self.bdat_session = null;
-                    return;
+                    return false;
                 };
                 defer self.allocator.free(message);
 
@@ -2226,12 +2236,12 @@ pub const Session = struct {
                 msg_buf.appendSlice(self.allocator, message) catch {
                     try self.sendResponse(writer, 451, "Temporary message processing failure", null);
                     self.resetTransactionState();
-                    return;
+                    return false;
                 };
                 if (!(self.authorizeSubmission(&msg_buf) catch false)) {
                     try self.sendResponse(writer, 550, "5.7.1 Message author is not authorized for this account", null);
                     self.resetTransactionState();
-                    return;
+                    return false;
                 }
                 var sent_arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer sent_arena.deinit();
@@ -2252,7 +2262,7 @@ pub const Session = struct {
                         // Full transaction reset (frees the BDAT session and
                         // the envelope) so a follow-up MAIL starts clean.
                         self.resetTransactionState();
-                        return;
+                        return false;
                     }
                     if (self.config.spam_filter_enabled) {
                         const report = self.scoreSpam(&msg_buf, auth_res);
@@ -2261,7 +2271,7 @@ pub const Session = struct {
                                 self.logger.info("Spam rejected from {s} (score {d:.1})", .{ self.remote_addr, report.score });
                                 try self.sendResponse(writer, 550, "5.7.1 Message rejected as spam", null);
                                 self.resetTransactionState();
-                                return;
+                                return false;
                             },
                             .junk => to_junk = true,
                             .accept => {},
@@ -2269,7 +2279,7 @@ pub const Session = struct {
                     }
                 }
 
-                if (!try self.saveScannedMessage(writer, &msg_buf, to_junk, verified_author, sent)) return;
+                if (!try self.saveScannedMessage(writer, &msg_buf, to_junk, verified_author, sent)) return false;
 
                 self.logger.logMessageReceived(
                     self.mail_from orelse "unknown",
@@ -2292,6 +2302,7 @@ pub const Session = struct {
             // More chunks expected
             try self.sendResponse(writer, 250, "OK: Chunk accepted", null);
         }
+        return false;
     }
 
     /// Clear the current mail transaction (envelope + any BDAT session) and

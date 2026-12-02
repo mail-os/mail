@@ -51,7 +51,6 @@ pub fn readFileToEnd(allocator: std.mem.Allocator, file: std.Io.File, max_size: 
     const total_read = try file.readPositionalAll(io, data, 0);
 
     if (total_read != size) {
-        allocator.free(data);
         return error.UnexpectedEndOfFile;
     }
     return data;

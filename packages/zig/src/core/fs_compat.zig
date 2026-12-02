@@ -189,8 +189,24 @@ pub const Dir = struct {
         var buf: [8192]u8 = undefined;
         while (true) {
             const n = std.c.read(src_fd, &buf, buf.len);
-            if (n <= 0) break;
-            _ = std.c.write(dst_fd, &buf, @intCast(n));
+            if (n < 0) {
+                const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+                if (err == .INTR) continue;
+                return error.SystemResources;
+            }
+            if (n == 0) break;
+            const count: usize = @intCast(n);
+            var written: usize = 0;
+            while (written < count) {
+                const w = std.c.write(dst_fd, buf[written..count].ptr, count - written);
+                if (w < 0) {
+                    const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+                    if (err == .INTR) continue;
+                    return error.SystemResources;
+                }
+                if (w == 0) return error.SystemResources;
+                written += @intCast(w);
+            }
         }
     }
 
@@ -222,7 +238,12 @@ pub const File = struct {
         var total: usize = 0;
         while (total < buf.len) {
             const n = std.c.read(self.handle, buf[total..].ptr, buf.len - total);
-            if (n <= 0) break;
+            if (n < 0) {
+                const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+                if (err == .INTR) continue;
+                return error.SystemResources;
+            }
+            if (n == 0) break;
             total += @intCast(n);
         }
         return total;
@@ -450,15 +471,20 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
             buf = try allocator.realloc(buf, buf.len * 2);
         }
         const n = std.c.read(fd, buf[total..].ptr, buf.len - total);
-        if (n <= 0) break;
+        if (n < 0) {
+            const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+            if (err == .INTR) continue;
+            return error.SystemResources;
+        }
+        if (n == 0) break;
         total += @intCast(n);
     }
 
-    // Shrink to actual size
+    // Shrink to actual size (never return a sub-slice with mismatched capacity)
     if (total == 0) {
         allocator.free(buf);
         return allocator.dupe(u8, "");
     }
 
-    return allocator.realloc(buf, total) catch buf[0..total];
+    return try allocator.realloc(buf, total);
 }

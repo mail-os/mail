@@ -72,7 +72,6 @@ pub const PathSanitizer = struct {
         // Verify resolved path is within base directory
         if (!std.mem.startsWith(u8, resolved, base_real)) {
             std.log.warn("Path escapes base directory - resolved: {s}, base: {s}", .{ resolved, base_real });
-            allocator.free(resolved);
             return error.PathTraversalAttempt;
         }
 
@@ -81,7 +80,6 @@ pub const PathSanitizer = struct {
             const next_char = resolved[base_real.len];
             if (next_char != '/' and next_char != '\\') {
                 std.log.warn("Path escape attempt via similar prefix: {s}", .{resolved});
-                allocator.free(resolved);
                 return error.PathTraversalAttempt;
             }
         }
@@ -105,9 +103,15 @@ pub const PathSanitizer = struct {
         const base_real = try std.fs.realpathAlloc(allocator, base_path);
         defer allocator.free(base_real);
 
-        // Verify directory is within base
+        // Verify directory is within base (including path-separator boundary check)
         if (!std.mem.startsWith(u8, dir_resolved, base_real)) {
             return error.PathTraversalAttempt;
+        }
+        if (dir_resolved.len > base_real.len) {
+            const next_char = dir_resolved[base_real.len];
+            if (next_char != '/' and next_char != '\\') {
+                return error.PathTraversalAttempt;
+            }
         }
 
         // Return the joined path as-is since it's safe

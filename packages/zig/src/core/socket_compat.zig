@@ -184,10 +184,10 @@ pub const Server = struct {
     };
 
     pub fn accept(self: *Server) AcceptError!Connection {
-        var client_addr: posix.sockaddr = undefined;
-        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr);
+        var client_addr: posix.sockaddr.storage = undefined;
+        var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
         // Use raw syscall to avoid Zig 0.16 error type mismatch
-        const rc = std.c.accept(self.fd, &client_addr, &addr_len);
+        const rc = std.c.accept(self.fd, @ptrCast(&client_addr), &addr_len);
         if (rc < 0) {
             const err: posix.E = @fromBackingInt(@intCast(std.c._errno().*));
             return switch (err) {
@@ -201,6 +201,12 @@ pub const Server = struct {
             };
         }
         const fd: posix.socket_t = @intCast(rc);
+
+        // Prevent accepted client sockets from leaking into child processes.
+        const fd_flags = std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0));
+        if (fd_flags >= 0) {
+            _ = std.c.fcntl(fd, std.c.F.SETFD, fd_flags | @as(c_int, std.c.FD_CLOEXEC));
+        }
 
         // Set TCP_NODELAY to disable Nagle's algorithm for TLS handshake
         // This ensures all TLS records are sent immediately without coalescing
@@ -237,12 +243,12 @@ pub const Server = struct {
         var conn = Connection{ .fd = fd };
         // Record the peer IP as text (for SPF/DNSBL/logging). Best-effort and
         // defensive: any unexpected family just leaves peer_ip_len = 0.
-        if (client_addr.family == posix.AF.INET) {
+        if (client_addr.family == posix.AF.INET and addr_len >= @sizeOf(posix.sockaddr.in)) {
             const sin: *align(1) const posix.sockaddr.in = @ptrCast(&client_addr);
             const a: [4]u8 = @bitCast(sin.addr);
             const s = std.fmt.bufPrint(&conn.peer_ip_buf, "{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] }) catch "";
             conn.peer_ip_len = s.len;
-        } else if (client_addr.family == posix.AF.INET6) {
+        } else if (client_addr.family == posix.AF.INET6 and addr_len >= @sizeOf(posix.sockaddr.in6)) {
             const sin6: *align(1) const posix.sockaddr.in6 = @ptrCast(&client_addr);
             const g = sin6.addr;
             const s = std.fmt.bufPrint(&conn.peer_ip_buf, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{ g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15] }) catch "";
