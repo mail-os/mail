@@ -89,9 +89,10 @@ pub const CSRFManager = struct {
 
         // Check if expired
         if (entry.value_ptr.expires_at < now) {
-            // Remove expired token
-            self.allocator.free(entry.key_ptr.*);
-            _ = self.tokens.remove(token);
+            // Remove expired token safely (remove BEFORE freeing the map key)
+            if (self.tokens.fetchRemove(token)) |kv| {
+                self.allocator.free(kv.key);
+            }
             return false;
         }
 
@@ -100,12 +101,11 @@ pub const CSRFManager = struct {
             return false;
         }
 
-        // Mark as used (one-time use)
+        // Mark as used and remove token after use for security
         entry.value_ptr.used = true;
-
-        // Remove token after use for security
-        self.allocator.free(entry.key_ptr.*);
-        _ = self.tokens.remove(token);
+        if (self.tokens.fetchRemove(token)) |kv| {
+            self.allocator.free(kv.key);
+        }
 
         return true;
     }

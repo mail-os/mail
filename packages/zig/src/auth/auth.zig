@@ -97,8 +97,10 @@ pub const NonceManager = struct {
         self.nonces.deinit();
     }
 
-    /// Generate a new cryptographically random nonce (no predictable components)
-    pub fn generateNonce(self: *NonceManager) ![]const u8 {
+    /// Generate a new cryptographically random nonce (no predictable components).
+    /// Returns the 64-byte hex nonce by value so callers never hold a dangling
+    /// pointer into `self.nonces` after releasing `self.mutex`.
+    pub fn generateNonce(self: *NonceManager) ![64]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -129,7 +131,7 @@ pub const NonceManager = struct {
         }
 
         try self.nonces.put(nonce, .{ .created = now });
-        return nonce;
+        return hex_buf;
     }
 
     /// Validate a nonce (check it exists and hasn't expired)
@@ -609,11 +611,13 @@ pub const AuthBackend = struct {
             return null;
         }
 
-        // Determine algorithm: prefer SHA-256, fall back to MD5
-        const use_sha256 = if (params.algorithm) |algo|
-            std.ascii.eqlIgnoreCase(algo, "SHA-256")
-        else
-            false;
+        // Determine algorithm: accept SHA-256 or MD5 (reject unknown algorithms)
+        const use_sha256 = if (params.algorithm) |algo| blk: {
+            if (std.ascii.eqlIgnoreCase(algo, "SHA-256")) break :blk true;
+            if (std.ascii.eqlIgnoreCase(algo, "MD5")) break :blk false;
+            log.warn("Digest auth: unsupported algorithm", .{});
+            return null;
+        } else false;
 
         // Get the stored HA1 for Digest auth
         const ha1 = user.digest_ha1 orelse {
@@ -623,6 +627,10 @@ pub const AuthBackend = struct {
 
         // Expected response length: 64 for SHA-256, 32 for MD5
         const expected_len: usize = if (use_sha256) 64 else 32;
+        if (ha1.len != expected_len) {
+            log.warn("Digest auth: stored HA1 length does not match algorithm", .{});
+            return null;
+        }
 
         // Compute HA2 = Hash(method:uri)
         var ha2_input_buf: [512]u8 = undefined;
@@ -706,7 +714,7 @@ pub const AuthBackend = struct {
     }
 
     /// Generate a new nonce for Digest authentication
-    pub fn generateNonce(self: *AuthBackend) ![]const u8 {
+    pub fn generateNonce(self: *AuthBackend) ![64]u8 {
         return try self.nonce_manager.generateNonce();
     }
 };
@@ -761,7 +769,7 @@ pub fn decodeBasicAuthCredentials(allocator: std.mem.Allocator, encoded: []const
     const decoded = try allocator.alloc(u8, decoded_len);
     defer {
         // SECURITY: Zero decoded credentials before freeing to prevent memory disclosure
-        @memset(decoded, 0);
+        std.crypto.secureZero(u8, decoded);
         allocator.free(decoded);
     }
 
@@ -772,8 +780,10 @@ pub fn decodeBasicAuthCredentials(allocator: std.mem.Allocator, encoded: []const
     const username = decoded[0..colon_pos];
     const password = decoded[colon_pos + 1 ..];
 
+    const username_dup = try allocator.dupe(u8, username);
+    errdefer allocator.free(username_dup);
     return Credentials{
-        .username = try allocator.dupe(u8, username),
+        .username = username_dup,
         .password = try allocator.dupe(u8, password),
     };
 }
@@ -1616,10 +1626,7 @@ test "security: Digest nonces have one concurrent consumer" {
     var manager = NonceManager.init(a);
     defer manager.deinit();
     const generated = try manager.generateNonce();
-    // The manager frees its map key when a request consumes the proof. Each
-    // HTTP request has its own header copy, represented by this stable slice.
-    const nonce = try a.dupe(u8, generated);
-    defer a.free(nonce);
+    const nonce: []const u8 = &generated;
     var winners = std.atomic.Value(usize).init(0);
     var ready = std.atomic.Value(bool).init(false);
     const Worker = struct {
@@ -1681,20 +1688,20 @@ test "security: repeated Digest requests and stale challenges do not exhaust fai
     backend.login_limiter.max_auth_attempts = 1;
     const nonce = try backend.generateNonce();
     for (1..21) |count| {
-        const header = try testDigestHeader(a, nonce, @intCast(count));
+        const header = try testDigestHeader(a, &nonce, @intCast(count));
         defer a.free(header);
         const user = (try backend.verifyDigestAuthForPeer("192.0.2.1", header, "GET", "/dir/index.html", "CalDAV/CardDAV Server")) orelse return error.TestExpectedAuthentication;
         a.free(user);
     }
-    const expired = try testDigestHeader(a, nonce, 21);
+    const expired = try testDigestHeader(a, &nonce, 21);
     defer a.free(expired);
-    backend.nonce_manager.nonces.getPtr(nonce).?.created -= backend.nonce_manager.max_age_seconds;
+    backend.nonce_manager.nonces.getPtr(&nonce).?.created -= backend.nonce_manager.max_age_seconds;
     for (0..20) |_| {
         try std.testing.expectError(error.StaleDigestNonce, backend.verifyDigestAuthForPeer("192.0.2.1", expired, "GET", "/dir/index.html", "CalDAV/CardDAV Server"));
     }
     // A fresh challenge still works after repeated stale refreshes.
     const fresh = try backend.generateNonce();
-    const header = try testDigestHeader(a, fresh, 1);
+    const header = try testDigestHeader(a, &fresh, 1);
     defer a.free(header);
     const user = (try backend.verifyDigestAuthForPeer("192.0.2.1", header, "GET", "/dir/index.html", "CalDAV/CardDAV Server")) orelse return error.TestExpectedAuthentication;
     a.free(user);
@@ -1704,9 +1711,9 @@ test "security: Digest nonce expiry between validation and consumption stays sta
     var manager = NonceManager.init(std.testing.allocator);
     defer manager.deinit();
     const nonce = try manager.generateNonce();
-    try std.testing.expect(manager.validateNonce(nonce));
-    manager.nonces.getPtr(nonce).?.created -= manager.max_age_seconds;
-    try std.testing.expectError(error.StaleDigestNonce, manager.consumeNonce(nonce, 1));
+    try std.testing.expect(manager.validateNonce(&nonce));
+    manager.nonces.getPtr(&nonce).?.created -= manager.max_age_seconds;
+    try std.testing.expectError(error.StaleDigestNonce, manager.consumeNonce(&nonce, 1));
 }
 
 test "security: Digest header duplicates and allocation failures release all parameters" {

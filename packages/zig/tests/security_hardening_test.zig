@@ -217,7 +217,7 @@ test "NonceManager: generates unique nonces" {
     const n1 = try nm.generateNonce();
     const n2 = try nm.generateNonce();
 
-    try testing.expect(!std.mem.eql(u8, n1, n2));
+    try testing.expect(!std.mem.eql(u8, &n1, &n2));
     try testing.expectEqual(@as(usize, 64), n1.len); // 32 bytes = 64 hex chars
 }
 
@@ -226,7 +226,7 @@ test "NonceManager: validates generated nonce" {
     defer nm.deinit();
 
     const nonce = try nm.generateNonce();
-    try testing.expect(nm.validateNonce(nonce));
+    try testing.expect(nm.validateNonce(&nonce));
 }
 
 test "NonceManager: rejects unknown nonce" {
@@ -241,10 +241,10 @@ test "NonceManager: invalidation removes nonce" {
     defer nm.deinit();
 
     const nonce = try nm.generateNonce();
-    try testing.expect(nm.validateNonce(nonce));
+    try testing.expect(nm.validateNonce(&nonce));
 
-    nm.invalidateNonce(nonce);
-    try testing.expect(!nm.validateNonce(nonce));
+    nm.invalidateNonce(&nonce);
+    try testing.expect(!nm.validateNonce(&nonce));
 }
 
 test "NonceManager: deterministic cleanup caps at max_nonces" {

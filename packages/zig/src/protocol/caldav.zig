@@ -570,10 +570,18 @@ fn appendCollectionHref(
 
 // HTTP authorization belongs to one request, including on pooled keep-alive
 // connections. Clear the previous identity before routing public endpoints too.
-fn clearRequestAuthentication(allocator: std.mem.Allocator, username: *?[]const u8, authenticated: *bool) void {
+fn clearRequestAuthentication(
+    allocator: std.mem.Allocator,
+    username: *?[]const u8,
+    authenticated: *bool,
+    client_password_id: *?i64,
+    client_password_scope: *client_passwords.Scope,
+) void {
     if (username.*) |value| allocator.free(value);
     username.* = null;
     authenticated.* = false;
+    client_password_id.* = null;
+    client_password_scope.* = .dav;
 }
 
 pub const CalDavSession = struct {
@@ -598,7 +606,7 @@ pub const CalDavSession = struct {
     }
 
     pub fn deinit(self: *CalDavSession) void {
-        clearRequestAuthentication(self.allocator, &self.username, &self.authenticated);
+        clearRequestAuthentication(self.allocator, &self.username, &self.authenticated, &self.client_password_id, &self.client_password_scope);
         self.request_buf.deinit(self.allocator);
     }
 
@@ -635,7 +643,7 @@ pub const CalDavSession = struct {
     }
 
     fn dispatchRequest(self: *CalDavSession, config: *const CalDavConfig, request: []const u8) !bool {
-        clearRequestAuthentication(self.allocator, &self.username, &self.authenticated);
+        clearRequestAuthentication(self.allocator, &self.username, &self.authenticated, &self.client_password_id, &self.client_password_scope);
         // Parse HTTP request line
         var lines = std.mem.splitScalar(u8, request, '\n');
         const request_line = lines.next() orelse return false;
@@ -1464,6 +1472,7 @@ pub const CalDavSession = struct {
                     try self.sendError(500, "Internal Server Error");
                     return;
                 };
+                defer self.store.allocator.free(calendars);
                 for (calendars) |cal| {
                     if (std.mem.eql(u8, cal.name, collection_name)) {
                         self.store.deleteCalendar(cal.id) catch {
@@ -1487,6 +1496,7 @@ pub const CalDavSession = struct {
                     try self.sendError(500, "Internal Server Error");
                     return;
                 };
+                defer self.store.allocator.free(addressbooks);
                 for (addressbooks) |ab| {
                     if (std.mem.eql(u8, ab.name, collection_name)) {
                         self.store.deleteAddressBook(ab.id) catch {
@@ -1795,11 +1805,13 @@ pub const CalDavSession = struct {
         const collection_name = parsed.collection orelse "default";
         const username = parsed.user orelse "user";
 
-        const addressbooks = self.store.getUserAddressBooks(user_id) catch &[_]caldav_store.AddressBook{};
-        for (addressbooks) |ab| {
+        const addressbooks = self.store.getUserAddressBooks(user_id) catch null;
+        defer if (addressbooks) |abs| self.store.allocator.free(abs);
+        for (addressbooks orelse &[_]caldav_store.AddressBook{}) |ab| {
             if (std.mem.eql(u8, ab.name, collection_name)) {
-                const contacts = self.store.getAddressBookContacts(ab.id) catch &[_]caldav_store.Contact{};
-                for (contacts) |contact| {
+                const contacts = self.store.getAddressBookContacts(ab.id) catch null;
+                defer if (contacts) |cts| self.store.allocator.free(cts);
+                for (contacts orelse &[_]caldav_store.Contact{}) |contact| {
                     try buf.appendSlice(self.allocator, "  <D:response>\n");
                     try appendResourceHref(&buf, self.allocator, "/addressbooks/", username, collection_name, contact.uid, ".vcf");
                     try buf.appendSlice(self.allocator, "    <D:propstat>\n");
@@ -1948,7 +1960,7 @@ pub const CalDavSession = struct {
                 "WWW-Authenticate: Digest realm=\"CalDAV/CardDAV Server\", nonce=\"{s}\", qop=\"auth\", algorithm=SHA-256{s}\r\n" ++
                 "WWW-Authenticate: Basic realm=\"CalDAV/CardDAV Server\"\r\n" ++
                 "Content-Length: 0\r\n\r\n",
-            .{ nonce, if (stale) ", stale=true" else "" },
+            .{ &nonce, if (stale) ", stale=true" else "" },
         );
         try self.writeAll(fbs.getWritten());
     }
@@ -2315,6 +2327,7 @@ pub const CalDavServer = struct {
     config: CalDavConfig,
     listener: ?socket.Server = null,
     ssl_listener: ?socket.Server = null,
+    ssl_thread: ?std.Thread = null,
     running: std.atomic.Value(bool),
     auth_backend: *auth.AuthBackend,
     store: *caldav_store.CalDavStore,
@@ -2367,8 +2380,9 @@ pub const CalDavServer = struct {
 
         // Also start CalDAVS (SSL) if enabled and certs are configured
         if (self.config.enable_ssl and self.config.cert_path != null and self.config.key_path != null) {
-            _ = std.Thread.spawn(.{}, startSslListener, .{self}) catch |err| {
+            self.ssl_thread = std.Thread.spawn(.{}, startSslListener, .{self}) catch |err| blk: {
                 logger.warn("Failed to start CalDAV SSL listener: {} (CalDAV on port {d} still available)", .{ err, self.config.port });
+                break :blk null;
             };
         }
 
@@ -2462,8 +2476,12 @@ pub const CalDavServer = struct {
         }
         if (self.ssl_listener) |*ssl_listener| {
             ssl_listener.close();
-            self.ssl_listener = null;
         }
+        if (self.ssl_thread) |thread| {
+            thread.join();
+            self.ssl_thread = null;
+        }
+        self.ssl_listener = null;
     }
 
     /// Handle client connection
