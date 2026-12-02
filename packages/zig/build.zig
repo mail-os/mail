@@ -63,23 +63,43 @@ pub fn build(b: *std.Build) void {
 
     // Translate sqlite3.h into a Zig module (replaces @cImport in source files)
     const sqlite_module = sqliteModule(b, target, optimize);
+    const sqlite_lib = buildVendoredSqlite(b, target, optimize);
     const ascii_compat_module = b.createModule(.{
         .root_source_file = b.path("src/core/ascii_compat.zig"),
     });
 
-    if (build_all_targets) {
-        // Build for all supported targets
-        // The released/supported platforms. (windows/*bsd were dropped — they don't
-        // cross-compile cleanly and aren't published.)
-        const targets = [_]std.Build.ResolvedTarget{
-            b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }),
-            b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu }),
-            b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .macos }),
-            b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos }),
-        };
+    // Build the webmail frontend (renders pages -> src/api/webmail_dist/*) before
+    // compiling any executable, so the @embedFile'd assets in webmail_http.zig
+    // are always fresh and never race with cross targets.
+    // Best-effort: when bun or the webmail package is unavailable (the Docker
+    // context only ships packages/zig), skip the step and embed an existing
+    // pre-rendered webmail_dist instead of failing on an unspawnable command.
+    const have_bun = b.findProgram(.{ .names = &.{"bun"} }) != null;
+    const have_webmail_pkg = blk: {
+        b.root.access(b.graph.io, "../webmail", .{}) catch break :blk false;
+        break :blk true;
+    };
+    const webmail_build_step: ?*std.Build.Step = if (have_bun and have_webmail_pkg) blk: {
+        const webmail_build = b.addSystemCommand(&.{ "bun", "run", "build" });
+        webmail_build.setCwd(b.path("../webmail"));
+        break :blk &webmail_build.step;
+    } else null;
 
-        for (targets) |t| {
-            buildForTarget(b, t, optimize, zig_cli_module, search_engine_module, ascii_compat_module, build_options_module);
+    // Cross-platform build step (always wired so `zig build cross` works
+    // directly without also needing `-Dall-targets=true`).
+    const cross_step = b.step("cross", "Build for all supported platforms");
+    const cross_targets = [_]std.Build.ResolvedTarget{
+        b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }),
+        b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu }),
+        b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .macos }),
+        b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos }),
+    };
+
+    for (cross_targets) |t| {
+        const install_step = buildForTarget(b, t, optimize, ascii_compat_module, build_options_module, webmail_build_step);
+        cross_step.dependOn(install_step);
+        if (build_all_targets) {
+            b.getInstallStep().dependOn(install_step);
         }
     }
 
@@ -96,31 +116,15 @@ pub fn build(b: *std.Build) void {
     mail_module.addImport("sqlite", sqlite_module);
     mail_module.addImport("ascii-compat", ascii_compat_module);
     mail_module.addImport("build-options", build_options_module);
-    linkVendoredSqlite(mail_module);
+    linkVendoredSqlite(b, mail_module, sqlite_lib);
 
     const mail_exe = b.addExecutable(.{
         .name = "mail",
         .root_module = mail_module,
     });
 
-    // Build the webmail frontend (renders pages -> src/api/webmail_dist/*) before
-    // compiling, so the @embedFile'd assets in webmail_http.zig are always fresh.
-    // Best-effort, for real this time: when bun or the webmail package is
-    // unavailable (the Docker context only ships packages/zig), skip the step
-    // and embed an existing pre-rendered webmail_dist instead of failing the
-    // whole build on an unspawnable command. webmail_dist is gitignored, so
-    // whoever invokes such a build must pre-render it (the Docker CI job does).
-    const have_bun = blk: {
-        break :blk b.findProgram(.{ .names = &.{"bun"} }) != null;
-    };
-    const have_webmail_pkg = blk: {
-        b.root.access(b.graph.io, "../webmail", .{}) catch break :blk false;
-        break :blk true;
-    };
-    if (have_bun and have_webmail_pkg) {
-        const webmail_build = b.addSystemCommand(&.{ "bun", "run", "build" });
-        webmail_build.setCwd(b.path("../webmail"));
-        mail_exe.step.dependOn(&webmail_build.step);
+    if (webmail_build_step) |step| {
+        mail_exe.step.dependOn(step);
     }
 
     linkPlatformLibraries(mail_exe, target);
@@ -204,7 +208,7 @@ pub fn build(b: *std.Build) void {
         // its command surface with zig-cli.
         test_module.addImport("zig-cli", zig_cli_module);
         test_module.addImport("zig-mime", zig_mime_module);
-        linkVendoredSqlite(test_module);
+        linkVendoredSqlite(b, test_module, sqlite_lib);
 
         const unit_tests = b.addTest(.{
             .root_module = test_module,
@@ -229,7 +233,7 @@ pub fn build(b: *std.Build) void {
     mail_test_module.addImport("ascii-compat", ascii_compat_module);
     mail_test_module.addImport("build-options", build_options_module);
     mail_test_module.addImport("zig-mime", zig_mime_module);
-    linkVendoredSqlite(mail_test_module);
+    linkVendoredSqlite(b, mail_test_module, sqlite_lib);
 
     for (rfc_compliance_tests) |test_file| {
         const test_module = b.createModule(.{
@@ -294,12 +298,6 @@ pub fn build(b: *std.Build) void {
     test_all_step.dependOn(rfc_test_step);
     test_all_step.dependOn(e2e_step);
     test_all_step.dependOn(fuzz_step);
-
-    // Cross-platform build step
-    const cross_step = b.step("cross", "Build for all supported platforms");
-    if (build_all_targets) {
-        cross_step.dependOn(b.getInstallStep());
-    }
 }
 
 /// Build executable for a specific target platform
@@ -307,31 +305,34 @@ fn buildForTarget(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    zig_cli_module: *std.Build.Module,
-    search_engine_module: *std.Build.Module,
     ascii_compat_module: *std.Build.Module,
     build_options_module: *std.Build.Module,
-) void {
+    webmail_build_step: ?*std.Build.Step,
+) *std.Build.Step {
     const target_query = target.query;
     const triple = b.fmt("{s}-{s}", .{
         @tagName(target_query.cpu_arch orelse .x86_64),
         @tagName(target_query.os_tag orelse .linux),
     });
 
-    // zig-tls selects architecture- and OS-specific assembly from its target
-    // dependency option. Reusing the host dependency module here links x86
-    // assembly into ARM artifacts (and Linux assembly into macOS artifacts).
+    // Resolve all target-dependent packages for this specific cross target.
     const target_tls = b.dependency("tls", .{
         .target = target,
         .optimize = optimize,
     });
-
-    // zig-mime picks its SIMD vector width from the target at comptime, so
-    // each cross target needs its own instance too.
     const target_mime = b.dependency("zig_mime", .{
         .target = target,
         .optimize = optimize,
     });
+    const target_cli = b.dependency("zig_cli", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const target_search = b.dependency("search_engine", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const target_sqlite_lib = buildVendoredSqlite(b, target, optimize);
 
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/mail_cli.zig"),
@@ -340,17 +341,20 @@ fn buildForTarget(
     });
     root_module.addImport("tls", target_tls.module("tls"));
     root_module.addImport("zig-mime", target_mime.module("mime"));
-    root_module.addImport("search-engine", search_engine_module);
-    root_module.addImport("zig-cli", zig_cli_module);
+    root_module.addImport("search-engine", target_search.module("search-engine"));
+    root_module.addImport("zig-cli", target_cli.module("zig_cli"));
     root_module.addImport("sqlite", sqliteModule(b, target, optimize));
     root_module.addImport("ascii-compat", ascii_compat_module);
     root_module.addImport("build-options", build_options_module);
-    linkVendoredSqlite(root_module);
+    linkVendoredSqlite(b, root_module, target_sqlite_lib);
 
     const exe = b.addExecutable(.{
         .name = b.fmt("mail-{s}", .{triple}),
         .root_module = root_module,
     });
+    if (webmail_build_step) |step| {
+        exe.step.dependOn(step);
+    }
 
     linkPlatformLibraries(exe, target);
 
@@ -363,7 +367,7 @@ fn buildForTarget(
             },
         },
     });
-    b.getInstallStep().dependOn(&install.step);
+    return &install.step;
 }
 
 /// Build a Zig module from the vendored sqlite3.h via translate-c.
@@ -393,13 +397,21 @@ fn linkPlatformLibraries(exe: *std.Build.Step.Compile, target: std.Build.Resolve
     }
 }
 
-/// Compile the pinned SQLite amalgamation for every target. This makes native
-/// and cross builds identical and removes an otherwise hidden system-package
-/// dependency from developer machines and CI runners.
-fn linkVendoredSqlite(module: *std.Build.Module) void {
-    module.link_libc = true;
-    module.addCSourceFile(.{
-        .file = .{ .cwd_relative = "vendor/sqlite3.c" },
+/// Compile the pinned SQLite amalgamation once per target as a static library.
+/// Sharing this archive across the main binary and every test target avoids
+/// recompiling sqlite3.c dozens of times while keeping native and cross builds identical.
+fn buildVendoredSqlite(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addCSourceFile(.{
+        .file = b.path("vendor/sqlite3.c"),
         .flags = &.{
             "-DSQLITE_THREADSAFE=1",
             "-DSQLITE_ENABLE_FTS5",
@@ -408,5 +420,20 @@ fn linkVendoredSqlite(module: *std.Build.Module) void {
             "-DSQLITE_DQS=0",
         },
     });
-    module.addIncludePath(.{ .cwd_relative = "vendor" });
+    mod.addIncludePath(b.path("vendor"));
+    return b.addLibrary(.{
+        .name = "sqlite3",
+        .linkage = .static,
+        .root_module = mod,
+    });
+}
+
+fn linkVendoredSqlite(
+    b: *std.Build,
+    module: *std.Build.Module,
+    sqlite_lib: *std.Build.Step.Compile,
+) void {
+    module.link_libc = true;
+    module.linkLibrary(sqlite_lib);
+    module.addIncludePath(b.path("vendor"));
 }
