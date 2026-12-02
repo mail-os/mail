@@ -183,6 +183,7 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     var log = try logger.Logger.initWithFormat(allocator, log_level, log_file, log_format);
     defer log.deinit();
     logger.setGlobalLogger(&log);
+    defer logger.clearGlobalLogger();
 
     log.info("=== SMTP Server Starting ===", .{});
 
@@ -270,6 +271,15 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     std.posix.sigaction(std.posix.SIG.INT, &shutdown_act, null);
     std.posix.sigaction(std.posix.SIG.TERM, &shutdown_act, null);
 
+    // Ignore SIGPIPE globally so writing to a peer-closed socket returns EPIPE
+    // instead of terminating the mail server daemon.
+    const ignore_act = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = empty_set,
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &ignore_act, null);
+
     // Setup SIGHUP for configuration hot reload
     const reload_act = std.posix.Sigaction{
         .handler = .{ .handler = reloadHandler },
@@ -278,7 +288,7 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     };
     std.posix.sigaction(std.posix.SIG.HUP, &reload_act, null);
 
-    log.info("Signal handlers installed (SIGINT, SIGTERM for shutdown, SIGHUP for reload)", .{});
+    log.info("Signal handlers installed (SIGINT, SIGTERM for shutdown, SIGHUP for reload, SIGPIPE ignored)", .{});
 
     // Initialize hot reload manager
     var reload_manager = hot_reload.HotReloadManager.init(allocator, &cfg, cli_args.config_file);
@@ -842,6 +852,16 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     defer if (caldav_store_inst) |*s| s.deinit();
 
     // Start ManageSieve server in a separate thread
+    // Always stop and join every spawned server thread before local structs,
+    // `server`, `db`, `reload_manager`, `cfg`, or `log` are deinited (both on
+    // normal shutdown and on any startup/runtime error).
+    defer {
+        if (managesieve_server) |*ms| {
+            ms.stop();
+            log.info("ManageSieve server stopped", .{});
+        }
+        if (managesieve_thread) |t| t.join();
+    }
     if (managesieve_server) |*ms| {
         managesieve_thread = try std.Thread.spawn(.{}, struct {
             fn run(ms_srv: *managesieve.ManageSieveServer) void {
@@ -854,6 +874,13 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     }
 
     // Start Webmail HTTP server in a separate thread
+    defer {
+        if (webmail_server) |*ws| {
+            ws.stop();
+            log.info("Webmail HTTP server stopped", .{});
+        }
+        if (webmail_thread) |t| t.join();
+    }
     if (webmail_server) |*ws| {
         webmail_thread = try std.Thread.spawn(.{}, struct {
             fn run(wm_srv: *webmail_http.WebmailHttpServer) void {
@@ -884,7 +911,18 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     log.info("  ARC: {}", .{arc_validator != null});
     log.info("  BIMI: {}", .{bimi_validator != null});
 
+    // Drain active SMTP/SMTPS/Submission connections AFTER both auxiliary
+    // accept loops (`smtps_thread` and `submission_thread`) have stopped.
+    defer server.drainConnections();
+
     // Start SMTPS server (port 465, implicit TLS) in a separate thread
+    defer {
+        shutdown_requested.store(true, .release);
+        if (smtps_thread) |t| {
+            t.join();
+            log.info("SMTPS server stopped", .{});
+        }
+    }
     if (cfg.enable_tls and cfg.tls_cert_path != null) {
         smtps_thread = try std.Thread.spawn(.{}, struct {
             fn run(smtp_srv: *smtp.Server, port: u16, shutdown: *std.atomic.Value(bool)) void {
@@ -896,6 +934,13 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
 
     // Start Submission server (port 587, STARTTLS) in a separate thread
     var submission_thread: ?std.Thread = null;
+    defer {
+        shutdown_requested.store(true, .release);
+        if (submission_thread) |t| {
+            t.join();
+            log.info("Submission server stopped", .{});
+        }
+    }
     const submission_port: u16 = blk: {
         const port_str = env.get("SUBMISSION_PORT") orelse "587";
         break :blk std.fmt.parseInt(u16, port_str, 10) catch 587;
@@ -910,6 +955,13 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     }
 
     // Start IMAP server in a separate thread
+    defer {
+        if (imap_server) |*is| {
+            is.stop();
+            log.info("IMAP server stopped", .{});
+        }
+        if (imap_thread) |t| t.join();
+    }
     if (imap_server) |*is| {
         imap_thread = try std.Thread.spawn(.{}, struct {
             fn run(imap_srv: *imap.ImapServer) void {
@@ -922,6 +974,13 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     }
 
     // Start CalDAV server in a separate thread
+    defer {
+        if (caldav_server) |*cs| {
+            cs.stop();
+            log.info("CalDAV server stopped", .{});
+        }
+        if (caldav_thread) |t| t.join();
+    }
     if (caldav_server) |*cs| {
         caldav_thread = try std.Thread.spawn(.{}, struct {
             fn run(caldav_srv: *caldav.CalDavServer) void {
@@ -939,6 +998,13 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     // Start Discord health monitor if webhook URL is configured
     var discord_monitor: ?discord.DiscordHealthMonitor = null;
     var discord_thread: ?std.Thread = null;
+    defer {
+        shutdown_requested.store(true, .release);
+        if (discord_thread) |t| {
+            t.join();
+            log.info("Discord health monitor stopped", .{});
+        }
+    }
     const discord_webhook_url = env.get("DISCORD_WEBHOOK_URL");
     if (discord_webhook_url) |webhook_url| {
         discord_monitor = discord.DiscordHealthMonitor.init(
@@ -958,90 +1024,9 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
 
     server.startWithReload(&shutdown_requested, &reload_requested, reloadConfigCallback) catch |err| {
         log.critical("Server error: {}", .{err});
-        // Stop IMAP server on error
-        if (imap_server) |*is| {
-            is.stop();
-        }
-        if (imap_thread) |t| {
-            t.join();
-        }
-        // Stop CalDAV server on error
-        if (caldav_server) |*cs| {
-            cs.stop();
-        }
-        if (caldav_thread) |t| {
-            t.join();
-        }
-        // Stop ManageSieve server on error
-        if (managesieve_server) |*ms| {
-            ms.stop();
-        }
-        if (managesieve_thread) |t| {
-            t.join();
-        }
-        // Stop Webmail HTTP server on error
-        if (webmail_server) |*ws| {
-            ws.stop();
-        }
-        if (webmail_thread) |t| {
-            t.join();
-        }
+        shutdown_requested.store(true, .release);
         return err;
     };
-
-    // Stop SMTPS thread on shutdown (it checks shutdown_requested flag)
-    if (smtps_thread) |t| {
-        t.join();
-        log.info("SMTPS server stopped", .{});
-    }
-
-    // Stop Submission thread on shutdown
-    if (submission_thread) |t| {
-        t.join();
-        log.info("Submission server stopped", .{});
-    }
-
-    // Stop IMAP server on shutdown
-    if (imap_server) |*is| {
-        is.stop();
-        log.info("IMAP server stopped", .{});
-    }
-    if (imap_thread) |t| {
-        t.join();
-    }
-
-    // Stop CalDAV server on shutdown
-    if (caldav_server) |*cs| {
-        cs.stop();
-        log.info("CalDAV server stopped", .{});
-    }
-    if (caldav_thread) |t| {
-        t.join();
-    }
-
-    // Stop ManageSieve server on shutdown
-    if (managesieve_server) |*ms| {
-        ms.stop();
-        log.info("ManageSieve server stopped", .{});
-    }
-    if (managesieve_thread) |t| {
-        t.join();
-    }
-
-    // Stop Webmail HTTP server on shutdown
-    if (webmail_server) |*ws| {
-        ws.stop();
-        log.info("Webmail HTTP server stopped", .{});
-    }
-    if (webmail_thread) |t| {
-        t.join();
-    }
-
-    // Stop Discord health monitor
-    if (discord_thread) |t| {
-        t.join();
-        log.info("Discord health monitor stopped", .{});
-    }
 
     // Cleanup
     if (cluster_manager) |cm| {

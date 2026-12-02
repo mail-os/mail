@@ -19,6 +19,10 @@ pub const HotReloadManager = struct {
     reload_count: u32,
     mutex: mutex_compat.Mutex,
     callbacks: std.ArrayList(ConfigChangeCallback),
+    /// Previous Config snapshots retained until shutdown (after worker threads
+    /// join) so threads holding borrowed slices from startup/previous configs
+    /// never suffer heap use-after-free on SIGHUP.
+    retired_configs: std.ArrayList(config.Config),
 
     pub fn init(allocator: std.mem.Allocator, cfg: *config.Config, config_file_path: ?[]const u8) HotReloadManager {
         return .{
@@ -29,10 +33,15 @@ pub const HotReloadManager = struct {
             .reload_count = 0,
             .mutex = .{},
             .callbacks = .empty,
+            .retired_configs = .empty,
         };
     }
 
     pub fn deinit(self: *HotReloadManager) void {
+        for (self.retired_configs.items) |old_cfg| {
+            old_cfg.deinit(self.allocator);
+        }
+        self.retired_configs.deinit(self.allocator);
         self.callbacks.deinit(self.allocator);
     }
 
@@ -85,13 +94,14 @@ pub const HotReloadManager = struct {
         // Log changes
         self.logConfigChanges(&new_config);
 
-        // Apply new configuration (swap)
+        // Reserve slot for the replaced configuration BEFORE mutating current_config
+        // so OOM cannot leave an unfreed old_config or drop a live string.
+        try self.retired_configs.ensureUnusedCapacity(self.allocator, 1);
+
+        // Apply new configuration (swap) and retire old strings until shutdown
         const old_config = self.current_config.*;
         self.current_config.* = new_config;
-
-        // Release every owned string from the replaced configuration. Keeping
-        // a second partial cleanup list here leaked newly added optional fields.
-        old_config.deinit(self.allocator);
+        self.retired_configs.appendAssumeCapacity(old_config);
 
         // Update reload statistics
         self.last_reload_time = time_compat.timestamp();

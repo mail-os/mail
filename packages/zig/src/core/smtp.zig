@@ -190,8 +190,13 @@ pub const Server = struct {
         }
 
         self.logger.info("Server shutting down gracefully...", .{});
+        self.drainConnections();
+    }
 
-        // Wait for active connections to finish (60s timeout)
+    /// Wait up to 60 seconds for active SMTP/SMTPS/Submission connections to
+    /// finish. Called by `startWithReload` and again by `main.zig` after
+    /// auxiliary listeners (`smtps`/`submission`) have joined.
+    pub fn drainConnections(self: *Server) void {
         var wait_count: u32 = 0;
         while (self.active_connections.load(.monotonic) > 0 and wait_count < 600) : (wait_count += 1) {
             time_compat.sleepMs(100);

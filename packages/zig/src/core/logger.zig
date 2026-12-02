@@ -335,6 +335,10 @@ pub fn setGlobalLogger(logger: *Logger) void {
     global_logger.store(logger, .release);
 }
 
+pub fn clearGlobalLogger() void {
+    global_logger.store(null, .release);
+}
+
 pub fn getGlobalLogger() ?*Logger {
     return global_logger.load(.acquire);
 }
