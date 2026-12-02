@@ -1,5 +1,6 @@
 const std = @import("std");
 const time_compat = @import("../core/time_compat.zig");
+const mutex_compat = @import("../core/mutex_compat.zig");
 
 // =============================================================================
 // DANE/TLSA Implementation - RFC 6698 / RFC 7672
@@ -397,16 +398,20 @@ pub const DANEPolicyCache = struct {
     policies: std.StringHashMap(DANEPolicy),
     allocator: std.mem.Allocator,
     max_entries: usize,
+    mutex: mutex_compat.Mutex,
 
     pub fn init(allocator: std.mem.Allocator, max_entries: usize) DANEPolicyCache {
         return .{
             .policies = std.StringHashMap(DANEPolicy).init(allocator),
             .allocator = allocator,
             .max_entries = max_entries,
+            .mutex = .{},
         };
     }
 
     pub fn deinit(self: *DANEPolicyCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         var it = self.policies.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -418,6 +423,8 @@ pub const DANEPolicyCache = struct {
     /// Retrieve a cached policy for the given domain.
     /// Returns null if no policy is cached or if the cached policy has expired.
     pub fn get(self: *DANEPolicyCache, domain: []const u8) ?*DANEPolicy {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const policy = self.policies.getPtr(domain) orelse return null;
         if (policy.isExpired()) {
             return null;
@@ -425,16 +432,47 @@ pub const DANEPolicyCache = struct {
         return policy;
     }
 
+    /// Thread-safe clone of cached TLSA records for `domain` while holding the cache mutex.
+    pub fn cloneRecords(self: *DANEPolicyCache, allocator: std.mem.Allocator, domain: []const u8) !?[]TLSARecord {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const policy = self.policies.getPtr(domain) orelse return null;
+        if (policy.isExpired() or policy.records.items.len == 0) return null;
+
+        var records = try allocator.alloc(TLSARecord, policy.records.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (records[0..built]) |*r| r.deinit();
+            allocator.free(records);
+        }
+        for (policy.records.items, 0..) |record, i| {
+            records[i] = TLSARecord{
+                .usage = record.usage,
+                .selector = record.selector,
+                .matching_type = record.matching_type,
+                .certificate_data = try allocator.dupe(u8, record.certificate_data),
+                .dnssec_validated = record.dnssec_validated,
+                .allocator = allocator,
+            };
+            built = i + 1;
+        }
+        return records;
+    }
+
     /// Store a policy in the cache. If the cache is full, evict the oldest entry.
     pub fn put(self: *DANEPolicyCache, policy: DANEPolicy) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         // Evict expired entries if we are at capacity
         if (self.policies.count() >= self.max_entries) {
-            self.evictExpired();
+            self.evictExpiredLocked();
         }
 
         // If still at capacity after eviction, remove the oldest entry
         if (self.policies.count() >= self.max_entries) {
-            self.evictOldest();
+            self.evictOldestLocked();
         }
 
         const key = try self.allocator.dupe(u8, policy.domain);
@@ -452,12 +490,16 @@ pub const DANEPolicyCache = struct {
 
     /// Check whether a cached policy for the given domain has expired.
     pub fn isExpired(self: *DANEPolicyCache, domain: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const policy = self.policies.getPtr(domain) orelse return true;
         return policy.isExpired();
     }
 
     /// Remove a specific domain from the cache.
     pub fn remove(self: *DANEPolicyCache, domain: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         if (self.policies.fetchRemove(domain)) |removed| {
             self.allocator.free(removed.key);
             var policy = removed.value;
@@ -467,6 +509,12 @@ pub const DANEPolicyCache = struct {
 
     /// Remove all expired entries from the cache.
     pub fn evictExpired(self: *DANEPolicyCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.evictExpiredLocked();
+    }
+
+    fn evictExpiredLocked(self: *DANEPolicyCache) void {
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);
 
@@ -487,7 +535,7 @@ pub const DANEPolicyCache = struct {
     }
 
     /// Remove the oldest entry (by last_checked timestamp) from the cache.
-    fn evictOldest(self: *DANEPolicyCache) void {
+    fn evictOldestLocked(self: *DANEPolicyCache) void {
         var oldest_key: ?[]const u8 = null;
         var oldest_time: i64 = std.math.maxInt(i64);
 
@@ -509,7 +557,9 @@ pub const DANEPolicyCache = struct {
     }
 
     /// Return the number of cached policies.
-    pub fn count(self: *const DANEPolicyCache) usize {
+    pub fn count(self: *DANEPolicyCache) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return self.policies.count();
     }
 };
@@ -540,23 +590,9 @@ pub const DANEValidator = struct {
     /// This implementation provides a stubbed DNS layer consistent with
     /// the existing DKIM/SPF pattern in this codebase.
     pub fn lookupTLSA(self: *DANEValidator, domain: []const u8, port: u16) !?[]TLSARecord {
-        // Check cache first
-        if (self.cache.get(domain)) |policy| {
-            if (policy.records.items.len > 0) {
-                // Return a copy of cached records
-                var records = try self.allocator.alloc(TLSARecord, policy.records.items.len);
-                for (policy.records.items, 0..) |record, i| {
-                    records[i] = TLSARecord{
-                        .usage = record.usage,
-                        .selector = record.selector,
-                        .matching_type = record.matching_type,
-                        .certificate_data = try self.allocator.dupe(u8, record.certificate_data),
-                        .dnssec_validated = record.dnssec_validated,
-                        .allocator = self.allocator,
-                    };
-                }
-                return records;
-            }
+        // Check cache first (clones while holding cache mutex)
+        if (try self.cache.cloneRecords(self.allocator, domain)) |records| {
+            return records;
         }
 
         // Construct the TLSA query name: _port._tcp.domain

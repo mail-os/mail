@@ -144,13 +144,21 @@ fn hasDangerousAttachment(scan: []const u8) bool {
         while (ascii_compat.indexOfIgnoreCasePos(scan, pos, marker)) |at| {
             var v = at + marker.len;
             pos = v;
-            if (v < scan.len and (scan[v] == '"' or scan[v] == '\'')) v += 1;
+            var quote: u8 = 0;
+            if (v < scan.len and (scan[v] == '"' or scan[v] == '\'')) {
+                quote = scan[v];
+                v += 1;
+            }
             var end = v;
             while (end < scan.len) : (end += 1) {
                 const c = scan[end];
-                if (c == '"' or c == ';' or c == '\r' or c == '\n' or c == ' ') break;
+                if (quote != 0) {
+                    if (c == quote or c == '\r' or c == '\n') break;
+                } else {
+                    if (c == '"' or c == ';' or c == '\r' or c == '\n' or c == ' ') break;
+                }
             }
-            if (hasDangerousSuffix(scan[v..end])) return true;
+            if (hasDangerousSuffix(std.mem.trimEnd(u8, scan[v..end], " \t"))) return true;
         }
     }
     return false;
@@ -376,6 +384,7 @@ const MimeScan = struct {
     qp_len: usize,
     base64_urls: usize,
     brand_link_mismatch: bool,
+    dangerous_attachment: bool,
 };
 
 /// Scan decoded text leaves within the same body window as the raw rules.
@@ -404,9 +413,21 @@ fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_tex
         part_len: usize = 0,
         base64_urls: usize = 0,
         brand_link_mismatch: bool = false,
+        dangerous_attachment: bool = false,
 
         pub fn onEvent(self: *@This(), event: mime.Event) mime.Sink.Error!void {
             switch (event) {
+                .part_begin => |part| {
+                    if (part.filename) |f| {
+                        if (hasDangerousSuffix(std.mem.trim(u8, f, " \t"))) self.dangerous_attachment = true;
+                    }
+                    if (part.name) |n| {
+                        if (hasDangerousSuffix(std.mem.trim(u8, n, " \t"))) self.dangerous_attachment = true;
+                    }
+                    if (part.filename_alt) |f| {
+                        if (hasDangerousSuffix(std.mem.trim(u8, f, " \t"))) self.dangerous_attachment = true;
+                    }
+                },
                 .body => |chunk| {
                     if (chunk.raw or chunk.region != .content or chunk.part.encoding.isIdentity() or
                         !std.ascii.eqlIgnoreCase(chunk.part.content_type.media_type, "text")) return;
@@ -449,6 +470,7 @@ fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_tex
         .qp_len = collector.qp.len,
         .base64_urls = collector.base64_urls,
         .brand_link_mismatch = collector.brand_link_mismatch,
+        .dangerous_attachment = collector.dangerous_attachment,
     };
 }
 
@@ -922,7 +944,7 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
     // substring scan matches ordinary links such as href="https://hetzner.com"
     // against ".com", which false-flagged nearly every HTML newsletter.
     const scan_attach = body[0..@min(body.len, 65536)];
-    if (hasDangerousAttachment(scan_attach)) {
+    if (mime_scan.dangerous_attachment or hasDangerousAttachment(scan_attach)) {
         score += 2.5;
         tl.add("DANGEROUS_ATTACHMENT");
     }
@@ -1884,4 +1906,18 @@ test "a single-part base64 body is decoded" {
     try std.testing.expect(std.mem.indexOf(u8, r.tests(), "BRAND_LINK_MISMATCH") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.tests(), "EXPIRY_BRAND_PHISH") != null);
     try std.testing.expectEqual(Disposition.reject, r.disposition);
+}
+
+test "DANGEROUS_ATTACHMENT catches quoted filenames with spaces and RFC 2231 continuations" {
+    try std.testing.expect(hasDangerousAttachment("Content-Disposition: attachment; filename=\"my invoice.exe\"\n"));
+    try std.testing.expect(!hasDangerousAttachment("Content-Disposition: attachment; filename=\"my invoice.pdf\"\n"));
+
+    const headers =
+        "From: sender@example.com\nSubject: Invoice\nDate: d\nMessage-ID: <13@example.com>\n" ++
+        "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"b\"";
+    const body =
+        "--b\nContent-Type: application/octet-stream\n" ++
+        "Content-Disposition: attachment; filename*0=\"my invoice\"; filename*1=\".exe\"\n\nMZ\n--b--\n";
+    const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, body, .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "DANGEROUS_ATTACHMENT") != null);
 }

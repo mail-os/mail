@@ -7,12 +7,11 @@ pub const DnsblChecker = struct {
     allocator: std.mem.Allocator,
     blacklists: []const []const u8,
 
-    /// Common public DNSBLs
+    /// Common public DNSBLs (dnsbl.sorbs.net retired in June 2024)
     pub const DEFAULT_BLACKLISTS = [_][]const u8{
         "zen.spamhaus.org",
         "bl.spamcop.net",
         "b.barracudacentral.org",
-        "dnsbl.sorbs.net",
     };
 
     pub fn init(allocator: std.mem.Allocator, blacklists: ?[]const []const u8) DnsblChecker {

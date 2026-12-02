@@ -151,9 +151,13 @@ pub const MTASTSDnsRecord = struct {
             const val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
 
             if (std.mem.eql(u8, key, "v")) {
-                dns_rec.version = try allocator.dupe(u8, val);
+                const dup = try allocator.dupe(u8, val);
+                if (dns_rec.version.len > 0) allocator.free(dns_rec.version);
+                dns_rec.version = dup;
             } else if (std.mem.eql(u8, key, "id")) {
-                dns_rec.id = try allocator.dupe(u8, val);
+                const dup = try allocator.dupe(u8, val);
+                if (dns_rec.id.len > 0) allocator.free(dns_rec.id);
+                dns_rec.id = dup;
             }
         }
 
@@ -219,12 +223,15 @@ pub const MTASTSPolicyCache = struct {
             entry.deinit(self.allocator);
         }
         if (self.entries.count() >= self.max_entries) try self.evictExpiredLocked();
+        if (self.entries.count() >= self.max_entries) self.evictOldestLocked();
 
         const key = try self.allocator.dupe(u8, domain);
         errdefer self.allocator.free(key);
+        const id_copy = try self.allocator.dupe(u8, dns_id);
+        errdefer self.allocator.free(id_copy);
         try self.entries.put(key, .{
             .policy = policy,
-            .dns_record_id = try self.allocator.dupe(u8, dns_id),
+            .dns_record_id = id_copy,
         });
     }
 
@@ -236,11 +243,26 @@ pub const MTASTSPolicyCache = struct {
         return &entry.policy;
     }
 
+    pub fn getClone(self: *MTASTSPolicyCache, allocator: std.mem.Allocator, domain: []const u8) !?MTASTSPolicy {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.entries.getPtr(domain) orelse return null;
+        if (entry.policy.isExpired()) return null;
+        return try clonePolicyWith(allocator, &entry.policy);
+    }
+
     pub fn getEvenIfExpired(self: *MTASTSPolicyCache, domain: []const u8) ?*const MTASTSPolicy {
         self.mutex.lock();
         defer self.mutex.unlock();
         const entry = self.entries.getPtr(domain) orelse return null;
         return &entry.policy;
+    }
+
+    pub fn getCloneEvenIfExpired(self: *MTASTSPolicyCache, allocator: std.mem.Allocator, domain: []const u8) !?MTASTSPolicy {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.entries.getPtr(domain) orelse return null;
+        return try clonePolicyWith(allocator, &entry.policy);
     }
 
     pub fn isPolicyUpdated(self: *MTASTSPolicyCache, domain: []const u8, current_id: []const u8) bool {
@@ -317,7 +339,42 @@ pub const MTASTSPolicyCache = struct {
             }
         }
     }
+
+    fn evictOldestLocked(self: *MTASTSPolicyCache) void {
+        var oldest_key: ?[]const u8 = null;
+        var oldest_time: i64 = std.math.maxInt(i64);
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.policy.fetched_at < oldest_time) {
+                oldest_time = kv.value_ptr.policy.fetched_at;
+                oldest_key = kv.key_ptr.*;
+            }
+        }
+        if (oldest_key) |domain| {
+            if (self.entries.fetchRemove(domain)) |removed| {
+                self.allocator.free(removed.key);
+                var entry = removed.value;
+                entry.deinit(self.allocator);
+            }
+        }
+    }
 };
+
+fn clonePolicyWith(allocator: std.mem.Allocator, src: *const MTASTSPolicy) !MTASTSPolicy {
+    var p = MTASTSPolicy.init(allocator);
+    errdefer p.deinit();
+    p.version = try allocator.dupe(u8, src.version);
+    p.mode = src.mode;
+    p.max_age = src.max_age;
+    p.policy_id = try allocator.dupe(u8, src.policy_id);
+    p.fetched_at = src.fetched_at;
+    for (src.mx_patterns.items) |pat| {
+        const dup = try allocator.dupe(u8, pat);
+        errdefer allocator.free(dup);
+        try p.mx_patterns.append(allocator, dup);
+    }
+    return p;
+}
 
 /// MTA-STS validator for checking domains and MX hostnames against policies
 pub const MTASTSValidator = struct {
@@ -339,7 +396,7 @@ pub const MTASTSValidator = struct {
 
     /// Check whether a domain has an MTA-STS policy (queries DNS + fetches policy)
     pub fn checkPolicy(self: *MTASTSValidator, domain: []const u8) !?MTASTSPolicy {
-        if (self.cache.get(domain)) |cached| return try self.clonePolicy(cached);
+        if (try self.cache.getClone(self.allocator, domain)) |cached| return cached;
 
         const dns_record = self.queryDnsRecord(domain) catch |err| {
             return switch (err) {
@@ -353,15 +410,20 @@ pub const MTASTSValidator = struct {
         defer record.deinit();
 
         if (!self.cache.isPolicyUpdated(domain, record.id)) {
-            if (self.cache.getEvenIfExpired(domain)) |cached| return try self.clonePolicy(cached);
+            if (try self.cache.getCloneEvenIfExpired(self.allocator, domain)) |cached| return cached;
         }
 
         var policy = self.fetchPolicy(domain) catch return null;
+        errdefer policy.deinit();
+        const new_id = try self.allocator.dupe(u8, record.id);
         if (policy.policy_id.len > 0) self.allocator.free(policy.policy_id);
-        policy.policy_id = try self.allocator.dupe(u8, record.id);
+        policy.policy_id = new_id;
 
-        const cache_copy = try self.clonePolicy(&policy);
-        try self.cache.put(domain, cache_copy, record.id);
+        var cache_copy = try self.clonePolicy(&policy);
+        self.cache.put(domain, cache_copy, record.id) catch |err| {
+            cache_copy.deinit();
+            return err;
+        };
         return policy;
     }
 
@@ -386,13 +448,16 @@ pub const MTASTSValidator = struct {
             const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
 
             if (std.mem.eql(u8, key, "version")) {
+                const dup = try self.allocator.dupe(u8, val);
                 if (policy.version.len > 0) self.allocator.free(policy.version);
-                policy.version = try self.allocator.dupe(u8, val);
+                policy.version = dup;
             } else if (std.mem.eql(u8, key, "mode")) {
                 policy.mode = MTASTSMode.fromString(val) orelse return error.InvalidPolicyMode;
             } else if (std.mem.eql(u8, key, "mx")) {
                 if (!isValidMxPattern(val)) return error.InvalidMxPattern;
-                try policy.mx_patterns.append(self.allocator, try self.allocator.dupe(u8, val));
+                const dup = try self.allocator.dupe(u8, val);
+                errdefer self.allocator.free(dup);
+                try policy.mx_patterns.append(self.allocator, dup);
             } else if (std.mem.eql(u8, key, "max_age")) {
                 policy.max_age = std.fmt.parseInt(u64, val, 10) catch return error.InvalidMaxAge;
                 if (policy.max_age > 31557600) return error.InvalidMaxAge;

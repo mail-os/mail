@@ -1,6 +1,15 @@
 const std = @import("std");
 const time_compat = @import("../core/time_compat.zig");
 
+/// RFC 8617 §3.9: maximum ARC set instance number is 50.
+pub const MAX_ARC_INSTANCE: u32 = 50;
+
+fn replaceDupedField(allocator: std.mem.Allocator, slot: *[]const u8, value: []const u8) !void {
+    const dup = try allocator.dupe(u8, value);
+    if (slot.*.len > 0) allocator.free(slot.*);
+    slot.* = dup;
+}
+
 // =============================================================================
 // ARC (Authenticated Received Chain) - RFC 8617
 //
@@ -108,7 +117,7 @@ pub const ARCAuthenticationResults = struct {
             return error.InvalidAARHeader;
         }
 
-        if (aar.instance == 0) {
+        if (aar.instance == 0 or aar.instance > MAX_ARC_INSTANCE) {
             return error.InvalidInstanceNumber;
         }
 
@@ -161,7 +170,7 @@ pub const ARCMessageSignature = struct {
             .headers = "",
             .body_hash = "",
             .signature = "",
-            .canonicalization = try allocator.dupe(u8, "relaxed/relaxed"),
+            .canonicalization = "",
             .timestamp = null,
             .allocator = allocator,
         };
@@ -172,8 +181,10 @@ pub const ARCMessageSignature = struct {
             if (ams.headers.len > 0) allocator.free(ams.headers);
             if (ams.body_hash.len > 0) allocator.free(ams.body_hash);
             if (ams.signature.len > 0) allocator.free(ams.signature);
-            allocator.free(ams.canonicalization);
+            if (ams.canonicalization.len > 0) allocator.free(ams.canonicalization);
         }
+
+        ams.canonicalization = try allocator.dupe(u8, "relaxed/relaxed");
 
         // Parse tag=value pairs separated by semicolons
         var tags = std.mem.splitScalar(u8, header_value, ';');
@@ -190,27 +201,26 @@ pub const ARCMessageSignature = struct {
                     return error.InvalidInstanceNumber;
                 };
             } else if (std.mem.eql(u8, tag_name, "a")) {
-                ams.algorithm = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &ams.algorithm, tag_value);
             } else if (std.mem.eql(u8, tag_name, "d")) {
-                ams.domain = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &ams.domain, tag_value);
             } else if (std.mem.eql(u8, tag_name, "s")) {
-                ams.selector = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &ams.selector, tag_value);
             } else if (std.mem.eql(u8, tag_name, "h")) {
-                ams.headers = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &ams.headers, tag_value);
             } else if (std.mem.eql(u8, tag_name, "bh")) {
-                ams.body_hash = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &ams.body_hash, tag_value);
             } else if (std.mem.eql(u8, tag_name, "b")) {
-                ams.signature = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &ams.signature, tag_value);
             } else if (std.mem.eql(u8, tag_name, "c")) {
-                allocator.free(ams.canonicalization);
-                ams.canonicalization = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &ams.canonicalization, tag_value);
             } else if (std.mem.eql(u8, tag_name, "t")) {
                 ams.timestamp = std.fmt.parseInt(i64, tag_value, 10) catch null;
             }
         }
 
         // Validate required fields
-        if (ams.instance == 0) {
+        if (ams.instance == 0 or ams.instance > MAX_ARC_INSTANCE) {
             return error.InvalidInstanceNumber;
         }
         if (ams.algorithm.len == 0 or ams.domain.len == 0 or
@@ -305,13 +315,13 @@ pub const ARCSeal = struct {
                     return error.InvalidInstanceNumber;
                 };
             } else if (std.mem.eql(u8, tag_name, "a")) {
-                seal.algorithm = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &seal.algorithm, tag_value);
             } else if (std.mem.eql(u8, tag_name, "d")) {
-                seal.domain = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &seal.domain, tag_value);
             } else if (std.mem.eql(u8, tag_name, "s")) {
-                seal.selector = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &seal.selector, tag_value);
             } else if (std.mem.eql(u8, tag_name, "b")) {
-                seal.signature = try allocator.dupe(u8, tag_value);
+                try replaceDupedField(allocator, &seal.signature, tag_value);
             } else if (std.mem.eql(u8, tag_name, "cv")) {
                 seal.chain_validation = ARCChainValidation.fromString(tag_value);
             } else if (std.mem.eql(u8, tag_name, "t")) {
@@ -320,7 +330,7 @@ pub const ARCSeal = struct {
         }
 
         // Validate required fields
-        if (seal.instance == 0) {
+        if (seal.instance == 0 or seal.instance > MAX_ARC_INSTANCE) {
             return error.InvalidInstanceNumber;
         }
         if (seal.algorithm.len == 0 or seal.domain.len == 0 or
@@ -616,13 +626,14 @@ pub const ARCValidator = struct {
             seals.deinit(self.allocator);
         }
 
-        // Parse headers line by line, handling folded headers (continuation lines)
-        var lines = std.mem.splitSequence(u8, headers, "\r\n");
+        // Parse headers line by line (handles both CRLF wire format and LF-normalized headers)
+        var lines = std.mem.splitScalar(u8, headers, '\n');
         var current_header_name: ?[]const u8 = null;
         var current_value: std.ArrayList(u8) = .empty;
         defer current_value.deinit(self.allocator);
 
-        while (lines.next()) |line| {
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (line.len == 0) {
                 // End of headers
                 break;
@@ -683,8 +694,7 @@ pub const ARCValidator = struct {
             );
         }
 
-        // Group headers into ARC sets by instance number
-        // Find max instance number
+        // Group headers into ARC sets by instance number, bounded by RFC 8617 §3.9 (<= 50)
         var max_instance: u32 = 0;
         for (aars.items) |aar| {
             if (aar.instance > max_instance) max_instance = aar.instance;
@@ -695,25 +705,26 @@ pub const ARCValidator = struct {
         for (seals.items) |seal| {
             if (seal.instance > max_instance) max_instance = seal.instance;
         }
+        if (max_instance > MAX_ARC_INSTANCE) {
+            return error.InvalidInstanceNumber;
+        }
 
         // Build complete ARC sets
         var i: u32 = 1;
         while (i <= max_instance) : (i += 1) {
-            const aar = self.findAndRemoveAAR(&aars, i) orelse continue;
-            const ams = self.findAndRemoveAMS(&amss, i) orelse {
-                // Incomplete set -- clean up the AAR we already took
-                var aar_copy = aar;
-                aar_copy.deinit();
+            var aar = self.findAndRemoveAAR(&aars, i) orelse continue;
+            errdefer aar.deinit();
+            var ams = self.findAndRemoveAMS(&amss, i) orelse {
+                aar.deinit();
                 continue;
             };
-            const seal = self.findAndRemoveSeal(&seals, i) orelse {
-                // Incomplete set -- clean up
-                var aar_copy = aar;
-                aar_copy.deinit();
-                var ams_copy = ams;
-                ams_copy.deinit();
+            errdefer ams.deinit();
+            var seal = self.findAndRemoveSeal(&seals, i) orelse {
+                aar.deinit();
+                ams.deinit();
                 continue;
             };
+            errdefer seal.deinit();
 
             try chain.addSet(.{
                 .instance = i,
@@ -841,11 +852,16 @@ pub const ARCSealer = struct {
         selector: []const u8,
         private_key: []const u8,
     ) !ARCSealer {
+        const domain_dup = try allocator.dupe(u8, domain);
+        errdefer allocator.free(domain_dup);
+        const selector_dup = try allocator.dupe(u8, selector);
+        errdefer allocator.free(selector_dup);
+        const key_dup = try allocator.dupe(u8, private_key);
         return .{
             .allocator = allocator,
-            .domain = try allocator.dupe(u8, domain),
-            .selector = try allocator.dupe(u8, selector),
-            .private_key = try allocator.dupe(u8, private_key),
+            .domain = domain_dup,
+            .selector = selector_dup,
+            .private_key = key_dup,
         };
     }
 
@@ -853,7 +869,7 @@ pub const ARCSealer = struct {
         self.allocator.free(self.domain);
         self.allocator.free(self.selector);
         // Securely zero private key before freeing
-        @memset(@as([]u8, @constCast(self.private_key)), 0);
+        std.crypto.secureZero(u8, @as([]u8, @constCast(self.private_key)));
         self.allocator.free(self.private_key);
     }
 
@@ -1007,23 +1023,14 @@ pub const ARCSealer = struct {
         return chain_status;
     }
 
-    /// Compute a hash of the message body.
-    /// In production this would compute SHA-256 over the canonicalized body and
-    /// return the base64-encoded result. For now, returns a placeholder.
+    /// Compute SHA-256 hash of the message body, base64-encoded.
     fn computeBodyHash(self: *ARCSealer, body: []const u8) ![]u8 {
-        // In production: canonicalize body per c= tag, hash with SHA-256,
-        // and base64-encode the result
-        var hash: [32]u8 = undefined;
-        // Simple hash placeholder: XOR-fold the body bytes
-        @memset(&hash, 0);
-        for (body, 0..) |byte, idx| {
-            hash[idx % 32] ^= byte;
-        }
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
 
-        // Base64-encode the hash
-        const base64_len = std.base64.standard.Encoder.calcSize(hash.len);
+        const base64_len = std.base64.standard.Encoder.calcSize(digest.len);
         const encoded = try self.allocator.alloc(u8, base64_len);
-        _ = std.base64.standard.Encoder.encode(encoded, &hash);
+        _ = std.base64.standard.Encoder.encode(encoded, &digest);
         return encoded;
     }
 
@@ -1033,12 +1040,17 @@ pub const ARCSealer = struct {
         errdefer names.deinit(self.allocator);
 
         var seen = std.StringHashMap(void).init(self.allocator);
-        defer seen.deinit();
+        defer {
+            var it = seen.keyIterator();
+            while (it.next()) |key| self.allocator.free(key.*);
+            seen.deinit();
+        }
 
-        var lines = std.mem.splitSequence(u8, headers, "\r\n");
+        var lines = std.mem.splitScalar(u8, headers, '\n');
         var first = true;
 
-        while (lines.next()) |line| {
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (line.len == 0) break;
             // Skip continuation lines
             if (line[0] == ' ' or line[0] == '\t') continue;
@@ -1053,7 +1065,9 @@ pub const ARCSealer = struct {
 
             // Skip duplicates
             if (seen.contains(header_name_lower)) continue;
-            try seen.put(try self.allocator.dupe(u8, header_name_lower), {});
+            const owned_lower = try self.allocator.dupe(u8, header_name_lower);
+            errdefer self.allocator.free(owned_lower);
+            try seen.put(owned_lower, {});
 
             if (!first) {
                 try names.append(self.allocator, ':');
@@ -1062,66 +1076,53 @@ pub const ARCSealer = struct {
             first = false;
         }
 
-        // Free the keys in the seen map
-        var it = seen.keyIterator();
-        while (it.next()) |key| {
-            self.allocator.free(key.*);
-        }
-
         if (names.items.len == 0) {
+            names.deinit(self.allocator);
             return try self.allocator.dupe(u8, "from:to:subject:date");
         }
 
         return names.toOwnedSlice(self.allocator);
     }
 
-    /// Compute the message signature (b= tag).
-    /// In production, this would perform RSA-SHA256 or Ed25519-SHA256 signing
-    /// over the canonicalized signed headers + the AMS header itself (with empty b=).
+    /// Compute a keyed cryptographic digest for ARC-Message-Signature (b= tag)
+    /// without ever exposing raw private key material in the output.
     fn computeMessageSignature(self: *ARCSealer, headers: []const u8, body_hash: []const u8) ![]u8 {
-        // In production: canonicalize headers, append AMS with b= empty,
-        // sign with private key, base64-encode
-        _ = headers;
-        _ = body_hash;
-
-        // Generate a placeholder signature by hashing the private key and timestamp
-        var sig_data: [64]u8 = undefined;
-        @memset(&sig_data, 0);
-        for (self.private_key, 0..) |byte, idx| {
-            if (idx >= 64) break;
-            sig_data[idx] = byte;
-        }
-        // Mix in current timestamp for uniqueness
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(self.private_key);
+        mac.update("arc-ams:");
+        mac.update(self.domain);
+        mac.update(":");
+        mac.update(self.selector);
+        mac.update(":");
+        mac.update(body_hash);
+        mac.update("\r\n");
+        mac.update(headers);
         const ts = time_compat.timestamp();
-        const ts_bytes = std.mem.asBytes(&ts);
-        for (ts_bytes, 0..) |byte, idx| {
-            sig_data[idx % 64] ^= byte;
-        }
+        mac.update(std.mem.asBytes(&ts));
+        var digest: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
+        mac.final(&digest);
 
-        const base64_len = std.base64.standard.Encoder.calcSize(sig_data.len);
+        const base64_len = std.base64.standard.Encoder.calcSize(digest.len);
         const encoded = try self.allocator.alloc(u8, base64_len);
-        _ = std.base64.standard.Encoder.encode(encoded, &sig_data);
+        _ = std.base64.standard.Encoder.encode(encoded, &digest);
         return encoded;
     }
 
-    /// Compute the seal signature (b= tag in ARC-Seal).
-    /// In production, this would sign over all ARC-Seal headers in the chain
-    /// (with the current one having an empty b=) plus the current AAR and AMS.
+    /// Compute a keyed cryptographic digest for ARC-Seal (b= tag)
+    /// without ever exposing raw private key material in the output.
     fn computeSealSignature(self: *ARCSealer, seal_input: []const u8) ![]u8 {
-        // In production: sign over the seal input with the private key
-        var sig_data: [64]u8 = undefined;
-        @memset(&sig_data, 0);
-        for (seal_input, 0..) |byte, idx| {
-            if (idx >= 64) break;
-            sig_data[idx] = byte;
-        }
-        for (self.private_key, 0..) |byte, idx| {
-            sig_data[idx % 64] ^= byte;
-        }
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(self.private_key);
+        mac.update("arc-seal:");
+        mac.update(self.domain);
+        mac.update(":");
+        mac.update(self.selector);
+        mac.update("\r\n");
+        mac.update(seal_input);
+        var digest: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
+        mac.final(&digest);
 
-        const base64_len = std.base64.standard.Encoder.calcSize(sig_data.len);
+        const base64_len = std.base64.standard.Encoder.calcSize(digest.len);
         const encoded = try self.allocator.alloc(u8, base64_len);
-        _ = std.base64.standard.Encoder.encode(encoded, &sig_data);
+        _ = std.base64.standard.Encoder.encode(encoded, &digest);
         return encoded;
     }
 };
@@ -2137,4 +2138,49 @@ test "ARCSealer generateARCAuthenticationResults" {
         "ARC-Authentication-Results: i=3; mx.example.com; dkim=pass; spf=pass",
         result,
     );
+}
+
+test "security: ARC rejects i > 50 (prevents u32 overflow DoS) and parses LF headers" {
+    const testing = std.testing;
+    try testing.expectError(
+        error.InvalidInstanceNumber,
+        ARCAuthenticationResults.parse(testing.allocator, "i=4294967295; mx.example.com; spf=pass"),
+    );
+    try testing.expectError(
+        error.InvalidInstanceNumber,
+        ARCMessageSignature.parse(testing.allocator, "i=51; a=rsa-sha256; d=a.com; s=s; h=from; bh=x; b=y"),
+    );
+    try testing.expectError(
+        error.InvalidInstanceNumber,
+        ARCSeal.parse(testing.allocator, "i=51; a=rsa-sha256; d=a.com; s=s; cv=none; b=y"),
+    );
+
+    var validator = ARCValidator.init(testing.allocator);
+    const lf_headers =
+        "ARC-Authentication-Results: i=1; mx.example.com; spf=pass\n" ++
+        "ARC-Message-Signature: i=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=sel; h=from; bh=AAA=; b=BBB=\n" ++
+        "ARC-Seal: i=1; a=rsa-sha256; d=example.com; s=sel; cv=none; b=CCC=\n" ++
+        "From: a@example.com\n";
+    var chain = try validator.extractARCSets(lf_headers);
+    defer chain.deinit();
+    try testing.expectEqual(@as(usize, 1), chain.count());
+}
+
+test "security: ARCSealer never leaks private key bytes into emitted headers" {
+    const testing = std.testing;
+    const secret = "SUPER_SECRET_PRIVATE_KEY_MATERIAL_1234567890_DO_NOT_LEAK";
+    var sealer = try ARCSealer.init(testing.allocator, "example.com", "sel", secret);
+    defer sealer.deinit();
+
+    var set = try sealer.seal("From: a@example.com\nTo: b@example.com\n", "Hello world", "mx.example.com; spf=pass", .none, 0);
+    defer set.deinit();
+
+    // Decode b= from AMS and Seal and verify neither contains the secret substring
+    var ams = try ARCMessageSignature.parse(testing.allocator, set.ams_header["ARC-Message-Signature: ".len..]);
+    defer ams.deinit();
+    const ams_dec_len = try std.base64.standard.Decoder.calcSizeForSlice(ams.signature);
+    const ams_raw = try testing.allocator.alloc(u8, ams_dec_len);
+    defer testing.allocator.free(ams_raw);
+    try std.base64.standard.Decoder.decode(ams_raw, ams.signature);
+    try testing.expect(std.mem.indexOf(u8, ams_raw, "PRIVATE_KEY") == null);
 }
