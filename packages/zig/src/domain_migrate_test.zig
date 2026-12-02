@@ -254,3 +254,26 @@ test "listDomains groups mailboxes by domain" {
     try testing.expectEqualStrings("ghostanalytics.org", counts[2].domain);
     try testing.expectEqual(@as(u32, 2), counts[2].mailboxes);
 }
+
+test "plan normalizes domain case and detects email column collisions" {
+    var db = try database.Database.init(testing.allocator, ":memory:");
+    defer db.deinit();
+
+    _ = try db.createUser("hello@ghostanalytics.org", "hash", "hello@ghostanalytics.org");
+    _ = try db.createUser("other-user", "hash", "hello@analyticshq.org");
+
+    try testing.expectError(
+        dm.Error.TargetAddressExists,
+        dm.plan(testing.allocator, &db, "GhostAnalytics.ORG", "AnalyticsHQ.ORG", .{}),
+    );
+}
+
+test "renameDomain lowercases domain arguments" {
+    var db = try database.Database.init(testing.allocator, ":memory:");
+    defer db.deinit();
+    try seed(&db, "hello@ghostanalytics.org");
+
+    const moved = try db.renameDomain("GhostAnalytics.ORG", "AnalyticsHQ.ORG");
+    try testing.expectEqual(@as(u32, 1), moved);
+    try testing.expect(try db.userExists("hello@analyticshq.org"));
+}

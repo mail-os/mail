@@ -5418,17 +5418,32 @@ pub const Database = struct {
     /// Callers should check for target-address collisions first (see
     /// `domain_migrate.plan`); UNIQUE(username) and UNIQUE(email) would
     /// otherwise abort the transaction mid-way.
+    pub fn hostedTeamDomainExists(self: *Database, domain: []const u8) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!try self.schemaHasTableLocked("mail_hosted_teams")) return false;
+        const stmt = try self.prepareLocked("SELECT 1 FROM mail_hosted_teams WHERE domain = ?1 COLLATE NOCASE LIMIT 1");
+        defer stmt.finalize();
+        try stmt.bind(1, domain);
+        return stmt.step();
+    }
+
     pub fn renameDomain(self: *Database, old_domain: []const u8, new_domain: []const u8) !u32 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const pattern = try domainLikePattern(self.allocator, old_domain);
+        const old_lower = try std.ascii.allocLowerString(self.allocator, old_domain);
+        defer self.allocator.free(old_lower);
+        const new_lower = try std.ascii.allocLowerString(self.allocator, new_domain);
+        defer self.allocator.free(new_lower);
+
+        const pattern = try domainLikePattern(self.allocator, old_lower);
         defer self.allocator.free(pattern);
 
-        const suffix = try std.fmt.allocPrint(self.allocator, "@{s}", .{new_domain});
+        const suffix = try std.fmt.allocPrint(self.allocator, "@{s}", .{new_lower});
         defer self.allocator.free(suffix);
 
-        const old_len: i64 = @intCast(old_domain.len + 1); // include the '@'
+        const old_len: i64 = @intCast(old_lower.len + 1); // include the '@'
 
         try self.execLocked("BEGIN IMMEDIATE");
         errdefer self.execLocked("ROLLBACK") catch {};
@@ -5465,10 +5480,10 @@ pub const Database = struct {
             if (i == 0) moved = @intCast(sqlite.sqlite3_changes(self.db));
         }
 
-        const move_team = try self.prepareLocked("UPDATE mail_hosted_teams SET domain=?2 WHERE domain=?1");
+        const move_team = try self.prepareLocked("UPDATE mail_hosted_teams SET domain=?2 WHERE domain=?1 COLLATE NOCASE");
         defer move_team.finalize();
-        try move_team.bind(1, old_domain);
-        try move_team.bind(2, new_domain);
+        try move_team.bind(1, old_lower);
+        try move_team.bind(2, new_lower);
         _ = try move_team.step();
 
         for ([_][]const u8{ "webmail_records", "webmail_uploads" }) |table| {

@@ -239,7 +239,7 @@ fn hostedErasureExportAction(ctx: *cli.BaseCommand.ParseContext) !void {
     var arena = std.heap.ArenaAllocator.init(ctx.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, review_path, a, .limited(8192));
+    const raw = try readPrivateReview(a, io, review_path, error.ExportReviewNotPrivate);
     const review = try std.json.parseFromSliceLeaky(erasure_export.Review, a, raw, .{});
 
     const path = env.get("SMTP_DB_PATH") orelse "./smtp.db";

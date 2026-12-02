@@ -173,6 +173,15 @@ pub fn plan(
     if (!isValidDomain(old_domain) or !isValidDomain(new_domain)) return Error.InvalidDomain;
     if (std.ascii.eqlIgnoreCase(old_domain, new_domain)) return Error.SameDomain;
 
+    const old_lower = try std.ascii.allocLowerString(allocator, old_domain);
+    errdefer allocator.free(old_lower);
+    const new_lower = try std.ascii.allocLowerString(allocator, new_domain);
+    errdefer allocator.free(new_lower);
+
+    if (try db.hostedTeamDomainExists(old_lower) and try db.hostedTeamDomainExists(new_lower)) {
+        return Error.TargetAddressExists;
+    }
+
     const users = try db.getAllUsers();
     defer {
         for (users) |*u| u.deinit(allocator);
@@ -189,28 +198,42 @@ pub fn plan(
     }
 
     for (users) |u| {
-        if (!addressInDomain(u.username, old_domain)) continue;
+        if (addressInDomain(u.username, old_lower)) {
+            const to = try rewriteAddress(allocator, u.username, new_lower);
+            // Frees `to` on every error path below, including the collision
+            // return — an explicit free here as well would be a double free.
+            errdefer allocator.free(to);
 
-        const to = try rewriteAddress(allocator, u.username, new_domain);
-        // Frees `to` on every error path below, including the collision
-        // return — an explicit free here as well would be a double free.
-        errdefer allocator.free(to);
+            if (try db.userExists(to)) return Error.TargetAddressExists;
+            for (users) |other| {
+                if (std.ascii.eqlIgnoreCase(other.username, to) or std.ascii.eqlIgnoreCase(other.email, to)) {
+                    return Error.TargetAddressExists;
+                }
+            }
 
-        if (try db.userExists(to)) return Error.TargetAddressExists;
+            const from = try allocator.dupe(u8, u.username);
+            errdefer allocator.free(from);
 
-        const from = try allocator.dupe(u8, u.username);
-        errdefer allocator.free(from);
-
-        try moves.append(allocator, .{
-            .from = from,
-            .to = to,
-            .has_maildir = maildirExists(allocator, options.mail_root, u.username),
-        });
+            try moves.append(allocator, .{
+                .from = from,
+                .to = to,
+                .has_maildir = maildirExists(allocator, options.mail_root, u.username),
+            });
+        }
+        if (addressInDomain(u.email, old_lower) and !std.ascii.eqlIgnoreCase(u.email, u.username)) {
+            const email_to = try rewriteAddress(allocator, u.email, new_lower);
+            defer allocator.free(email_to);
+            for (users) |other| {
+                if (std.ascii.eqlIgnoreCase(other.email, email_to) or std.ascii.eqlIgnoreCase(other.username, email_to)) {
+                    return Error.TargetAddressExists;
+                }
+            }
+        }
     }
 
     if (moves.items.len == 0) return Error.NoMailboxes;
 
-    const forwards = try planForwards(allocator, options.forwards_path, old_domain, new_domain);
+    const forwards = try planForwards(allocator, options.forwards_path, old_lower, new_lower);
     errdefer {
         for (forwards) |f| {
             allocator.free(f.from);
@@ -221,12 +244,12 @@ pub fn plan(
 
     return .{
         .allocator = allocator,
-        .old_domain = try allocator.dupe(u8, old_domain),
-        .new_domain = try allocator.dupe(u8, new_domain),
+        .old_domain = old_lower,
+        .new_domain = new_lower,
         .mailboxes = try moves.toOwnedSlice(allocator),
         .forwards = forwards,
-        .sessions_invalidated = countSessions(db, old_domain) catch 0,
-        .needs_dkim_key = dkimKeyExists(allocator, options.dkim_dir, old_domain),
+        .sessions_invalidated = countSessions(db, old_lower) catch 0,
+        .needs_dkim_key = dkimKeyExists(allocator, options.dkim_dir, old_lower),
     };
 }
 
@@ -369,6 +392,41 @@ fn applyForwards(
                 if (dest.* != .string) continue;
                 if (!addressInDomain(dest.string, old_domain)) continue;
                 dest.* = .{ .string = try rewriteAddress(scratch, dest.string, new_domain) };
+            }
+        }
+        if (out.getPtr(new_key)) |existing| {
+            if (existing.* == .array and value == .array) {
+                var merged = std.json.Array.init(scratch);
+                for (existing.array.items) |item| {
+                    if (item == .string) {
+                        var dup = false;
+                        for (merged.items) |m| {
+                            if (m == .string and std.ascii.eqlIgnoreCase(m.string, item.string)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try merged.append(item);
+                    } else {
+                        try merged.append(item);
+                    }
+                }
+                for (value.array.items) |item| {
+                    if (item == .string) {
+                        var dup = false;
+                        for (merged.items) |m| {
+                            if (m == .string and std.ascii.eqlIgnoreCase(m.string, item.string)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) try merged.append(item);
+                    } else {
+                        try merged.append(item);
+                    }
+                }
+                existing.* = .{ .array = merged };
+                continue;
             }
         }
         try out.put(scratch, new_key, value);
