@@ -46,7 +46,8 @@ jobs:
             if (failed && !incident) {
               incident = (await github.rest.issues.create({ owner, repo, title, body: `Public mail protocol checks failed. Review [the failing run](${run}). This incident remains open until the public checks recover.\n\nAlert delivery: pending` })).data;
             }
-            if (!incident || (failed && incident.body.includes('Alert delivery: confirmed'))) return;
+            const body = incident?.body || '';
+            if (!incident || (failed && body.includes('Alert delivery: confirmed'))) return;
             const webhook = process.env.MAIL_HEALTH_WEBHOOK;
             if (!webhook) throw new Error('Mail health webhook is not configured; incident retained for retry');
             try {
@@ -54,7 +55,10 @@ jobs:
               if (!response.ok) throw new Error('delivery failed');
             } catch { throw new Error('Admin alert delivery failed; incident retained for retry'); }
             if (failed) {
-              await github.rest.issues.update({ owner, repo, issue_number: incident.number, body: incident.body.replace('Alert delivery: pending', 'Alert delivery: confirmed') });
+              const nextBody = body.includes('Alert delivery: pending')
+                ? body.replace('Alert delivery: pending', 'Alert delivery: confirmed')
+                : `${body}\n\nAlert delivery: confirmed`.trim();
+              await github.rest.issues.update({ owner, repo, issue_number: incident.number, body: nextBody });
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number: incident.number, body: `Public mail protocol checks recovered. [Verified run](${run}).` });
               await github.rest.issues.update({ owner, repo, issue_number: incident.number, state: 'closed', state_reason: 'completed' });

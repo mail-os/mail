@@ -173,7 +173,9 @@ jobs:
           SMTP_DB_PATH="$dir/smtp.db" \
           "$GITHUB_WORKSPACE/packages/zig/zig-out/bin/mail" serve \
             --host 127.0.0.1 --port 25825 --disable-tls --enable-auth \
-            > "$dir/server.log" 2>&1 &)
+            > "$dir/server.log" 2>&1) &
+        server_pid=$!
+        trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; rm -rf "$dir"' EXIT
         for _ in $(seq 1 50); do nc -z 127.0.0.1 25825 && break; sleep 0.2; done
         MAIL_E2E_SMTP=127.0.0.1:25825 zig build test-e2e --summary all || { cat "$dir/server.log"; exit 1; }
 

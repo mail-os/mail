@@ -6,6 +6,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+ZIG_DIR="$PROJECT_ROOT/packages/zig"
 cd "$PROJECT_ROOT"
 
 # Colors for output
@@ -16,7 +17,10 @@ NC='\033[0m' # No Color
 
 # Build configuration
 BUILD_MODE="${1:-ReleaseSafe}"
-OUTPUT_DIR="${2:-releases}"
+OUTPUT_DIR="${2:-$PROJECT_ROOT/releases}"
+if [[ "$OUTPUT_DIR" != /* ]]; then
+    OUTPUT_DIR="$PROJECT_ROOT/$OUTPUT_DIR"
+fi
 
 echo -e "${GREEN}Cross-Platform Build Script${NC}"
 echo "=================================="
@@ -27,17 +31,12 @@ echo ""
 # Create output directory
 mkdir -p "$OUTPUT_DIR"
 
-# Define targets
+# Define supported release targets (matches packages/zig/build.zig)
 declare -a TARGETS=(
     "x86_64-linux-gnu"
     "aarch64-linux-gnu"
     "x86_64-macos"
     "aarch64-macos"
-    "x86_64-windows-gnu"
-    "aarch64-windows-gnu"
-    "x86_64-freebsd"
-    "aarch64-freebsd"
-    "x86_64-openbsd"
 )
 
 # Build for each target
@@ -58,22 +57,15 @@ build_target() {
     fi
 
     # Build
-    if zig build -Dtarget="$zig_target" -Doptimize="$BUILD_MODE"; then
+    if (cd "$ZIG_DIR" && zig build -Dtarget="$zig_target" -Doptimize="$BUILD_MODE"); then
         echo -e "${GREEN}✓ Built successfully: $target${NC}"
 
         # Copy to releases directory
         local binary_name="mail"
-        if [[ "$os" == "windows" ]]; then
-            binary_name="mail.exe"
-        fi
-
         local output_name="mail-$target"
-        if [[ "$os" == "windows" ]]; then
-            output_name="$output_name.exe"
-        fi
 
-        if [ -f "zig-out/bin/$binary_name" ]; then
-            cp "zig-out/bin/$binary_name" "$OUTPUT_DIR/$output_name"
+        if [ -f "$ZIG_DIR/zig-out/bin/$binary_name" ]; then
+            cp "$ZIG_DIR/zig-out/bin/$binary_name" "$OUTPUT_DIR/$output_name"
             echo -e "${GREEN}✓ Copied to: $OUTPUT_DIR/$output_name${NC}"
 
             # Create checksum
@@ -125,7 +117,7 @@ if [ "$SUCCESS" -gt 0 ]; then
     echo ""
     echo -e "${GREEN}Creating release archive...${NC}"
 
-    VERSION=$(grep 'version' build.zig.zon | cut -d'"' -f2 || echo "latest")
+    VERSION=$(grep '\.version' "$ZIG_DIR/build.zig.zon" | head -1 | cut -d'"' -f2 || echo "latest")
     ARCHIVE_NAME="mail-$VERSION-all-platforms.tar.gz"
 
     tar -czf "$OUTPUT_DIR/$ARCHIVE_NAME" -C "$OUTPUT_DIR" \

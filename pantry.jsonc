@@ -28,7 +28,7 @@
     // Build & Run
     "build": "cd packages/zig && zig build -Doptimize=ReleaseFast",
     "build:debug": "cd packages/zig && zig build",
-    "build:all": "cd packages/zig && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu && zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-macos && zig build -Doptimize=ReleaseFast -Dtarget=aarch64-macos",
+    "build:all": "cd packages/zig && zig build -Dall-targets=true -Doptimize=ReleaseFast",
     "dev": "cd packages/zig && zig build run -- serve",
     "dev:mail": "cd packages/devtools && bun server.ts",
     "dev:dashboard": "cd packages/devtools && DASHBOARD=1 bun server.ts",
@@ -37,7 +37,7 @@
     "cross": "cd packages/zig && zig build -Dall-targets=true -Doptimize=ReleaseFast",
 
     // Package all binaries into tarballs
-    "package:all": "mkdir -p dist && tar -czvf dist/mail-x86_64-linux.tar.gz -C packages/zig/zig-out/bin/x86_64-linux mail-x86_64-linux && tar -czvf dist/mail-aarch64-linux.tar.gz -C packages/zig/zig-out/bin/aarch64-linux mail-aarch64-linux && tar -czvf dist/mail-x86_64-macos.tar.gz -C packages/zig/zig-out/bin/x86_64-macos mail-x86_64-macos && tar -czvf dist/mail-aarch64-macos.tar.gz -C packages/zig/zig-out/bin/aarch64-macos mail-aarch64-macos",
+    "package:all": "mkdir -p dist && tar -czvf dist/mail-x86_64-linux.tar.gz -C packages/zig/zig-out/cross/x86_64-linux mail-x86_64-linux && tar -czvf dist/mail-aarch64-linux.tar.gz -C packages/zig/zig-out/cross/aarch64-linux mail-aarch64-linux && tar -czvf dist/mail-x86_64-macos.tar.gz -C packages/zig/zig-out/cross/x86_64-macos mail-x86_64-macos && tar -czvf dist/mail-aarch64-macos.tar.gz -C packages/zig/zig-out/cross/aarch64-macos mail-aarch64-macos",
 
     // Testing
     "test": "cd packages/zig && zig build test",
