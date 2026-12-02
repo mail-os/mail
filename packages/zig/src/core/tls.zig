@@ -207,6 +207,12 @@ pub const SessionCache = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        // Free any replaced entry for this session_id first
+        if (self.sessions.fetchRemove(session_id)) |removed| {
+            self.allocator.free(removed.key);
+            self.allocator.free(removed.value.ticket);
+        }
+
         // Evict expired sessions if at capacity
         if (self.sessions.count() >= self.max_sessions) {
             self.evictExpired();
@@ -218,28 +224,39 @@ pub const SessionCache = struct {
         }
 
         const id_copy = try self.allocator.dupe(u8, session_id);
+        errdefer self.allocator.free(id_copy);
+        const ticket_bytes = try self.allocator.dupe(u8, ticket.ticket);
+        errdefer self.allocator.free(ticket_bytes);
+
         const ticket_copy = SessionTicket{
             .ticket_lifetime = ticket.ticket_lifetime,
             .ticket_age_add = ticket.ticket_age_add,
             .nonce = ticket.nonce,
-            .ticket = try self.allocator.dupe(u8, ticket.ticket),
+            .ticket = ticket_bytes,
             .creation_time = ticket.creation_time,
         };
 
         try self.sessions.put(id_copy, ticket_copy);
     }
 
-    /// Retrieve a session ticket
+    /// Retrieve an owned copy of a session ticket (caller frees `ticket.ticket`
+    /// with `self.allocator.free(...)`).
     pub fn get(self: *SessionCache, session_id: []const u8) ?SessionTicket {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         if (self.sessions.get(session_id)) |ticket| {
             if (!ticket.isExpired()) {
-                return ticket;
+                const ticket_dup = self.allocator.dupe(u8, ticket.ticket) catch return null;
+                var copy = ticket;
+                copy.ticket = ticket_dup;
+                return copy;
             }
-            // Remove expired ticket
-            _ = self.sessions.remove(session_id);
+            // Remove and free expired ticket
+            if (self.sessions.fetchRemove(session_id)) |removed| {
+                self.allocator.free(removed.key);
+                self.allocator.free(removed.value.ticket);
+            }
         }
         return null;
     }
@@ -315,6 +332,7 @@ pub const TlsContext = struct {
             .ocsp_response = null,
             .ocsp_response_data = null,
         };
+        errdefer ctx.deinit();
 
         if (cfg.enabled) {
             try ctx.loadCertificates();
@@ -787,7 +805,12 @@ test "session cache" {
 
     const retrieved = cache.get("session-1");
     try testing.expect(retrieved != null);
+    defer testing.allocator.free(retrieved.?.ticket);
     try testing.expectEqual(@as(u32, 3600), retrieved.?.ticket_lifetime);
+    try testing.expectEqualStrings(ticket_data, retrieved.?.ticket);
+
+    // Overwriting an existing session must not leak the previous key/ticket
+    try cache.put("session-1", ticket);
 
     // Non-existent session
     try testing.expect(cache.get("session-nonexistent") == null);
@@ -1271,13 +1294,18 @@ pub const ServerHelloBuilder = struct {
     }
 
     pub fn deinit(self: *ServerHelloBuilder) void {
+        for (self.extensions.items) |ext| {
+            self.allocator.free(ext.data);
+        }
         self.extensions.deinit(self.allocator);
     }
 
     pub fn addExtension(self: *ServerHelloBuilder, ext_type: ExtensionType, data: []const u8) !void {
+        const owned = try self.allocator.dupe(u8, data);
+        errdefer self.allocator.free(owned);
         try self.extensions.append(self.allocator, .{
             .ext_type = ext_type,
-            .data = data,
+            .data = owned,
         });
     }
 
@@ -1305,7 +1333,7 @@ pub const ServerHelloBuilder = struct {
         // Key exchange data
         try data.appendSlice(self.allocator, key_exchange);
 
-        try self.addExtension(.key_share, try data.toOwnedSlice(self.allocator));
+        try self.addExtension(.key_share, data.items);
     }
 
     /// Build the ServerHello message
@@ -1523,6 +1551,12 @@ pub const ClientHelloParser = struct {
 
         var pos: usize = 4;
         var result = ClientHelloParams{};
+        errdefer {
+            if (result.cipher_suites.len > 0) self.allocator.free(result.cipher_suites);
+            if (result.supported_versions.len > 0) self.allocator.free(result.supported_versions);
+            if (result.named_groups.len > 0) self.allocator.free(result.named_groups);
+            if (result.signature_algorithms.len > 0) self.allocator.free(result.signature_algorithms);
+        }
 
         // Legacy version (2 bytes)
         if (pos + 2 > record_payload.len) return error.TooShort;
@@ -1560,63 +1594,67 @@ pub const ClientHelloParser = struct {
         // Compression methods (skip for now)
         if (pos + 1 > record_payload.len) return error.TooShort;
         const compression_len = record_payload[pos];
+        if (pos + 1 + compression_len > record_payload.len) return error.TooShort;
         pos += 1 + compression_len;
 
         // Extensions
         if (pos + 2 <= record_payload.len) {
             const extensions_len = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
             pos += 2;
+            if (pos + extensions_len > record_payload.len) return error.InvalidLength;
 
             const extensions_end = pos + extensions_len;
-            while (pos + 4 <= extensions_end and pos + 4 <= record_payload.len) {
+            while (pos + 4 <= extensions_end) {
                 const ext_type = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
                 const ext_len = std.mem.readInt(u16, record_payload[pos + 2 ..][0..2], .big);
                 pos += 4;
 
-                if (pos + ext_len > record_payload.len) break;
+                if (pos + ext_len > extensions_end) return error.InvalidLength;
 
-                // Parse specific extensions
+                // Parse specific extensions with strict bounds checks against ext_len
                 switch (ext_type) {
                     0x0000 => { // server_name
                         if (ext_len >= 5) {
                             const name_len = std.mem.readInt(u16, record_payload[pos + 3 ..][0..2], .big);
-                            if (pos + 5 + name_len <= record_payload.len) {
-                                result.server_name = record_payload[pos + 5 ..][0..name_len];
-                            }
+                            if (5 + @as(usize, name_len) > ext_len) return error.InvalidLength;
+                            result.server_name = record_payload[pos + 5 ..][0..name_len];
                         }
                     },
                     0x002b => { // supported_versions
-                        if (ext_len >= 1) {
-                            const versions_len = record_payload[pos];
-                            const num_versions = versions_len / 2;
-                            const versions = try self.allocator.alloc(u16, num_versions);
-                            for (0..num_versions) |i| {
-                                versions[i] = std.mem.readInt(u16, record_payload[pos + 1 + i * 2 ..][0..2], .big);
-                            }
-                            result.supported_versions = versions;
+                        if (ext_len < 1) return error.InvalidLength;
+                        const versions_len = record_payload[pos];
+                        if ((versions_len & 1) != 0 or 1 + @as(usize, versions_len) > ext_len) return error.InvalidLength;
+                        const num_versions = versions_len / 2;
+                        const versions = try self.allocator.alloc(u16, num_versions);
+                        for (0..num_versions) |i| {
+                            versions[i] = std.mem.readInt(u16, record_payload[pos + 1 + i * 2 ..][0..2], .big);
                         }
+                        if (result.supported_versions.len > 0) self.allocator.free(result.supported_versions);
+                        result.supported_versions = versions;
                     },
                     0x000a => { // supported_groups
-                        if (ext_len >= 2) {
-                            const groups_len = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
-                            const num_groups = groups_len / 2;
-                            const groups = try self.allocator.alloc(u16, num_groups);
-                            for (0..num_groups) |i| {
-                                groups[i] = std.mem.readInt(u16, record_payload[pos + 2 + i * 2 ..][0..2], .big);
-                            }
-                            result.named_groups = groups;
+                        if (ext_len < 2) return error.InvalidLength;
+                        const groups_len = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
+                        if ((groups_len & 1) != 0 or 2 + @as(usize, groups_len) > ext_len) return error.InvalidLength;
+                        const num_groups = groups_len / 2;
+                        const groups = try self.allocator.alloc(u16, num_groups);
+                        for (0..num_groups) |i| {
+                            groups[i] = std.mem.readInt(u16, record_payload[pos + 2 + i * 2 ..][0..2], .big);
                         }
+                        if (result.named_groups.len > 0) self.allocator.free(result.named_groups);
+                        result.named_groups = groups;
                     },
                     0x000d => { // signature_algorithms
-                        if (ext_len >= 2) {
-                            const sig_len = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
-                            const num_sigs = sig_len / 2;
-                            const sigs = try self.allocator.alloc(u16, num_sigs);
-                            for (0..num_sigs) |i| {
-                                sigs[i] = std.mem.readInt(u16, record_payload[pos + 2 + i * 2 ..][0..2], .big);
-                            }
-                            result.signature_algorithms = sigs;
+                        if (ext_len < 2) return error.InvalidLength;
+                        const sig_len = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
+                        if ((sig_len & 1) != 0 or 2 + @as(usize, sig_len) > ext_len) return error.InvalidLength;
+                        const num_sigs = sig_len / 2;
+                        const sigs = try self.allocator.alloc(u16, num_sigs);
+                        for (0..num_sigs) |i| {
+                            sigs[i] = std.mem.readInt(u16, record_payload[pos + 2 + i * 2 ..][0..2], .big);
                         }
+                        if (result.signature_algorithms.len > 0) self.allocator.free(result.signature_algorithms);
+                        result.signature_algorithms = sigs;
                     },
                     else => {},
                 }
@@ -1798,4 +1836,39 @@ test "negotiation result json" {
 
     try testing.expect(std.mem.indexOf(u8, json, "TLS 1.3") != null);
     try testing.expect(std.mem.indexOf(u8, json, "x25519") != null);
+}
+
+test "security: ClientHelloParser rejects out-of-bounds extension lengths without leaking" {
+    const testing = std.testing;
+    var parser = ClientHelloParser.init(testing.allocator);
+
+    // Crafted ClientHello with supported_versions (0x002b) claiming versions_len = 250 inside a 3-byte extension
+    var pkt: std.ArrayList(u8) = .empty;
+    defer pkt.deinit(testing.allocator);
+    try pkt.appendSlice(testing.allocator, &.{ 22, 0x03, 0x01, 0x00, 0x35 }); // record header
+    try pkt.appendSlice(testing.allocator, &.{ 1, 0x00, 0x00, 0x31 }); // handshake header
+    try pkt.appendSlice(testing.allocator, &.{ 0x03, 0x03 }); // legacy version
+    const zeroes: [32]u8 = @splat(0);
+    try pkt.appendSlice(testing.allocator, &zeroes); // random
+    try pkt.append(testing.allocator, 0); // session id len = 0
+    try pkt.appendSlice(testing.allocator, &.{ 0x00, 0x02, 0x13, 0x01 }); // 1 cipher suite
+    try pkt.appendSlice(testing.allocator, &.{ 0x01, 0x00 }); // 1 compression method
+    try pkt.appendSlice(testing.allocator, &.{ 0x00, 0x07 }); // extensions len = 7
+    try pkt.appendSlice(testing.allocator, &.{ 0x00, 0x2b, 0x00, 0x03, 0xfa, 0x03, 0x04 }); // OOB versions_len=250
+
+    try testing.expectError(error.InvalidLength, parser.parse(pkt.items));
+}
+
+test "ServerHelloBuilder owns extension buffers without stack UAF or leaks" {
+    const testing = std.testing;
+    var builder = ServerHelloBuilder.init(testing.allocator, .tls_1_3, .TLS_AES_256_GCM_SHA384, "sid");
+    defer builder.deinit();
+
+    try builder.addSupportedVersions();
+    const key_bytes: [32]u8 = @splat(0xAB);
+    try builder.addKeyShare(.x25519, &key_bytes);
+
+    const built = try builder.build();
+    defer testing.allocator.free(built);
+    try testing.expect(std.mem.indexOf(u8, built, &.{ 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04 }) != null);
 }
