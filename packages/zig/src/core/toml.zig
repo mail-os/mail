@@ -159,10 +159,14 @@ pub const TomlParser = struct {
             // Check for section header [section]
             if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
                 const section_name = trimmed[1 .. trimmed.len - 1];
-                self.current_section = try self.allocator.dupe(u8, section_name);
-
-                const table = TomlTable.init(self.allocator);
-                try doc.sections.put(self.current_section.?, table);
+                if (doc.sections.getKey(section_name)) |existing_key| {
+                    self.current_section = existing_key;
+                } else {
+                    const owned_name = try self.allocator.dupe(u8, section_name);
+                    errdefer self.allocator.free(owned_name);
+                    try doc.sections.put(owned_name, TomlTable.init(self.allocator));
+                    self.current_section = owned_name;
+                }
                 continue;
             }
 
@@ -171,15 +175,21 @@ pub const TomlParser = struct {
                 const key = std.mem.trim(u8, trimmed[0..eq_pos], " \t");
                 const value_str = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
 
-                const key_copy = try self.allocator.dupe(u8, key);
                 const value = try self.parseValue(value_str);
+                errdefer if (value == .string) self.allocator.free(value.string);
 
-                if (self.current_section) |section| {
-                    if (doc.sections.getPtr(section)) |table| {
-                        try table.values.put(key_copy, value);
-                    }
+                const target_table: *TomlTable = if (self.current_section) |section|
+                    doc.sections.getPtr(section) orelse &doc.root
+                else
+                    &doc.root;
+
+                if (target_table.values.getPtr(key)) |existing_val| {
+                    if (existing_val.* == .string) self.allocator.free(existing_val.string);
+                    existing_val.* = value;
                 } else {
-                    try doc.root.values.put(key_copy, value);
+                    const key_copy = try self.allocator.dupe(u8, key);
+                    errdefer self.allocator.free(key_copy);
+                    try target_table.values.put(key_copy, value);
                 }
             }
         }
@@ -308,4 +318,27 @@ test "parse with comments" {
     const root = doc.getRoot();
     try testing.expectEqualStrings("localhost", root.getString("host").?);
     try testing.expectEqual(@as(i64, 25), root.getInt("port").?);
+}
+
+test "parse duplicate keys and sections without leaking" {
+    const testing = std.testing;
+    var parser = TomlParser.init(testing.allocator);
+
+    const content =
+        \\host = "old"
+        \\host = "new"
+        \\[server]
+        \\hostname = "a.example"
+        \\[server]
+        \\hostname = "b.example"
+        \\port = 587
+    ;
+
+    var doc = try parser.parse(content);
+    defer doc.deinit();
+
+    try testing.expectEqualStrings("new", doc.getRoot().getString("host").?);
+    const server = doc.getSection("server").?;
+    try testing.expectEqualStrings("b.example", server.getString("hostname").?);
+    try testing.expectEqual(@as(i64, 587), server.getInt("port").?);
 }

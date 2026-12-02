@@ -233,6 +233,7 @@ pub const Config = struct {
         allocator.free(self.tracing_service_name);
         allocator.free(self.host);
         allocator.free(self.hostname);
+        allocator.free(self.ses_region);
         if (self.extra_local_domains) |v| allocator.free(v);
         if (self.relay_accounts) |v| allocator.free(v);
         if (self.auth_default_domain) |v| allocator.free(v);
@@ -424,6 +425,7 @@ pub fn loadConfig(allocator: std.mem.Allocator, cli_args: args.Args) !Config {
     const profile = determineProfile();
 
     var cfg = try loadDefaultsFromProfile(allocator, profile);
+    errdefer cfg.deinit(allocator);
 
     // Try to load from config file (CLI arg takes priority, then standard paths)
     if (cli_args.config_file) |config_path| {
@@ -449,7 +451,6 @@ pub fn loadConfig(allocator: std.mem.Allocator, cli_args: args.Args) !Config {
     try applyCommandLineArgs(allocator, &cfg, cli_args);
 
     // Validate the final configuration
-    errdefer cfg.deinit(allocator);
     if (env.get("SMTP_CLAMAV_TRANSPORT")) |value| {
         if (value.len > 0) cfg.clamav_scan = try loadClamAVConfig(value);
     }
@@ -479,8 +480,17 @@ fn loadDefaultsFromProfile(allocator: std.mem.Allocator, profile: config_profile
     // Log which profile is being used
     std.debug.print("Using configuration profile: {s}\n", .{profile.toString()});
 
+    const host = try allocator.dupe(u8, "0.0.0.0");
+    errdefer allocator.free(host);
+    const hostname = try allocator.dupe(u8, "localhost");
+    errdefer allocator.free(hostname);
+    const tracing_service_name = try allocator.dupe(u8, "mail");
+    errdefer allocator.free(tracing_service_name);
+    const ses_region = try allocator.dupe(u8, "us-east-1");
+    errdefer allocator.free(ses_region);
+
     return Config{
-        .host = try allocator.dupe(u8, "0.0.0.0"),
+        .host = host,
         .port = profile_config.smtp_port,
         .max_connections = @intCast(profile_config.max_connections),
         .enable_tls = profile_config.require_tls,
@@ -498,13 +508,13 @@ fn loadDefaultsFromProfile(allocator: std.mem.Allocator, profile: config_profile
         .rate_limit_per_user = profile_config.rate_limit_max_per_user,
         .rate_limit_cleanup_interval = @as(u64, profile_config.rate_limit_window_seconds) * 60, // Convert to seconds
         .max_recipients = @intCast(profile_config.max_recipients),
-        .hostname = try allocator.dupe(u8, "localhost"),
+        .hostname = hostname,
         .webhook_url = null,
         .webhook_enabled = false, // Only enable when URL is provided via env var
         .enable_dnsbl = true, // DNSBL feeds the spam score (safe: errors fail open)
         .enable_greylist = profile_config.enable_greylist,
         .enable_tracing = profile_config.enable_tracing,
-        .tracing_service_name = try allocator.dupe(u8, "mail"),
+        .tracing_service_name = tracing_service_name,
         .enable_json_logging = profile_config.enable_json_logging,
         .enable_dkim_rotation = false,
         .dkim_rotation_interval_days = 90,
@@ -522,6 +532,7 @@ fn loadDefaultsFromProfile(allocator: std.mem.Allocator, profile: config_profile
         .enable_managesieve = false,
         .managesieve_port = 4190,
         .enable_milter = false,
+        .ses_region = ses_region,
     };
 }
 
@@ -552,11 +563,22 @@ fn clamavOption(comptime T: type, name: [:0]const u8, default: T) !T {
     };
 }
 
+fn replaceOwnedString(allocator: std.mem.Allocator, slot: *[]const u8, value: []const u8) !void {
+    const dup = try allocator.dupe(u8, value);
+    allocator.free(slot.*);
+    slot.* = dup;
+}
+
+fn replaceOptionalString(allocator: std.mem.Allocator, slot: *?[]const u8, value: []const u8) !void {
+    const dup = try allocator.dupe(u8, value);
+    if (slot.*) |old| allocator.free(old);
+    slot.* = dup;
+}
+
 fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
     // SMTP_HOST
     if (env.get("SMTP_HOST")) |value| {
-        allocator.free(cfg.host);
-        cfg.host = try allocator.dupe(u8, value);
+        try replaceOwnedString(allocator, &cfg.host, value);
     }
 
     // SMTP_PORT
@@ -566,14 +588,12 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
 
     // SMTP_HOSTNAME
     if (env.get("SMTP_HOSTNAME")) |value| {
-        allocator.free(cfg.hostname);
-        cfg.hostname = try allocator.dupe(u8, value);
+        try replaceOwnedString(allocator, &cfg.hostname, value);
     }
 
     // SMTP_LOCAL_DOMAINS — comma-separated additional local-delivery domains
     if (env.get("SMTP_LOCAL_DOMAINS")) |value| {
-        if (cfg.extra_local_domains) |old| allocator.free(old);
-        cfg.extra_local_domains = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.extra_local_domains, value);
     }
 
     if (env.get("SMTP_EXACT_MAILBOX_DOMAINS")) |value| {
@@ -584,14 +604,12 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
     // SMTP_RELAY_ACCOUNTS — comma-separated accounts that may send for a
     // domain whose published DKIM key their message is signed with
     if (env.get("SMTP_RELAY_ACCOUNTS")) |value| {
-        if (cfg.relay_accounts) |old| allocator.free(old);
-        cfg.relay_accounts = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.relay_accounts, value);
     }
 
     // SMTP_AUTH_DEFAULT_DOMAIN - qualifies legacy bare mailbox usernames
     if (env.get("SMTP_AUTH_DEFAULT_DOMAIN")) |value| {
-        if (cfg.auth_default_domain) |old| allocator.free(old);
-        cfg.auth_default_domain = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.auth_default_domain, value);
     }
 
     // SMTP_MAX_CONNECTIONS
@@ -689,8 +707,7 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
     // SMTP_JUNK_FOLDER — Maildir subfolder spam is delivered into
     if (env.get("SMTP_JUNK_FOLDER")) |value| {
         if (value.len > 0) {
-            if (cfg.spam_junk_folder) |old| allocator.free(old);
-            cfg.spam_junk_folder = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.spam_junk_folder, value);
         }
     }
 
@@ -701,20 +718,17 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
 
     // SMTP_TLS_CERT
     if (env.get("SMTP_TLS_CERT")) |value| {
-        if (cfg.tls_cert_path) |old| allocator.free(old);
-        cfg.tls_cert_path = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.tls_cert_path, value);
     }
 
     // SMTP_TLS_KEY
     if (env.get("SMTP_TLS_KEY")) |value| {
-        if (cfg.tls_key_path) |old| allocator.free(old);
-        cfg.tls_key_path = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.tls_key_path, value);
     }
 
     // SMTP_WEBHOOK_URL
     if (env.get("SMTP_WEBHOOK_URL")) |value| {
-        if (cfg.webhook_url) |old| allocator.free(old);
-        cfg.webhook_url = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.webhook_url, value);
         cfg.webhook_enabled = true;
     }
 
@@ -745,8 +759,7 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
 
     // SMTP_TRACING_SERVICE_NAME
     if (env.get("SMTP_TRACING_SERVICE_NAME")) |value| {
-        allocator.free(cfg.tracing_service_name);
-        cfg.tracing_service_name = try allocator.dupe(u8, value);
+        try replaceOwnedString(allocator, &cfg.tracing_service_name, value);
     }
 
     // SMTP_ENABLE_JSON_LOGGING
@@ -774,8 +787,7 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
         cfg.enable_acme = std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "1");
     }
     if (env.get("SMTP_ACME_EMAIL")) |value| {
-        if (cfg.acme_email) |old| allocator.free(old);
-        cfg.acme_email = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.acme_email, value);
     }
     if (env.get("SMTP_ENABLE_TLS_RPT")) |value| {
         cfg.enable_tls_rpt = std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "1");
@@ -790,8 +802,7 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
         cfg.enable_list_unsubscribe = std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "1");
     }
     if (env.get("SMTP_LIST_UNSUBSCRIBE_URL")) |value| {
-        if (cfg.list_unsubscribe_url) |old| allocator.free(old);
-        cfg.list_unsubscribe_url = try allocator.dupe(u8, value);
+        try replaceOptionalString(allocator, &cfg.list_unsubscribe_url, value);
     }
     if (env.get("SMTP_ENABLE_AUTOCONFIG")) |value| {
         cfg.enable_autoconfig = std.ascii.eqlIgnoreCase(value, "true") or std.ascii.eqlIgnoreCase(value, "1");
@@ -823,7 +834,7 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
     if (env.get("SMTP_WEBMAIL_ATTACHMENT_MAX_TOTAL")) |value| cfg.webmail_attachment_max_total = std.fmt.parseInt(usize, value, 10) catch cfg.webmail_attachment_max_total;
     if (env.get("SMTP_WEBMAIL_ATTACHMENT_MAX_COUNT")) |value| cfg.webmail_attachment_max_count = std.fmt.parseInt(usize, value, 10) catch cfg.webmail_attachment_max_count;
     if (env.get("SMTP_WEBMAIL_UNDO_SEND_SECONDS")) |value| cfg.webmail_undo_send_seconds = std.fmt.parseInt(u32, value, 10) catch cfg.webmail_undo_send_seconds;
-    if (env.get("SMTP_WEBMAIL_EXTERNAL_SENDERS_FILE")) |value| cfg.webmail_external_senders_file = try allocator.dupe(u8, value);
+    if (env.get("SMTP_WEBMAIL_EXTERNAL_SENDERS_FILE")) |value| try replaceOptionalString(allocator, &cfg.webmail_external_senders_file, value);
 
     // SMTP_DELIVERY_METHOD (ses or direct)
     if (env.get("SMTP_DELIVERY_METHOD")) |value| {
@@ -836,14 +847,13 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
 
     // SMTP_SES_REGION
     if (env.get("SMTP_SES_REGION")) |value| {
-        cfg.ses_region = try allocator.dupe(u8, value);
+        try replaceOwnedString(allocator, &cfg.ses_region, value);
     }
 }
 
 fn applyCommandLineArgs(allocator: std.mem.Allocator, cfg: *Config, cli_args: args.Args) !void {
     if (cli_args.host) |value| {
-        allocator.free(cfg.host);
-        cfg.host = try allocator.dupe(u8, value);
+        try replaceOwnedString(allocator, &cfg.host, value);
     }
 
     if (cli_args.port) |value| {
@@ -874,55 +884,50 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
     // Apply [server] section
     if (doc.getSection("server")) |server| {
         if (server.getString("host")) |value| {
-            allocator.free(cfg.host);
-            cfg.host = try allocator.dupe(u8, value);
+            try replaceOwnedString(allocator, &cfg.host, value);
         }
         if (server.getInt("port")) |value| {
-            cfg.port = @intCast(value);
+            if (std.math.cast(u16, value)) |v| cfg.port = v;
         }
         if (server.getString("hostname")) |value| {
-            allocator.free(cfg.hostname);
-            cfg.hostname = try allocator.dupe(u8, value);
+            try replaceOwnedString(allocator, &cfg.hostname, value);
         }
         if (server.getString("local_domains")) |value| {
-            if (cfg.extra_local_domains) |old| allocator.free(old);
-            cfg.extra_local_domains = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.extra_local_domains, value);
         }
         if (server.getString("relay_accounts")) |value| {
-            if (cfg.relay_accounts) |old| allocator.free(old);
-            cfg.relay_accounts = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.relay_accounts, value);
         }
         if (server.getBool("catch_all")) |value| {
             cfg.catch_all = value;
         }
         if (server.getString("auth_default_domain")) |value| {
-            if (cfg.auth_default_domain) |old| allocator.free(old);
-            cfg.auth_default_domain = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.auth_default_domain, value);
         }
         if (server.getInt("max_connections")) |value| {
-            cfg.max_connections = @intCast(value);
+            if (std.math.cast(usize, value)) |v| cfg.max_connections = v;
         }
         if (server.getInt("max_message_size")) |value| {
-            cfg.max_message_size = @intCast(value);
+            if (std.math.cast(usize, value)) |v| cfg.max_message_size = v;
         }
         if (server.getInt("max_recipients")) |value| {
-            cfg.max_recipients = @intCast(value);
+            if (std.math.cast(usize, value)) |v| cfg.max_recipients = v;
         }
     }
 
     // Apply [timeouts] section
     if (doc.getSection("timeouts")) |timeouts| {
         if (timeouts.getInt("connection")) |value| {
-            cfg.timeout_seconds = @intCast(value);
+            if (std.math.cast(u32, value)) |v| cfg.timeout_seconds = v;
         }
         if (timeouts.getInt("data")) |value| {
-            cfg.data_timeout_seconds = @intCast(value);
+            if (std.math.cast(u32, value)) |v| cfg.data_timeout_seconds = v;
         }
         if (timeouts.getInt("command")) |value| {
-            cfg.command_timeout_seconds = @intCast(value);
+            if (std.math.cast(u32, value)) |v| cfg.command_timeout_seconds = v;
         }
         if (timeouts.getInt("greeting")) |value| {
-            cfg.greeting_timeout_seconds = @intCast(value);
+            if (std.math.cast(u32, value)) |v| cfg.greeting_timeout_seconds = v;
         }
     }
 
@@ -932,12 +937,10 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
             cfg.enable_tls = value;
         }
         if (tls.getString("cert_path")) |value| {
-            if (cfg.tls_cert_path) |old| allocator.free(old);
-            cfg.tls_cert_path = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.tls_cert_path, value);
         }
         if (tls.getString("key_path")) |value| {
-            if (cfg.tls_key_path) |old| allocator.free(old);
-            cfg.tls_key_path = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.tls_key_path, value);
         }
     }
 
@@ -951,13 +954,13 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
     // Apply [rate_limit] section
     if (doc.getSection("rate_limit")) |rate_limit| {
         if (rate_limit.getInt("per_ip")) |value| {
-            cfg.rate_limit_per_ip = @intCast(value);
+            if (std.math.cast(u32, value)) |v| cfg.rate_limit_per_ip = v;
         }
         if (rate_limit.getInt("per_user")) |value| {
-            cfg.rate_limit_per_user = @intCast(value);
+            if (std.math.cast(u32, value)) |v| cfg.rate_limit_per_user = v;
         }
         if (rate_limit.getInt("cleanup_interval")) |value| {
-            cfg.rate_limit_cleanup_interval = @intCast(value);
+            if (std.math.cast(u64, value)) |v| cfg.rate_limit_cleanup_interval = v;
         }
     }
 
@@ -967,8 +970,7 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
             cfg.webhook_enabled = value;
         }
         if (webhook.getString("url")) |value| {
-            if (cfg.webhook_url) |old| allocator.free(old);
-            cfg.webhook_url = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.webhook_url, value);
         }
     }
 
@@ -994,8 +996,7 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
         }
         if (antispam.getString("junk_folder")) |value| {
             if (value.len > 0) {
-                if (cfg.spam_junk_folder) |old| allocator.free(old);
-                cfg.spam_junk_folder = try allocator.dupe(u8, value);
+                try replaceOptionalString(allocator, &cfg.spam_junk_folder, value);
             }
         }
     }
@@ -1006,8 +1007,7 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
             cfg.enable_tracing = value;
         }
         if (obs.getString("service_name")) |value| {
-            allocator.free(cfg.tracing_service_name);
-            cfg.tracing_service_name = try allocator.dupe(u8, value);
+            try replaceOwnedString(allocator, &cfg.tracing_service_name, value);
         }
         if (obs.getBool("json_logging")) |value| {
             cfg.enable_json_logging = value;
@@ -1020,7 +1020,7 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
             cfg.enable_dkim_rotation = value;
         }
         if (section.getInt("rotation_interval_days")) |value| {
-            cfg.dkim_rotation_interval_days = @intCast(value);
+            if (std.math.cast(u32, value)) |v| cfg.dkim_rotation_interval_days = v;
         }
     }
 
@@ -1051,8 +1051,7 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
             cfg.enable_acme = value;
         }
         if (section.getString("email")) |value| {
-            if (cfg.acme_email) |old| allocator.free(old);
-            cfg.acme_email = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.acme_email, value);
         }
     }
 
@@ -1083,8 +1082,7 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
             cfg.enable_list_unsubscribe = value;
         }
         if (section.getString("url_base")) |value| {
-            if (cfg.list_unsubscribe_url) |old| allocator.free(old);
-            cfg.list_unsubscribe_url = try allocator.dupe(u8, value);
+            try replaceOptionalString(allocator, &cfg.list_unsubscribe_url, value);
         }
     }
 
@@ -1101,7 +1099,7 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
             cfg.enable_managesieve = value;
         }
         if (section.getInt("port")) |value| {
-            cfg.managesieve_port = @intCast(value);
+            if (std.math.cast(u16, value)) |v| cfg.managesieve_port = v;
         }
     }
 

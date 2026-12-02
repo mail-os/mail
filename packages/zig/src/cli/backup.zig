@@ -129,17 +129,28 @@ fn runRemoteCommandWithTimeout(allocator: std.mem.Allocator, instance_id: []cons
         defer parsed.deinit();
         allocator.free(get_result.stdout);
 
+        if (parsed.value != .object) continue;
         const root = parsed.value.object;
-        const status = root.get("StatusDetails") orelse continue;
-        const status_str = status.string;
+        const status_val = root.get("StatusDetails") orelse continue;
+        if (status_val != .string) continue;
+        const status_str = status_val.string;
 
-        if (std.mem.eql(u8, status_str, "Success") or std.mem.eql(u8, status_str, "Failed")) {
-            const stdout_content = if (root.get("StandardOutputContent")) |v| v.string else "";
-            const stderr_content = if (root.get("StandardErrorContent")) |v| v.string else "";
+        if (std.mem.eql(u8, status_str, "Success") or
+            std.mem.eql(u8, status_str, "Failed") or
+            std.mem.eql(u8, status_str, "TimedOut") or
+            std.mem.eql(u8, status_str, "Cancelled") or
+            std.mem.eql(u8, status_str, "Cancelling"))
+        {
+            const stdout_content = if (root.get("StandardOutputContent")) |v| (if (v == .string) v.string else "") else "";
+            const stderr_content = if (root.get("StandardErrorContent")) |v| (if (v == .string) v.string else "") else "";
+
+            const out_dup = try allocator.dupe(u8, stdout_content);
+            errdefer allocator.free(out_dup);
+            const err_dup = try allocator.dupe(u8, stderr_content);
 
             return .{
-                .stdout = try allocator.dupe(u8, stdout_content),
-                .stderr = try allocator.dupe(u8, stderr_content),
+                .stdout = out_dup,
+                .stderr = err_dup,
                 .success = std.mem.eql(u8, status_str, "Success"),
             };
         }
@@ -206,9 +217,12 @@ fn findBucketByPrefix(allocator: std.mem.Allocator, env: []const u8) ![]const u8
     const prefix = try std.fmt.allocPrint(allocator, "mail-server-emails-{s}", .{env});
     defer allocator.free(prefix);
 
+    const query = try std.fmt.allocPrint(allocator, "Buckets[?starts_with(Name, '{s}')].Name | [0]", .{prefix});
+    defer allocator.free(query);
+
     const argv = &[_][]const u8{
-        "aws",     "s3api",                                                                                       "list-buckets",
-        "--query", try std.fmt.allocPrint(allocator, "Buckets[?starts_with(Name, '{s}')].Name | [0]", .{prefix}), "--output",
+        "aws",     "s3api", "list-buckets",
+        "--query", query,   "--output",
         "text",
     };
 
@@ -242,16 +256,54 @@ fn createAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const env = ctx.getOption("env") orelse "production";
     const instance_id = try getInstanceId(ctx, allocator);
 
-    // Determine bucket
+    // Determine and validate bucket name before interpolating into remote script
     const bucket = if (ctx.getOption("bucket")) |b| b else try getBucketName(allocator, env);
+    if (bucket.len == 0 or bucket.len > 63) return error.InvalidBackupBucket;
+    for (bucket) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '.') return error.InvalidBackupBucket;
 
     printStdout("Creating backup on instance {s}...\n", .{instance_id});
     printStdout("  Backup bucket: {s}\n", .{bucket});
 
-    // Build the backup shell script to run remotely
-    const backup_script = try std.fmt.allocPrint(allocator,
-        \\commands=["set -e; TIMESTAMP=$(date +%Y%m%d-%H%M%S); BACKUP_DIR=/tmp/mail-backup-$TIMESTAMP; mkdir -p $BACKUP_DIR; echo 'Stopping mail service...'; systemctl stop mail 2>/dev/null || true; sleep 2; echo 'Backing up database...'; cp -a {0s}/mail.db $BACKUP_DIR/ 2>/dev/null || cp -a {0s}/smtp.db $BACKUP_DIR/ 2>/dev/null || echo 'No database found'; echo 'Backing up mailboxes...'; tar czf $BACKUP_DIR/mailboxes.tar.gz -C {1s} . 2>/dev/null || echo 'No mailboxes found'; echo 'Backing up config...'; tar czf $BACKUP_DIR/config.tar.gz -C {2s} . 2>/dev/null || echo 'No config found'; echo 'Creating backup archive...'; tar czf /tmp/mail-backup-$TIMESTAMP.tar.gz -C /tmp mail-backup-$TIMESTAMP; echo 'Uploading to S3...'; aws s3 cp /tmp/mail-backup-$TIMESTAMP.tar.gz s3://{3s}/backups/mail-backup-$TIMESTAMP.tar.gz; echo 'Restarting mail service...'; systemctl start mail 2>/dev/null || true; rm -rf $BACKUP_DIR /tmp/mail-backup-$TIMESTAMP.tar.gz; echo 'BACKUP_ID=mail-backup-'$TIMESTAMP; echo 'Backup complete!'"]
+    // Build the backup shell script with EXIT trap so mail is always restarted
+    // and temporary archives containing secrets are always cleaned up.
+    const script = try std.fmt.allocPrint(allocator,
+        \\set -eu
+        \\umask 077
+        \\TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+        \\WORK=$(mktemp -d /tmp/mail-backup.XXXXXXXX)
+        \\BACKUP_DIR="$WORK/mail-backup-$TIMESTAMP"
+        \\ARCHIVE="$WORK/mail-backup-$TIMESTAMP.tar.gz"
+        \\WAS_ACTIVE=no
+        \\cleanup() {{
+        \\    rm -rf "$WORK"
+        \\    if [ "$WAS_ACTIVE" = yes ]; then
+        \\        systemctl start mail 2>/dev/null || true
+        \\    fi
+        \\}}
+        \\trap cleanup EXIT
+        \\mkdir -p "$BACKUP_DIR"
+        \\if systemctl is-active --quiet mail 2>/dev/null; then WAS_ACTIVE=yes; fi
+        \\echo 'Stopping mail service...'
+        \\systemctl stop mail 2>/dev/null || true
+        \\sleep 2
+        \\echo 'Backing up database...'
+        \\cp -a '{0s}/mail.db' "$BACKUP_DIR/" 2>/dev/null || cp -a '{0s}/smtp.db' "$BACKUP_DIR/" 2>/dev/null || echo 'No database found'
+        \\echo 'Backing up mailboxes...'
+        \\tar czf "$BACKUP_DIR/mailboxes.tar.gz" -C '{1s}' . 2>/dev/null || echo 'No mailboxes found'
+        \\echo 'Backing up config...'
+        \\tar czf "$BACKUP_DIR/config.tar.gz" -C '{2s}' . 2>/dev/null || echo 'No config found'
+        \\echo 'Creating backup archive...'
+        \\tar czf "$ARCHIVE" -C "$WORK" "mail-backup-$TIMESTAMP"
+        \\echo 'Uploading to S3...'
+        \\aws s3 cp "$ARCHIVE" "s3://{3s}/backups/mail-backup-$TIMESTAMP.tar.gz"
+        \\echo 'Restarting mail service...'
+        \\if [ "$WAS_ACTIVE" = yes ]; then systemctl start mail 2>/dev/null || true; WAS_ACTIVE=no; fi
+        \\echo "BACKUP_ID=mail-backup-$TIMESTAMP"
+        \\echo 'Backup complete!'
     , .{ DATA_DIR, MAIL_DIR, CONFIG_DIR, bucket });
+    defer allocator.free(script);
+
+    const backup_script = try std.json.Stringify.valueAlloc(allocator, .{ .commands = .{script} }, .{});
     defer allocator.free(backup_script);
 
     const result = try runRemoteCommandWithTimeout(allocator, instance_id, backup_script, 150);

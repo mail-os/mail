@@ -120,17 +120,28 @@ fn runRemoteCommand(allocator: std.mem.Allocator, instance_id: []const u8, remot
         defer parsed.deinit();
         allocator.free(get_result.stdout);
 
+        if (parsed.value != .object) continue;
         const root = parsed.value.object;
-        const status = root.get("StatusDetails") orelse continue;
-        const status_str = status.string;
+        const status_val = root.get("StatusDetails") orelse continue;
+        if (status_val != .string) continue;
+        const status_str = status_val.string;
 
-        if (std.mem.eql(u8, status_str, "Success") or std.mem.eql(u8, status_str, "Failed")) {
-            const stdout_content = if (root.get("StandardOutputContent")) |v| v.string else "";
-            const stderr_content = if (root.get("StandardErrorContent")) |v| v.string else "";
+        if (std.mem.eql(u8, status_str, "Success") or
+            std.mem.eql(u8, status_str, "Failed") or
+            std.mem.eql(u8, status_str, "TimedOut") or
+            std.mem.eql(u8, status_str, "Cancelled") or
+            std.mem.eql(u8, status_str, "Cancelling"))
+        {
+            const stdout_content = if (root.get("StandardOutputContent")) |v| (if (v == .string) v.string else "") else "";
+            const stderr_content = if (root.get("StandardErrorContent")) |v| (if (v == .string) v.string else "") else "";
+
+            const out_dup = try allocator.dupe(u8, stdout_content);
+            errdefer allocator.free(out_dup);
+            const err_dup = try allocator.dupe(u8, stderr_content);
 
             return .{
-                .stdout = try allocator.dupe(u8, stdout_content),
-                .stderr = try allocator.dupe(u8, stderr_content),
+                .stdout = out_dup,
+                .stderr = err_dup,
                 .success = std.mem.eql(u8, status_str, "Success"),
             };
         }
@@ -140,19 +151,29 @@ fn runRemoteCommand(allocator: std.mem.Allocator, instance_id: []const u8, remot
     return error.CommandTimeout;
 }
 
-fn buildRemoteParams(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
-    var cmd_parts: std.ArrayList(u8) = .empty;
-    defer cmd_parts.deinit(allocator);
-
-    try cmd_parts.appendSlice(allocator, "commands=[\"");
-    try cmd_parts.appendSlice(allocator, USER_CLI_PATH);
-    for (args) |arg| {
-        try cmd_parts.append(allocator, ' ');
-        try cmd_parts.appendSlice(allocator, arg);
+fn appendShellSingleQuoted(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), arg: []const u8) !void {
+    try buf.append(allocator, '\'');
+    for (arg) |c| {
+        if (c == '\'') {
+            try buf.appendSlice(allocator, "'\\''");
+        } else {
+            try buf.append(allocator, c);
+        }
     }
-    try cmd_parts.appendSlice(allocator, "\"]");
+    try buf.append(allocator, '\'');
+}
 
-    return try allocator.dupe(u8, cmd_parts.items);
+fn buildRemoteParams(allocator: std.mem.Allocator, args: []const []const u8) ![]const u8 {
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(allocator);
+
+    try appendShellSingleQuoted(allocator, &cmd, USER_CLI_PATH);
+    for (args) |arg| {
+        try cmd.append(allocator, ' ');
+        try appendShellSingleQuoted(allocator, &cmd, arg);
+    }
+
+    return std.json.Stringify.valueAlloc(allocator, .{ .commands = .{cmd.items} }, .{});
 }
 
 fn writeStdout(msg: []const u8) void {
@@ -481,4 +502,25 @@ pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
     _ = try user_cmd.addCommand(change_pw_cmd);
 
     return user_cmd;
+}
+
+test "buildRemoteParams shell-quotes and JSON-encodes untrusted arguments" {
+    const testing = std.testing;
+    const params = try buildRemoteParams(testing.allocator, &.{
+        "user:local",
+        "create",
+        "alice@example.com",
+        "p'a;s\"$(id)",
+    });
+    defer testing.allocator.free(params);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, params, .{});
+    defer parsed.deinit();
+
+    const cmds = parsed.value.object.get("commands").?.array.items;
+    try testing.expectEqual(@as(usize, 1), cmds.len);
+    try testing.expectEqualStrings(
+        "'/opt/mail/mail' 'user:local' 'create' 'alice@example.com' 'p'\\''a;s\"$(id)'",
+        cmds[0].string,
+    );
 }

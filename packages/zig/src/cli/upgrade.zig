@@ -241,11 +241,40 @@ pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
     return cmd;
 }
 
+fn isValidRepoSlug(repo: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return false;
+    if (slash == 0 or slash + 1 >= repo.len) return false;
+    if (std.mem.indexOfScalarPos(u8, repo, slash + 1, '/') != null) return false;
+    if (std.mem.indexOf(u8, repo, "..") != null) return false;
+    for (repo) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '/' and c != '-' and c != '_' and c != '.') return false;
+    }
+    return true;
+}
+
+fn isValidServiceName(service: []const u8) bool {
+    if (service.len == 0 or service.len > 128) return false;
+    for (service) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != '@') return false;
+    }
+    return true;
+}
+
+fn isSafeAbsolutePath(path: []const u8) bool {
+    if (path.len < 2 or path[0] != '/') return false;
+    for (path) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '/' and c != '-' and c != '_' and c != '.') return false;
+    }
+    return true;
+}
+
 fn upgradeAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
 
     const repo = ctx.getOption("repo") orelse DEFAULT_REPO;
+    if (!isValidRepoSlug(repo)) return error.InvalidRepo;
     const service = ctx.getOption("service") orelse DEFAULT_SERVICE;
+    if (!isValidServiceName(service)) return error.InvalidServiceName;
     const canary = ctx.hasOption("canary");
     const check_only = ctx.hasOption("check");
     const no_restart = ctx.hasOption("no-restart");
@@ -260,6 +289,7 @@ fn upgradeAction(ctx: *cli.BaseCommand.ParseContext) !void {
             std.debug.print("Could not locate the installed binary. Pass --path explicitly.\n", .{});
             return error.MissingInstallPath;
         };
+        if (!isSafeAbsolutePath(target_path)) return error.InvalidInstallPath;
         return installTimer(allocator, target_path, service, canary);
     }
 
@@ -360,13 +390,14 @@ fn upgradeAction(ctx: *cli.BaseCommand.ParseContext) !void {
     };
 
     // ------------------------------------------------------------------
-    // 3. Download + extract into a temp workspace
+    // 3. Download + extract into a private temp workspace (mktemp -d)
     // ------------------------------------------------------------------
-    const tmp_dir = try std.fmt.allocPrint(allocator, "/tmp/mail-upgrade-{d}", .{time_compat.milliTimestamp()});
+    var mktemp_result = try execCommand(allocator, &[_][]const u8{ "mktemp", "-d", "/tmp/mail-upgrade.XXXXXXXX" });
+    defer freeExec(allocator, &mktemp_result);
+    if (!mktemp_result.success) return error.TempDirFailed;
+    const tmp_dir = try allocator.dupe(u8, std.mem.trim(u8, mktemp_result.stdout, &std.ascii.whitespace));
     defer allocator.free(tmp_dir);
-    var mkdir_result = try execCommand(allocator, &[_][]const u8{ "mkdir", "-p", tmp_dir });
-    defer freeExec(allocator, &mkdir_result);
-    if (!mkdir_result.success) return error.TempDirFailed;
+    if (tmp_dir.len == 0) return error.TempDirFailed;
     defer {
         if (execCommand(allocator, &[_][]const u8{ "rm", "-rf", tmp_dir })) |rm_result| {
             var r = rm_result;
@@ -862,4 +893,20 @@ test "a tampered payload does not match the digest the manifest publishes" {
     try testing.expect(std.mem.eql(u8, want, &sha256Hex("abc")));
     // One appended byte — the shape of a truncated or padded download.
     try testing.expect(!std.mem.eql(u8, want, &sha256Hex("abcX")));
+}
+
+test "upgrade input validation rejects shell and path traversal inputs" {
+    const testing = std.testing;
+    try testing.expect(isValidRepoSlug("mail-os/mail"));
+    try testing.expect(!isValidRepoSlug("../evil/mail"));
+    try testing.expect(!isValidRepoSlug("mail-os/mail;id"));
+    try testing.expect(!isValidRepoSlug("no-slash"));
+
+    try testing.expect(isValidServiceName("mail"));
+    try testing.expect(isValidServiceName("mail@prod.service"));
+    try testing.expect(!isValidServiceName("mail; reboot"));
+
+    try testing.expect(isSafeAbsolutePath("/opt/mail/mail-server"));
+    try testing.expect(!isSafeAbsolutePath("relative/path"));
+    try testing.expect(!isSafeAbsolutePath("/opt/mail/bin; rm -rf /"));
 }

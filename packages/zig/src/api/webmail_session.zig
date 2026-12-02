@@ -185,11 +185,19 @@ pub const SessionManager = struct {
         // Sliding expiry: push the window forward. Best-effort.
         self.db.touchWebmailSession(session_id, now + self.idle_ttl_seconds) catch {};
 
+        const session_id_dup = try self.allocator.dupe(u8, row.session_id);
+        errdefer self.allocator.free(session_id_dup);
+        const username_dup = try self.allocator.dupe(u8, row.username);
+        errdefer self.allocator.free(username_dup);
+        const email_dup = try self.allocator.dupe(u8, row.email);
+        errdefer self.allocator.free(email_dup);
+        const csrf_dup = try self.allocator.dupe(u8, row.csrf_secret);
+
         return Session{
-            .session_id = try self.allocator.dupe(u8, row.session_id),
-            .username = try self.allocator.dupe(u8, row.username),
-            .email = try self.allocator.dupe(u8, row.email),
-            .csrf_secret = try self.allocator.dupe(u8, row.csrf_secret),
+            .session_id = session_id_dup,
+            .username = username_dup,
+            .email = email_dup,
+            .csrf_secret = csrf_dup,
         };
     }
 
