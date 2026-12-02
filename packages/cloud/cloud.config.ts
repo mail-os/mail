@@ -18,9 +18,9 @@ import type { CloudConfig } from '@stacksjs/ts-cloud'
 
 // Mail server specific configuration (not part of CloudConfig, used for user data script)
 const mailConfig = {
-  zigVersion: '0.17.0-dev.1471+ff10b90bc',
-  zigSha256: '60d83e4295b7057a382ec8dbc416b0dc59918818c0b5010b0491cec65ccd994f',
-  gitRepository: 'https://github.com/stacksjs/mail.git',
+  zigVersion: '0.17.0',
+  zigSha256: '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026',
+  gitRepository: 'https://github.com/mail-os/mail.git',
 
   ports: {
     ssh: 22,
@@ -276,16 +276,17 @@ echo "Installing Zig..."
 ZIG_VERSION="${cfg.zigVersion}"
 ZIG_SHA256="${cfg.zigSha256}"
 cd /tmp
-wget https://ziglang.org/builds/zig-x86_64-linux-\${ZIG_VERSION}.tar.xz
+wget "https://ziglang.org/download/\${ZIG_VERSION}/zig-x86_64-linux-\${ZIG_VERSION}.tar.xz"
 echo "\${ZIG_SHA256}  zig-x86_64-linux-\${ZIG_VERSION}.tar.xz" | sha256sum -c -
-tar -xf zig-x86_64-linux-\${ZIG_VERSION}.tar.xz
-mv zig-x86_64-linux-\${ZIG_VERSION} /usr/local/zig
+tar -xf "zig-x86_64-linux-\${ZIG_VERSION}.tar.xz"
+mv "zig-x86_64-linux-\${ZIG_VERSION}" /usr/local/zig
 ln -sf /usr/local/zig/zig /usr/local/bin/zig
 zig version
 
-# Create mail user
+# Create mail user and install directory
 echo "Creating mail-server user..."
 useradd -r -s /sbin/nologin -d ${cfg.paths.installDir} -M mail-server
+install -d -m 0755 -o mail-server -g mail-server ${cfg.paths.installDir}
 
 # Clone mail server repository
 echo "Cloning mail server repository..."
@@ -372,6 +373,8 @@ if [ -n "\$DOMAIN_NAME" ] && [ "\$DOMAIN_NAME" != "mail.example.com" ]; then
     chgrp mail-server /etc/letsencrypt/archive/\$MAIL_HOSTNAME/privkey*.pem
     chmod 640 /etc/letsencrypt/archive/\$MAIL_HOSTNAME/privkey*.pem
   else
+    chmod 600 ${cfg.paths.configDir}/mail.key
+    chown mail-server:mail-server ${cfg.paths.configDir}/mail.crt ${cfg.paths.configDir}/mail.key
     TLS_CERT="${cfg.paths.configDir}/mail.crt"
     TLS_KEY="${cfg.paths.configDir}/mail.key"
   fi
@@ -431,69 +434,72 @@ if [ -n "\$HOSTED_ZONE_ID" ] && [ -n "\$DOMAIN_NAME" ]; then
 
   echo "Configuring DNS records in Route 53..."
 
-  # Get existing TXT records for the base domain (to preserve them)
-  EXISTING_TXT=\$(aws route53 list-resource-record-sets --hosted-zone-id \$HOSTED_ZONE_ID \\
+  # Get existing TXT records for the base domain (to preserve non-SPF values)
+  EXISTING_TXT_JSON=\$(aws route53 list-resource-record-sets --hosted-zone-id "\$HOSTED_ZONE_ID" \\
     --query "ResourceRecordSets[?Name=='\${BASE_DOMAIN}.' && Type=='TXT'].ResourceRecords[].Value" \\
-    --output text 2>/dev/null | grep -v spf || echo "")
+    --output json 2>/dev/null || echo "[]")
 
-  # Build TXT record values (SPF + any existing non-SPF records)
-  TXT_RECORDS="{\\"Value\\": \\"\\\\\\\"v=spf1 ip4:\$PUBLIC_IP include:amazonses.com ~all\\\\\\\"\\"}"
-  if [ -n "\$EXISTING_TXT" ]; then
-    for txt in \$EXISTING_TXT; do
-      TXT_RECORDS="\$TXT_RECORDS, {\\"Value\\": \\"\$txt\\"}"
-    done
-  fi
+  # Build Route 53 ChangeBatch safely via Python JSON encoding
+  MAIL_HOSTNAME="\$MAIL_HOSTNAME" BASE_DOMAIN="\$BASE_DOMAIN" PUBLIC_IP="\$PUBLIC_IP" EXISTING_TXT_JSON="\$EXISTING_TXT_JSON" \\
+    python3 - <<'PYDNS' > /tmp/mail-dns-batch.json
+import json, os
+
+mail_host = os.environ["MAIL_HOSTNAME"]
+base_domain = os.environ["BASE_DOMAIN"]
+public_ip = os.environ["PUBLIC_IP"]
+existing = json.loads(os.environ.get("EXISTING_TXT_JSON") or "[]")
+
+txt_values = [{"Value": f'"v=spf1 ip4:{public_ip} include:amazonses.com ~all"'}]
+for val in existing:
+    if isinstance(val, str) and "spf" not in val.lower():
+        txt_values.append({"Value": val})
+
+batch = {
+    "Changes": [
+        {
+            "Action": "UPSERT",
+            "ResourceRecordSet": {
+                "Name": mail_host,
+                "Type": "A",
+                "TTL": 300,
+                "ResourceRecords": [{"Value": public_ip}],
+            },
+        },
+        {
+            "Action": "UPSERT",
+            "ResourceRecordSet": {
+                "Name": base_domain,
+                "Type": "MX",
+                "TTL": 300,
+                "ResourceRecords": [{"Value": f"10 {mail_host}"}],
+            },
+        },
+        {
+            "Action": "UPSERT",
+            "ResourceRecordSet": {
+                "Name": base_domain,
+                "Type": "TXT",
+                "TTL": 300,
+                "ResourceRecords": txt_values,
+            },
+        },
+        {
+            "Action": "UPSERT",
+            "ResourceRecordSet": {
+                "Name": f"_dmarc.{base_domain}",
+                "Type": "TXT",
+                "TTL": 300,
+                "ResourceRecords": [{"Value": '"v=DMARC1; p=quarantine; pct=100"'}],
+            },
+        },
+    ]
+}
+print(json.dumps(batch))
+PYDNS
 
   # Upsert all email DNS records
-  aws route53 change-resource-record-sets --hosted-zone-id \$HOSTED_ZONE_ID --change-batch "{
-    \\"Changes\\": [
-      {
-        \\"Action\\": \\"UPSERT\\",
-        \\"ResourceRecordSet\\": {
-          \\"Name\\": \\"\$MAIL_HOSTNAME\\",
-          \\"Type\\": \\"A\\",
-          \\"TTL\\": 300,
-          \\"ResourceRecords\\": [{\\"Value\\": \\"\$PUBLIC_IP\\"}]
-        }
-      },
-      {
-        \\"Action\\": \\"UPSERT\\",
-        \\"ResourceRecordSet\\": {
-          \\"Name\\": \\"\$BASE_DOMAIN\\",
-          \\"Type\\": \\"MX\\",
-          \\"TTL\\": 300,
-          \\"ResourceRecords\\": [{\\"Value\\": \\"10 \$MAIL_HOSTNAME\\"}]
-        }
-      },
-      {
-        \\"Action\\": \\"UPSERT\\",
-        \\"ResourceRecordSet\\": {
-          \\"Name\\": \\"\$BASE_DOMAIN\\",
-          \\"Type\\": \\"TXT\\",
-          \\"TTL\\": 300,
-          \\"ResourceRecords\\": [\$TXT_RECORDS]
-        }
-      },
-      {
-        \\"Action\\": \\"UPSERT\\",
-        \\"ResourceRecordSet\\": {
-          \\"Name\\": \\"_dmarc.\$BASE_DOMAIN\\",
-          \\"Type\\": \\"TXT\\",
-          \\"TTL\\": 300,
-          \\"ResourceRecords\\": [{\\"Value\\": \\"\\\\\\\"v=DMARC1; p=quarantine; pct=100\\\\\\\"\\"  }]
-        }
-      },
-      {
-        \\"Action\\": \\"UPSERT\\",
-        \\"ResourceRecordSet\\": {
-          \\"Name\\": \\"_atproto.\$BASE_DOMAIN\\",
-          \\"Type\\": \\"TXT\\",
-          \\"TTL\\": 300,
-          \\"ResourceRecords\\": [{\\"Value\\": \\"\\\\\\\"did=did:plc:ihvva6h2cjxbucgwspo7nubd\\\\\\\"\\"  }]
-        }
-      }
-    ]
-  }" 2>/dev/null && echo "DNS records configured successfully" || echo "Warning: DNS record configuration failed (may need manual setup)"
+  aws route53 change-resource-record-sets --hosted-zone-id "\$HOSTED_ZONE_ID" --change-batch file:///tmp/mail-dns-batch.json 2>/dev/null && echo "DNS records configured successfully" || echo "Warning: DNS record configuration failed (may need manual setup)"
+  rm -f /tmp/mail-dns-batch.json
 
   # Autodiscovery SRV/TXT records (RFC 6764) so macOS "Internet Accounts" offers
   # Calendar (CalDAV) and Contacts (CardDAV) when an account is added, plus

@@ -56,7 +56,14 @@ it('emits the actual authenticated Mail bootstrap and isolates its resource acce
   expect(userdata).not.toContain('mail-upgrade.timer')
   const securityGroup = resources.find(resource => resource.Type === 'AWS::EC2::SecurityGroup')!.Properties
   expect(securityGroup.SecurityGroupIngress.map((rule: { FromPort: number }) => rule.FromPort)).toEqual([25, 80, 143, 443, 465, 587, 993, 8443])
-  expect(securityGroup.SecurityGroupEgress.map((rule: { FromPort: number }) => rule.FromPort)).toEqual([80, 443])
+  expect(securityGroup.SecurityGroupEgress).toEqual([
+    { IpProtocol: 'tcp', FromPort: 80, ToPort: 80, CidrIp: '0.0.0.0/0' },
+    { IpProtocol: 'tcp', FromPort: 443, ToPort: 443, CidrIp: '0.0.0.0/0' },
+    { IpProtocol: 'udp', FromPort: 53, ToPort: 53, CidrIp: '10.61.0.2/32' },
+    { IpProtocol: 'tcp', FromPort: 53, ToPort: 53, CidrIp: '10.61.0.2/32' },
+    { IpProtocol: 'udp', FromPort: 53, ToPort: 53, CidrIp: '169.254.169.253/32' },
+    { IpProtocol: 'tcp', FromPort: 53, ToPort: 53, CidrIp: '169.254.169.253/32' },
+  ])
   const role = resources.find(resource => resource.Type === 'AWS::IAM::Role')!.Properties
   const [artifact, scopedParameters, denyOthers] = role.Policies[0].PolicyDocument.Statement
   expect(artifact.Resource['Fn::Sub']).toEndWith('mail-fixture-artifacts/staging/candidate.tar.gz')

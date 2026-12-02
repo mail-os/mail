@@ -217,9 +217,9 @@ export const config: MailServerConfig = {
   // SMTP Server Settings
   // ============================================================================
 
-  zigVersion: '0.17.0-dev.1471+ff10b90bc',
-  zigSha256: '60d83e4295b7057a382ec8dbc416b0dc59918818c0b5010b0491cec65ccd994f',
-  gitRepository: 'https://github.com/stacksjs/mail.git',
+  zigVersion: '0.17.0',
+  zigSha256: '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026',
+  gitRepository: 'https://github.com/mail-os/mail.git',
 
   smtpServer: {
     port: 2525,

@@ -35,6 +35,10 @@ usage() {
 while [[ $# -gt 0 ]]; do
     case $1 in
         -e|--environment)
+            if [[ $# -lt 2 ]]; then
+                echo -e "${RED}Missing value for $1${NC}"
+                usage
+            fi
             ENVIRONMENT="$2"
             shift 2
             ;;
@@ -119,11 +123,22 @@ fi
 echo -e "${GREEN}Deploying mail server to $ENVIRONMENT...${NC}"
 echo ""
 
-if [ "$AUTO_APPROVE" = true ]; then
-    pantry run deploy:$ENVIRONMENT
-else
-    pantry run deploy:$ENVIRONMENT
-fi
+case "$ENVIRONMENT" in
+    dev)
+        DEPLOY_SCRIPT="deploy:dev"
+        STACK_NAME="mail-server-dev"
+        ;;
+    staging)
+        DEPLOY_SCRIPT="deploy:staging"
+        STACK_NAME="MailServerStagingStack"
+        ;;
+    production)
+        DEPLOY_SCRIPT="deploy:prod"
+        STACK_NAME="mail-server-production"
+        ;;
+esac
+
+pantry run "$DEPLOY_SCRIPT"
 
 # Get outputs
 echo ""
@@ -133,17 +148,8 @@ echo -e "${GREEN}╚════════════════════
 echo ""
 
 # Fetch and display outputs
-STACK_NAME="mail-server-$ENVIRONMENT"
-if [ "$ENVIRONMENT" = "dev" ]; then
-    STACK_NAME="MailServerDevStack"
-elif [ "$ENVIRONMENT" = "staging" ]; then
-    STACK_NAME="MailServerStagingStack"
-else
-    STACK_NAME="MailServerProdStack"
-fi
-
 echo -e "${YELLOW}Stack Outputs:${NC}"
-aws cloudformation describe-stacks --stack-name $STACK_NAME --query 'Stacks[0].Outputs' --output table
+aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].Outputs' --output table
 
 echo ""
 echo -e "${GREEN}Next steps:${NC}"

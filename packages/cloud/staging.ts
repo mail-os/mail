@@ -88,9 +88,16 @@ ${bootstrap}`
       ],
     },
   }]
-  server.resources[server.outputs.securityGroupLogicalId].Properties.SecurityGroupEgress = [80, 443].map(port => ({
-    IpProtocol: 'tcp', FromPort: port, ToPort: port, CidrIp: '0.0.0.0/0',
-  }))
+  server.resources[server.outputs.securityGroupLogicalId].Properties.SecurityGroupEgress = [
+    ...[80, 443].map(port => ({
+      IpProtocol: 'tcp', FromPort: port, ToPort: port, CidrIp: '0.0.0.0/0',
+    })),
+    // Allow DNS resolution against the VPC Route 53 Resolver and link-local DNS endpoint.
+    ...['10.61.0.2/32', '169.254.169.253/32'].flatMap(cidr => [
+      { IpProtocol: 'udp', FromPort: 53, ToPort: 53, CidrIp: cidr },
+      { IpProtocol: 'tcp', FromPort: 53, ToPort: 53, CidrIp: cidr },
+    ]),
+  ]
 
   return {
     AWSTemplateFormatVersion: '2010-09-09',
