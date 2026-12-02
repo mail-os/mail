@@ -433,58 +433,62 @@ pub const ImapCommand = enum {
 pub const SequenceIterator = struct {
     data: []const u8,
     pos: usize = 0,
-    // Current range state
-    range_current: u32 = 0,
+    // Current clamped inclusive range [range_current..=range_end]
+    range_current: u32 = 1,
     range_end: u32 = 0,
     max_seq: u32,
 
     pub fn init(seq_set: []const u8, file_count: usize) SequenceIterator {
         return .{
             .data = seq_set,
-            .max_seq = if (file_count > 0) @intCast(file_count) else 0,
+            .max_seq = if (file_count > 0) @intCast(@min(file_count, std.math.maxInt(u32))) else 0,
         };
     }
 
     pub fn next(self: *SequenceIterator) ?u32 {
-        // Continue yielding from current range
-        while (self.range_current <= self.range_end) {
-            const val = self.range_current;
-            self.range_current += 1;
-            if (val >= 1 and val <= self.max_seq) return val;
-        }
+        if (self.max_seq == 0) return null;
 
-        // Parse next element from sequence set
-        if (self.pos >= self.data.len) return null;
-
-        // Skip comma separators
-        if (self.pos < self.data.len and self.data[self.pos] == ',') {
-            self.pos += 1;
-        }
-        if (self.pos >= self.data.len) return null;
-
-        // Parse first number (or *)
-        const start_num = self.parseNum() orelse return null;
-
-        // Check for range ':'
-        if (self.pos < self.data.len and self.data[self.pos] == ':') {
-            self.pos += 1;
-            const end_num = self.parseNum() orelse return null;
-            if (start_num <= end_num) {
-                self.range_current = start_num + 1;
-                self.range_end = end_num;
-            } else {
-                // Reverse range
-                self.range_current = end_num + 1;
-                self.range_end = start_num;
-                if (end_num >= 1 and end_num <= self.max_seq) return end_num;
-                return self.next();
+        while (true) {
+            // Continue yielding from current clamped range without u32 overflow
+            if (self.range_current <= self.range_end) {
+                const val = self.range_current;
+                if (val == self.range_end) {
+                    self.range_current = 1;
+                    self.range_end = 0;
+                } else {
+                    self.range_current = val + 1;
+                }
+                return val;
             }
-            if (start_num >= 1 and start_num <= self.max_seq) return start_num;
-            return self.next();
-        }
 
-        if (start_num >= 1 and start_num <= self.max_seq) return start_num;
-        return self.next();
+            // Skip comma separators
+            while (self.pos < self.data.len and self.data[self.pos] == ',') {
+                self.pos += 1;
+            }
+            if (self.pos >= self.data.len) return null;
+
+            // Parse first number (or *)
+            const start_num = self.parseNum() orelse return null;
+
+            // Check for range ':'
+            if (self.pos < self.data.len and self.data[self.pos] == ':') {
+                self.pos += 1;
+                const end_num = self.parseNum() orelse return null;
+                const raw_lo = @min(start_num, end_num);
+                const raw_hi = @max(start_num, end_num);
+                if (raw_hi < 1 or raw_lo > self.max_seq) continue;
+                const lo = @max(raw_lo, 1);
+                const hi = @min(raw_hi, self.max_seq);
+                if (lo == hi) {
+                    return lo;
+                }
+                self.range_current = lo + 1;
+                self.range_end = hi;
+                return lo;
+            }
+
+            if (start_num >= 1 and start_num <= self.max_seq) return start_num;
+        }
     }
 
     fn parseNum(self: *SequenceIterator) ?u32 {
@@ -793,38 +797,43 @@ fn isLegacySyntheticMailbox(name: []const u8) bool {
 /// Match an IMAP LIST wildcard pattern against a folder name.
 /// `*` matches zero or more characters including hierarchy delimiter.
 /// `%` matches zero or more characters excluding hierarchy delimiter `/`.
+/// Uses iterative DP over name positions so crafted wildcard patterns cannot
+/// trigger exponential backtracking.
 fn matchListPattern(pattern: []const u8, name: []const u8) bool {
-    // Common case: bare "*" or "%" matches everything at the right level
     if (std.mem.eql(u8, pattern, "*")) return true;
     if (std.mem.eql(u8, pattern, "%")) return std.mem.indexOfScalar(u8, name, '/') == null;
+    // Bound pattern/name lengths to prevent oversized stack DP buffers.
+    if (name.len > 1024 or pattern.len > 1024) return false;
 
-    var pi: usize = 0;
-    var ni: usize = 0;
-    while (pi < pattern.len) {
-        if (pattern[pi] == '*') {
-            // Match rest greedily
-            pi += 1;
-            if (pi >= pattern.len) return true;
-            while (ni <= name.len) {
-                if (matchListPattern(pattern[pi..], if (ni < name.len) name[ni..] else "")) return true;
-                ni += 1;
+    var prev: [1025]bool = @splat(false);
+    var curr: [1025]bool = @splat(false);
+    prev[0] = true;
+
+    for (pattern) |pc| {
+        @memset(curr[0 .. name.len + 1], false);
+        if (pc == '*') {
+            var matched = false;
+            for (0..name.len + 1) |j| {
+                if (prev[j]) matched = true;
+                curr[j] = matched;
             }
-            return false;
-        } else if (pattern[pi] == '%') {
-            pi += 1;
-            if (pi >= pattern.len) return std.mem.indexOfScalarPos(u8, name, ni, '/') == null;
-            while (ni < name.len and name[ni] != '/') {
-                if (matchListPattern(pattern[pi..], name[ni..])) return true;
-                ni += 1;
+        } else if (pc == '%') {
+            var matched = false;
+            for (0..name.len + 1) |j| {
+                if (j > 0 and name[j - 1] == '/') matched = false;
+                if (prev[j]) matched = true;
+                curr[j] = matched;
             }
-            return matchListPattern(pattern[pi..], if (ni < name.len) name[ni..] else "");
         } else {
-            if (ni >= name.len or pattern[pi] != name[ni]) return false;
-            pi += 1;
-            ni += 1;
+            for (0..name.len) |j| {
+                if (prev[j] and name[j] == pc) {
+                    curr[j + 1] = true;
+                }
+            }
         }
+        @memcpy(prev[0 .. name.len + 1], curr[0 .. name.len + 1]);
     }
-    return ni >= name.len;
+    return prev[name.len];
 }
 
 const ParsedImapArg = struct {
@@ -1730,7 +1739,7 @@ pub const ImapSession = struct {
     /// Translate a UID set string (e.g. "5", "1:10", "3:*") to a sequence number set.
     /// For UID ranges, finds matching sequence numbers and returns a "start:end" string.
     fn uidSetToSeqSet(self: *ImapSession, uid_set: []const u8) ![]const u8 {
-        const files = self.mailbox_files orelse return uid_set;
+        _ = self.mailbox_files orelse return uid_set;
         const uids = self.mailbox_uids orelse return uid_set;
 
         // Handle comma-separated UID sets (e.g., "83,85,88,90"). Grows
@@ -1755,12 +1764,33 @@ pub const ImapSession = struct {
         }
 
         if (std.mem.indexOf(u8, uid_set, ":")) |colon| {
-            const start_str = uid_set[0..colon];
-            const end_str = uid_set[colon + 1 ..];
+            const start_str = std.mem.trim(u8, uid_set[0..colon], " ");
+            const end_str = std.mem.trim(u8, uid_set[colon + 1 ..], " ");
 
-            const start_uid = std.fmt.parseInt(i64, start_str, 10) catch 1;
-            const is_star = std.mem.eql(u8, end_str, "*");
-            const end_uid = if (is_star) std.math.maxInt(i64) else (std.fmt.parseInt(i64, end_str, 10) catch @as(i64, @intCast(files.len)));
+            if (uids.len == 0) {
+                return try self.allocator.dupe(u8, "0:0");
+            }
+
+            // RFC 3501 §6.4.8: '*' represents the largest UID in use in the mailbox,
+            // and reverse ranges (e.g. *:50 or 100:50) are equivalent to low:high.
+            const max_uid = uids[uids.len - 1];
+            const start_is_star = std.mem.eql(u8, start_str, "*");
+            const end_is_star = std.mem.eql(u8, end_str, "*");
+
+            const raw_start: i64 = if (start_is_star)
+                max_uid
+            else
+                std.fmt.parseInt(i64, start_str, 10) catch return try self.allocator.dupe(u8, "0:0");
+            const raw_end: i64 = if (end_is_star)
+                max_uid
+            else
+                std.fmt.parseInt(i64, end_str, 10) catch return try self.allocator.dupe(u8, "0:0");
+            if (raw_start <= 0 or raw_end <= 0) {
+                return try self.allocator.dupe(u8, "0:0");
+            }
+
+            const start_uid = @min(raw_start, raw_end);
+            const end_uid = @max(raw_start, raw_end);
 
             // Find min and max sequence numbers that fall in this UID range
             var min_seq: ?usize = null;
@@ -1784,8 +1814,13 @@ pub const ImapSession = struct {
             // No matches — return "0:0" which won't match anything
             return try self.allocator.dupe(u8, "0:0");
         } else {
-            // Single UID
-            const target_uid = std.fmt.parseInt(i64, uid_set, 10) catch return uid_set;
+            // Single UID (or '*' for highest UID)
+            if (std.mem.eql(u8, uid_set, "*")) {
+                if (uids.len == 0) return try self.allocator.dupe(u8, "0");
+                return try std.fmt.allocPrint(self.allocator, "{d}", .{uids.len});
+            }
+            const target_uid = std.fmt.parseInt(i64, uid_set, 10) catch return try self.allocator.dupe(u8, "0");
+            if (target_uid <= 0) return try self.allocator.dupe(u8, "0");
             if (self.getSeqForUid(target_uid)) |seq| {
                 return try std.fmt.allocPrint(self.allocator, "{d}", .{seq});
             }
@@ -2019,6 +2054,14 @@ pub const ImapSession = struct {
     /// If the message count changed, sends untagged EXISTS/RECENT responses
     /// so the client knows to fetch new messages. Returns true if new mail found.
     fn rescanMailbox(self: *ImapSession) !bool {
+        return self.rescanMailboxMode(true);
+    }
+
+    fn rescanMailboxForce(self: *ImapSession) !bool {
+        return self.rescanMailboxMode(false);
+    }
+
+    fn rescanMailboxMode(self: *ImapSession, only_if_count_changed: bool) !bool {
         const old_count: usize = if (self.mailbox_files) |f| f.len else 0;
 
         if (self.mailbox_is_virtual) {
@@ -2069,7 +2112,7 @@ pub const ImapSession = struct {
 
         const dir = self.mailbox_dir orelse return false;
 
-        if (self.reloadFolderMessages(dir, true) catch false) {
+        if (self.reloadFolderMessages(dir, only_if_count_changed) catch false) {
             const new_count = if (self.mailbox_files) |files| files.len else 0;
 
             // Notify client of new message count
@@ -2393,8 +2436,13 @@ pub const ImapSession = struct {
                 offset = end;
             }
         } else {
-            // Plain text write
-            _ = try self.connection.write(data);
+            // Plain text write (loop on short writes under TCP backpressure)
+            var offset: usize = 0;
+            while (offset < data.len) {
+                const n = try self.connection.write(data[offset..]);
+                if (n == 0) return error.ConnectionClosed;
+                offset += n;
+            }
         }
     }
 
@@ -2878,7 +2926,9 @@ pub const ImapSession = struct {
         // SMTP delivers to mail/{local_part}/new/ so IMAP must use the same path
         const username = full_username;
 
-        // Free previous mailbox state
+        // Free previous mailbox state and drop to authenticated per RFC 3501 §6.3.1
+        // so a failed SELECT/EXAMINE never leaves state == .selected with no mailbox.
+        self.state = .authenticated;
         self.freeMailboxFiles();
         if (self.mailbox_name) |n| {
             self.allocator.free(n);
@@ -3601,8 +3651,8 @@ pub const ImapSession = struct {
             self.sendUntagged(fbs.getWritten()) catch continue;
         }
 
-        // Refresh mailbox
-        _ = self.rescanMailbox() catch {};
+        // Refresh mailbox unconditionally (a concurrent delivery could keep count unchanged)
+        _ = self.rescanMailboxForce() catch {};
 
         if (failed) return self.sendResponse(tag, "NO", "MOVE failed for some messages");
         try self.sendResponse(tag, "OK", "MOVE completed");
@@ -3963,8 +4013,8 @@ pub const ImapSession = struct {
             std.log.info("IMAP EXPUNGE: Deleted {s}", .{filename});
         }
 
-        // Refresh mailbox file list after deletions
-        _ = self.rescanMailbox() catch {};
+        // Refresh mailbox file list unconditionally after deletions
+        _ = self.rescanMailboxForce() catch {};
 
         try self.sendResponse(tag, "OK", completed);
     }
@@ -4459,6 +4509,7 @@ pub const ImapServer = struct {
     sessions: std.ArrayList(*ImapSession),
     running: std.atomic.Value(bool),
     mutex: mutex_compat.Mutex = .{},
+    ssl_thread: ?std.Thread = null,
     auth_backend: *auth.AuthBackend,
     db: ?*database.Database = null,
     tls_context: ?*tls_mod.TlsContext = null,
@@ -4524,8 +4575,9 @@ pub const ImapServer = struct {
 
         // Also start IMAPS (port 993) if SSL is enabled and certs are configured
         if (self.config.enable_ssl and self.config.cert_path != null and self.config.key_path != null) {
-            _ = std.Thread.spawn(.{}, startImapsListener, .{self}) catch |err| {
+            self.ssl_thread = std.Thread.spawn(.{}, startImapsListener, .{self}) catch |err| blk: {
                 logger.warn("Failed to start IMAPS listener: {} (IMAP on port {d} still available)", .{ err, self.config.port });
+                break :blk null;
             };
         }
 
@@ -4604,8 +4656,12 @@ pub const ImapServer = struct {
         }
         if (self.ssl_listener) |*ssl_listener| {
             ssl_listener.close();
-            self.ssl_listener = null;
         }
+        if (self.ssl_thread) |thread| {
+            thread.join();
+            self.ssl_thread = null;
+        }
+        self.ssl_listener = null;
     }
 
     const ImapConnCtx = struct {
@@ -4615,10 +4671,10 @@ pub const ImapServer = struct {
     };
 
     fn handleConnectionThread(ctx: ImapConnCtx) void {
+        defer ctx.connection.close();
         ctx.server.handleConnection(ctx.connection, ctx.is_ssl) catch |err| {
             const label = if (ctx.is_ssl) "IMAPS" else "IMAP";
             logger.err("{s} connection error: {}", .{ label, err });
-            ctx.connection.close();
         };
     }
 
@@ -4634,7 +4690,6 @@ pub const ImapServer = struct {
         defer {
             session.deinit();
             self.allocator.destroy(session);
-            connection.close();
         }
 
         // IMAPS: the TLS handshake comes first, then the greeting over TLS.
@@ -4913,12 +4968,18 @@ pub const ImapServer = struct {
             // round again without reading until decrypt makes no progress.
             buffered = dec_result.ciphertext_pos > 0 or dec_result.cleartext.len > 0;
 
-            // Handle decrypted data - may contain multiple IMAP commands
-            if (dec_result.cleartext.len > 0) {
+            // Handle decrypted data - loop over the entire cleartext slice so bytes
+            // past cleartext_accum.len are never silently discarded (e.g. APPEND).
+            var cleartext_off: usize = 0;
+            var cleartext_stalled = false;
+            while (cleartext_off < dec_result.cleartext.len) {
                 const avail = cleartext_accum.len - cleartext_accum_len;
-                const copy_len = @min(dec_result.cleartext.len, avail);
-                @memcpy(cleartext_accum[cleartext_accum_len..][0..copy_len], dec_result.cleartext[0..copy_len]);
-                cleartext_accum_len += copy_len;
+                if (avail > 0) {
+                    const copy_len = @min(dec_result.cleartext.len - cleartext_off, avail);
+                    @memcpy(cleartext_accum[cleartext_accum_len..][0..copy_len], dec_result.cleartext[cleartext_off..][0..copy_len]);
+                    cleartext_accum_len += copy_len;
+                    cleartext_off += copy_len;
+                }
 
                 const processed = processInput(session, cleartext_accum[0..cleartext_accum_len]);
                 const leftover = cleartext_accum_len - processed;
@@ -4926,7 +4987,14 @@ pub const ImapServer = struct {
                     std.mem.copyForwards(u8, &cleartext_accum, cleartext_accum[processed..cleartext_accum_len]);
                 }
                 cleartext_accum_len = leftover;
+
+                if (avail == 0 and processed == 0) {
+                    // Full cleartext accumulator made no progress — abort rather than drop bytes.
+                    cleartext_stalled = true;
+                    break;
+                }
             }
+            if (cleartext_stalled) break;
 
             // Remove consumed ciphertext
             if (dec_result.ciphertext_pos > 0) {
