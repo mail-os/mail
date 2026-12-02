@@ -121,14 +121,18 @@ pub const TLSRPTRecord = struct {
                 if (!std.mem.eql(u8, val, "TLSRPTv1")) {
                     return error.UnsupportedVersion;
                 }
-                version = try allocator.dupe(u8, val);
+                const dup = try allocator.dupe(u8, val);
+                if (version) |old| allocator.free(old);
+                version = dup;
             } else if (std.mem.startsWith(u8, pair, "rua=")) {
                 const val = pair[4..];
                 var uris = std.mem.splitScalar(u8, val, ',');
                 while (uris.next()) |raw_uri| {
                     const uri = std.mem.trim(u8, raw_uri, " \t");
                     if (uri.len > 0) {
-                        try rua_list.append(allocator, try allocator.dupe(u8, uri));
+                        const uri_dup = try allocator.dupe(u8, uri);
+                        errdefer allocator.free(uri_dup);
+                        try rua_list.append(allocator, uri_dup);
                     }
                 }
             }
@@ -221,15 +225,23 @@ pub const TLSFailureReport = struct {
             ps_init = i + 1;
         }
 
+        const sending_dup = try allocator.dupe(u8, sending_mta);
+        errdefer allocator.free(sending_dup);
+        const receiving_dup = try allocator.dupe(u8, receiving_mx);
+        errdefer allocator.free(receiving_dup);
+        const reason_dup = try allocator.dupe(u8, failure_reason);
+        errdefer allocator.free(reason_dup);
+        const info_dup = try allocator.dupe(u8, additional_info);
+
         return TLSFailureReport{
             .result_type = result_type,
-            .sending_mta = try allocator.dupe(u8, sending_mta),
-            .receiving_mx = try allocator.dupe(u8, receiving_mx),
+            .sending_mta = sending_dup,
+            .receiving_mx = receiving_dup,
             .policy_type = policy_type,
             .policy_string = ps,
-            .failure_reason = try allocator.dupe(u8, failure_reason),
+            .failure_reason = reason_dup,
             .failed_session_count = failed_session_count,
-            .additional_info = try allocator.dupe(u8, additional_info),
+            .additional_info = info_dup,
             .allocator = allocator,
         };
     }
@@ -393,16 +405,35 @@ pub const TLSReportAggregator = struct {
         self.contact_info = info;
     }
 
+    const max_domain_stats_entries: usize = 4096;
+    const max_failures_per_mx: usize = 512;
+
+    fn trackDomainLocked(self: *TLSReportAggregator, domain_name: []const u8) !void {
+        if (!self.tracked_domains.contains(domain_name)) {
+            const d = try self.allocator.dupe(u8, domain_name);
+            errdefer self.allocator.free(d);
+            try self.tracked_domains.put(d, {});
+        }
+    }
+
     /// Record a successful TLS connection to the given domain and MX host.
     pub fn recordSuccess(self: *TLSReportAggregator, domain_name: []const u8, mx_host: []const u8) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         const key = try StatsKey.make(self.allocator, domain_name, mx_host);
-        errdefer key.free(self.allocator);
+        var key_owned = true;
+        errdefer if (key_owned) key.free(self.allocator);
+
+        if (!self.domain_stats.contains(key.buf) and self.domain_stats.count() >= max_domain_stats_entries) {
+            key.free(self.allocator);
+            key_owned = false;
+            return;
+        }
 
         const result = try self.domain_stats.getOrPut(key.buf);
         if (!result.found_existing) {
+            key_owned = false;
             result.value_ptr.* = .{
                 .successful_sessions = 0,
                 .failed_sessions = 0,
@@ -410,13 +441,11 @@ pub const TLSReportAggregator = struct {
             };
         } else {
             key.free(self.allocator);
+            key_owned = false;
         }
         result.value_ptr.successful_sessions += 1;
 
-        if (!self.tracked_domains.contains(domain_name)) {
-            const d = try self.allocator.dupe(u8, domain_name);
-            try self.tracked_domains.put(d, {});
-        }
+        try self.trackDomainLocked(domain_name);
     }
 
     /// Record a TLS failure for the given domain and MX host.
@@ -431,10 +460,18 @@ pub const TLSReportAggregator = struct {
         defer self.mutex.unlock();
 
         const key = try StatsKey.make(self.allocator, domain_name, mx_host);
-        errdefer key.free(self.allocator);
+        var key_owned = true;
+        errdefer if (key_owned) key.free(self.allocator);
+
+        if (!self.domain_stats.contains(key.buf) and self.domain_stats.count() >= max_domain_stats_entries) {
+            key.free(self.allocator);
+            key_owned = false;
+            return;
+        }
 
         const result = try self.domain_stats.getOrPut(key.buf);
         if (!result.found_existing) {
+            key_owned = false;
             result.value_ptr.* = .{
                 .successful_sessions = 0,
                 .failed_sessions = 0,
@@ -442,6 +479,7 @@ pub const TLSReportAggregator = struct {
             };
         } else {
             key.free(self.allocator);
+            key_owned = false;
         }
 
         result.value_ptr.failed_sessions += 1;
@@ -451,27 +489,24 @@ pub const TLSReportAggregator = struct {
         for (result.value_ptr.failures.items) |*existing| {
             if (existing.result_type == result_type and std.mem.eql(u8, existing.detail, detail)) {
                 existing.count += 1;
-                // Track domain
-                if (!self.tracked_domains.contains(domain_name)) {
-                    const d = try self.allocator.dupe(u8, domain_name);
-                    try self.tracked_domains.put(d, {});
-                }
+                try self.trackDomainLocked(domain_name);
                 return;
             }
         }
 
-        try result.value_ptr.failures.append(self.allocator, .{
-            .failure_type = failure_type,
-            .result_type = result_type,
-            .detail = try self.allocator.dupe(u8, detail),
-            .timestamp = time_compat.timestamp(),
-            .count = 1,
-        });
-
-        if (!self.tracked_domains.contains(domain_name)) {
-            const d = try self.allocator.dupe(u8, domain_name);
-            try self.tracked_domains.put(d, {});
+        if (result.value_ptr.failures.items.len < max_failures_per_mx) {
+            const detail_dup = try self.allocator.dupe(u8, detail);
+            errdefer self.allocator.free(detail_dup);
+            try result.value_ptr.failures.append(self.allocator, .{
+                .failure_type = failure_type,
+                .result_type = result_type,
+                .detail = detail_dup,
+                .timestamp = time_compat.timestamp(),
+                .count = 1,
+            });
         }
+
+        try self.trackDomainLocked(domain_name);
     }
 
     /// Generate a JSON TLS-RPT report for a specific domain per RFC 8460.
@@ -484,6 +519,11 @@ pub const TLSReportAggregator = struct {
         const report_id = try std.fmt.allocPrint(self.allocator, "{d}-{s}", .{ now, domain_name });
         defer self.allocator.free(report_id);
 
+        var start_buf: [20]u8 = undefined;
+        var end_buf: [20]u8 = undefined;
+        const start_str = formatRfc3339Utc(self.period_start, &start_buf);
+        const end_str = formatRfc3339Utc(now, &end_buf);
+
         var json: std.ArrayList(u8) = .empty;
         defer json.deinit(self.allocator);
 
@@ -492,9 +532,9 @@ pub const TLSReportAggregator = struct {
         try appendJsonEscaped(&json, self.allocator, self.organization_name);
         try json.appendSlice(self.allocator, "\",\n");
 
-        try json.print(self.allocator, "  \"date-range\": {{\n    \"start-datetime\": \"{d}\",\n    \"end-datetime\": \"{d}\"\n  }},\n", .{
-            self.period_start,
-            now,
+        try json.print(self.allocator, "  \"date-range\": {{\n    \"start-datetime\": \"{s}\",\n    \"end-datetime\": \"{s}\"\n  }},\n", .{
+            start_str,
+            end_str,
         });
 
         try json.appendSlice(self.allocator, "  \"contact-info\": \"");
@@ -665,9 +705,14 @@ pub const TLSReportGenerator = struct {
         try appendJsonEscaped(&json, self.allocator, report.organization_name);
         try json.appendSlice(self.allocator, "\",\n");
 
-        try json.print(self.allocator, "  \"date-range\": {{\n    \"start-datetime\": \"{d}\",\n    \"end-datetime\": \"{d}\"\n  }},\n", .{
-            report.date_range.start_datetime,
-            report.date_range.end_datetime,
+        var start_buf: [20]u8 = undefined;
+        var end_buf: [20]u8 = undefined;
+        const start_str = formatRfc3339Utc(report.date_range.start_datetime, &start_buf);
+        const end_str = formatRfc3339Utc(report.date_range.end_datetime, &end_buf);
+
+        try json.print(self.allocator, "  \"date-range\": {{\n    \"start-datetime\": \"{s}\",\n    \"end-datetime\": \"{s}\"\n  }},\n", .{
+            start_str,
+            end_str,
         });
 
         try json.appendSlice(self.allocator, "  \"contact-info\": \"");
@@ -746,6 +791,27 @@ pub const TLSReportGenerator = struct {
 };
 
 /// Append a JSON-escaped version of `s` to the list.
+/// Format a Unix epoch timestamp as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`) per RFC 8460 §4.2.
+fn formatRfc3339Utc(epoch_secs: i64, out: *[20]u8) []const u8 {
+    const clamped: u64 = if (epoch_secs < 0) 0 else @intCast(epoch_secs);
+    const es = std.time.epoch.EpochSeconds{ .secs = clamped };
+    const day = es.getEpochDay().calculateYearDay();
+    const md = day.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(
+        out,
+        "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z",
+        .{
+            day.year,
+            md.month.numeric(),
+            md.day_index + 1,
+            ds.getHoursIntoDay(),
+            ds.getMinutesIntoHour(),
+            ds.getSecondsIntoMinute(),
+        },
+    ) catch "1970-01-01T00:00:00Z";
+}
+
 fn appendJsonEscaped(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
     for (s) |c| {
         switch (c) {
@@ -1070,8 +1136,8 @@ test "TLSReportGenerator formatReport" {
     defer testing.allocator.free(json);
 
     try testing.expect(std.mem.indexOf(u8, json, "\"organization-name\": \"Example Org\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"start-datetime\": \"1700000000\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"end-datetime\": \"1700086400\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"start-datetime\": \"2023-11-14T22:13:20Z\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"end-datetime\": \"2023-11-15T22:13:20Z\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"contact-info\": \"postmaster@example.com\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"report-id\": \"report-001\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"policy-type\": \"sts\"") != null);

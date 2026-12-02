@@ -13,6 +13,10 @@ pub fn openOutboundIpv4() !posix.socket_t {
     errdefer _ = std.c.close(fd);
     if (builtin.os.tag != .linux and std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0)
         return error.SocketSetupFailed;
+    if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+    }
     return fd;
 }
 
@@ -214,6 +218,9 @@ pub const Server = struct {
         // TCP_NODELAY = 1 on Linux, macOS, and most POSIX systems
         const TCP_NODELAY: u32 = 1;
         _ = posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_NODELAY, std.mem.asBytes(&one)) catch {};
+        if (@hasDecl(posix.SO, "NOSIGPIPE")) {
+            _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+        }
 
         // Enable TCP keepalive so dead peers (crashed clients, NAT drops)
         // release their connection slot instead of holding it forever.

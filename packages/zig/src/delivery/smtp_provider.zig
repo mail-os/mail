@@ -32,6 +32,10 @@ const RecipientJournal = struct {
 /// The caller has already validated and admitted the envelope into the journal.
 pub fn submit(a: std.mem.Allocator, cfg: Config, journal: RecipientJournal, hostname: []const u8, from: []const u8, recipients: []const []const u8, mime: []const u8) !void {
     if (!cfg.valid() or !outbound.isSafeHostname(hostname)) return error.ProviderUnavailable;
+    if (!outbound.isSafeEnvelopeFrom(from)) return error.ProviderEnvelopeRejected;
+    for (recipients) |recipient| {
+        if (!outbound.isSafeAddress(recipient)) return error.ProviderEnvelopeRejected;
+    }
     const io = io_compat.getIo();
     const now = std.Io.Clock.real.now(io);
     var roots: std.crypto.Certificate.Bundle = .empty;

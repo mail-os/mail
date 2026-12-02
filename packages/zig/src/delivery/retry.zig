@@ -11,8 +11,10 @@ const std = @import("std");
 const time_compat = @import("../core/time_compat.zig");
 const fs_compat = @import("../core/fs_compat.zig");
 const io_compat = @import("../core/io_compat.zig");
+const mutex_compat = @import("../core/mutex_compat.zig");
 const config = @import("../core/config.zig");
 const database = @import("../storage/database.zig");
+const aliases = @import("aliases.zig");
 const queue_mod = @import("queue.zig");
 const outbound = @import("outbound.zig");
 const bounce_mod = @import("bounce.zig");
@@ -32,7 +34,21 @@ const State = struct {
     threads: [4]?std.Thread = @splat(null),
 };
 
+var state_mutex: mutex_compat.Mutex = .{};
 var state: ?*State = null;
+var state_in_flight: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+fn acquireState() ?*State {
+    state_mutex.lock();
+    defer state_mutex.unlock();
+    const s = state orelse return null;
+    _ = state_in_flight.fetchAdd(1, .acquire);
+    return s;
+}
+
+fn releaseState() void {
+    _ = state_in_flight.fetchSub(1, .release);
+}
 
 const poll_interval_ms: u32 = 1_000;
 
@@ -46,7 +62,12 @@ pub fn start(
     delivery_method: config.DeliveryMethod,
     ses_region: []const u8,
 ) !void {
-    if (state != null) return;
+    state_mutex.lock();
+    if (state != null) {
+        state_mutex.unlock();
+        return;
+    }
+    state_mutex.unlock();
 
     const s = try allocator.create(State);
     errdefer allocator.destroy(s);
@@ -80,11 +101,26 @@ pub fn start(
         for (s.threads) |thread| if (thread) |worker| worker.join();
     }
     for (&s.threads) |*thread| thread.* = try std.Thread.spawn(.{}, workerLoop, .{s});
+    state_mutex.lock();
     state = s;
+    state_mutex.unlock();
 }
 
 pub fn stop() void {
-    const s = state orelse return;
+    state_mutex.lock();
+    const s = state orelse {
+        state_mutex.unlock();
+        return;
+    };
+    // Publish null before stopping/freeing so no new callers acquire `s`.
+    state = null;
+    state_mutex.unlock();
+
+    // Wait for any in-flight enqueueFailure/senderCanDispatch/bounceNow callers.
+    while (state_in_flight.load(.acquire) > 0) {
+        time_compat.sleepMs(5);
+    }
+
     s.running.store(false, .release);
     for (s.threads) |thread| if (thread) |worker| worker.join();
     s.queue.deinit();
@@ -92,17 +128,17 @@ pub fn stop() void {
     if (s.extra_local_domains) |domains| s.allocator.free(domains);
     s.allocator.free(s.ses_region);
     s.allocator.destroy(s);
-    state = null;
 }
 
 /// Record a failed first-attempt delivery for retry. Best-effort: if the
 /// pipeline isn't running, the failure is logged and dropped (matching the
 /// old behavior).
 pub fn enqueueFailure(from: []const u8, to: []const u8, data: []const u8, hosted_user_id: i64) void {
-    const s = state orelse {
+    const s = acquireState() orelse {
         std.log.err("delivery retry queue not running; dropping failed delivery to {s}", .{to});
         return;
     };
+    defer releaseState();
     _ = s.queue.enqueueForHostedUser(from, to, data, hosted_user_id) catch |err| {
         std.log.err("failed to enqueue retry for {s}: {}", .{ to, err });
         return;
@@ -112,7 +148,8 @@ pub fn enqueueFailure(from: []const u8, to: []const u8, data: []const u8, hosted
 
 pub fn senderCanDispatch(hosted_user_id: i64) bool {
     if (hosted_user_id == 0) return true;
-    const s = state orelse return false;
+    const s = acquireState() orelse return false;
+    defer releaseState();
     return s.db.hostedSenderActive(hosted_user_id) catch false;
 }
 
@@ -129,10 +166,11 @@ pub const status_gave_up = "4.4.7";
 /// said the address cannot receive mail, and asking again would only tell it
 /// that this server sends to addresses that do not exist.
 pub fn bounceNow(from: []const u8, to: []const u8, reason: []const u8, data: []const u8) void {
-    const s = state orelse {
+    const s = acquireState() orelse {
         std.log.err("delivery pipeline not running; no bounce for {s}", .{to});
         return;
     };
+    defer releaseState();
     std.log.warn("delivery to {s} refused for good; sending DSN to {s}", .{ to, from });
     deliverBounceLocally(s, from, to, reason, data[0..@min(data.len, dsn_original_bytes)], status_no_such_recipient);
 }
@@ -226,7 +264,30 @@ fn deliverBounceLocally(s: *State, from_addr: []const u8, failed_to: []const u8,
     }
     const local_part = from_addr[0..at_pos];
     maildir_path.validate(from_addr) catch return;
-    const mailbox = if (s.db.userExists(from_addr) catch false) from_addr else local_part;
+
+    // Resolve full address (exact, lowercase, or local alias) and require an
+    // existing mailbox so invalid senders never create orphan directories.
+    const resolved: []u8 = blk: {
+        if (s.db.userExists(from_addr) catch false) {
+            break :blk s.allocator.dupe(u8, from_addr) catch return;
+        }
+        const lower = std.ascii.allocLowerString(s.allocator, from_addr) catch return;
+        if (s.db.userExists(lower) catch false) break :blk lower;
+        s.allocator.free(lower);
+
+        const alias_target = aliases.resolve(s.allocator, local_part) catch return;
+        if (s.db.userExists(alias_target) catch false) break :blk alias_target;
+        const alias_lower = std.ascii.allocLowerString(s.allocator, alias_target) catch {
+            s.allocator.free(alias_target);
+            return;
+        };
+        s.allocator.free(alias_target);
+        if (s.db.userExists(alias_lower) catch false) break :blk alias_lower;
+        s.allocator.free(alias_lower);
+        return;
+    };
+    defer s.allocator.free(resolved);
+    const mailbox: []const u8 = resolved;
 
     maildir_path.validate(mailbox) catch return;
 

@@ -34,7 +34,7 @@ pub fn writeWithMtime(allocator: std.mem.Allocator, path: []const u8, data: []co
     defer allocator.free(temporary);
     const file = try fs.cwd().createFileExclusive(temporary);
     defer file.close();
-    defer fs.cwd().deleteFile(temporary) catch {};
+    errdefer fs.cwd().deleteFile(temporary) catch {};
     try file.writeAll(data);
     if (mtime) |seconds| {
         const times = [2]std.c.timespec{ std.c.UTIME.OMIT, .{ .sec = @intCast(seconds), .nsec = 0 } };
@@ -46,6 +46,9 @@ pub fn writeWithMtime(allocator: std.mem.Allocator, path: []const u8, data: []co
     const dst = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(dst);
     if (link(src, dst) != 0) return error.MaildirPublishFailed;
+    // Unlink the temporary hard link BEFORE fsyncing the directory so a crash
+    // right after syncParents never leaves an orphaned `.pending-` entry.
+    fs.cwd().deleteFile(temporary) catch {};
     try syncParents(allocator, path, directory);
 }
 

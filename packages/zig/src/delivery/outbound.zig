@@ -37,27 +37,39 @@ const Transport = union(enum) {
     }
 };
 
-/// Read a complete (possibly multi-line) SMTP reply over a Transport. The final
-/// line is "code<space>…"; continuation lines are "code-…".
-fn readReply(t: Transport, buf: []u8) !usize {
+const SmtpReply = struct {
+    code: u16,
+    len: usize,
+};
+
+/// Read a complete (possibly multi-line) SMTP reply over a Transport.
+/// Enforces matching 3-digit codes across continuation lines, rejects replies
+/// that overflow `buf`, and rejects unexpected pipelined trailing bytes.
+fn readReply(t: Transport, buf: []u8) !SmtpReply {
     var total: usize = 0;
+    var line_start: usize = 0;
+    var expected_code: ?u16 = null;
     while (total < buf.len) {
         total += try t.readChunk(buf[total..]);
-        if (total >= 5 and buf[total - 1] == '\n' and buf[total - 2] == '\r') {
-            var last_line_start: usize = 0;
-            if (total > 2) {
-                var j: usize = total - 3;
-                while (j > 0) : (j -= 1) {
-                    if (buf[j] == '\n') {
-                        last_line_start = j + 1;
-                        break;
-                    }
-                }
+        while (std.mem.indexOfPos(u8, buf[0..total], line_start, "\r\n")) |line_end| {
+            const line = buf[line_start..line_end];
+            if (line.len < 3) return error.InvalidSmtpReply;
+            const code = std.fmt.parseInt(u16, line[0..3], 10) catch return error.InvalidSmtpReply;
+            if (code < 200 or code > 599) return error.InvalidSmtpReply;
+            if (expected_code) |exp| {
+                if (code != exp) return error.InvalidSmtpReply;
+            } else {
+                expected_code = code;
             }
-            if (last_line_start + 3 < total and buf[last_line_start + 3] == ' ') return total;
+            line_start = line_end + 2;
+            if (line.len == 3 or line[3] == ' ') {
+                if (line_start != total) return error.InvalidSmtpReply;
+                return .{ .code = code, .len = total };
+            }
+            if (line[3] != '-') return error.InvalidSmtpReply;
         }
     }
-    return total;
+    return error.SmtpReplyTooLong;
 }
 
 /// Case-insensitive substring search (for spotting "STARTTLS" in an EHLO reply).
@@ -109,17 +121,22 @@ fn selectDkimSigner(from: []const u8) ?*dkim_sign.Signer {
     return null;
 }
 
-/// Reject email addresses that contain CR, LF, control characters, double
-/// quotes, or backslashes. These could be used for SMTP command injection
-/// (CRLF) or JSON injection (quotes/backslashes) when interpolated into
-/// downstream commands or JSON payloads.
-fn isSafeAddress(addr: []const u8) bool {
-    if (addr.len == 0) return false;
+/// Reject email addresses that contain control characters, whitespace, angle
+/// brackets, quotes, backslashes, or parameter delimiters so they cannot inject
+/// SMTP envelope parameters (`MAIL FROM:<...>` / `RCPT TO:<...>`) or JSON fields.
+pub fn isSafeAddress(addr: []const u8) bool {
+    if (addr.len == 0 or addr.len > 320) return false;
     for (addr) |c| {
-        if (c < 0x20 or c == 0x7f) return false; // control chars (incl. CR/LF)
-        if (c == '"' or c == '\\') return false; // JSON / quoting hazards
+        if (c <= 0x20 or c == 0x7f) return false;
+        if (c == '"' or c == '\\' or c == '<' or c == '>' or c == ',' or c == ';' or c == ':') return false;
     }
     return true;
+}
+
+/// Like isSafeAddress, but also permits the empty string for RFC 5321 null
+/// reverse-path bounces (`MAIL FROM:<>`).
+pub fn isSafeEnvelopeFrom(addr: []const u8) bool {
+    return addr.len == 0 or isSafeAddress(addr);
 }
 
 /// Validate an MX hostname before using it in a shell command. Only allow
@@ -328,6 +345,10 @@ fn deliverOnce(
         return error.MxConnectFailed;
     }
 
+    if (!isSafeEnvelopeFrom(from) or !isSafeAddress(to) or !isSafeHostname(our_hostname)) {
+        return error.InvalidAddress;
+    }
+
     // SMTP conversation
     var recv_buf: [4096]u8 = undefined;
     var transport: Transport = .{ .plain = sock };
@@ -335,9 +356,9 @@ fn deliverOnce(
     var used_tls = false;
 
     // Read greeting (220)
-    const greeting_len = readReply(transport, &recv_buf) catch return error.SmtpGreetingFailed;
-    if (greeting_len < 3 or !std.mem.startsWith(u8, recv_buf[0..greeting_len], "220")) {
-        std.log.err("MX server {s} greeting not 220: {s}", .{ mx_host, recv_buf[0..@min(greeting_len, 100)] });
+    const greeting = readReply(transport, &recv_buf) catch return error.SmtpGreetingFailed;
+    if (greeting.code != 220) {
+        std.log.err("MX server {s} greeting not 220: {s}", .{ mx_host, recv_buf[0..@min(greeting.len, 100)] });
         return error.SmtpGreetingFailed;
     }
 
@@ -348,8 +369,8 @@ fn deliverOnce(
     // STARTTLS upgrade (RFC 3207).
     if (attempt_tls and starttls_offered) {
         try transport.writeAll("STARTTLS\r\n");
-        const st_len = readReply(transport, &recv_buf) catch return error.SmtpStartTlsFailed;
-        if (st_len >= 3 and std.mem.startsWith(u8, recv_buf[0..st_len], "220")) {
+        const st = readReply(transport, &recv_buf) catch return error.SmtpStartTlsFailed;
+        if (st.code == 220) {
             tls_stream = smtp_tls.clientHandshake(socket_compat.Connection{ .fd = sock }, mx_host) catch {
                 // We already sent STARTTLS; this socket can't fall back to
                 // cleartext. Ask the caller to reconnect plaintext.
@@ -360,7 +381,7 @@ fn deliverOnce(
             // Re-EHLO over the encrypted channel (the prior EHLO is discarded).
             _ = try ehlo(allocator, transport, our_hostname, &recv_buf);
         } else {
-            std.log.warn("STARTTLS refused by {s} after advertising it: {s}", .{ mx_host, recv_buf[0..@min(st_len, 100)] });
+            std.log.warn("STARTTLS refused by {s} after advertising it: {s}", .{ mx_host, recv_buf[0..@min(st.len, 100)] });
             // Continue cleartext on the same connection.
         }
     }
@@ -370,9 +391,9 @@ fn deliverOnce(
         const cmd = try std.fmt.allocPrint(allocator, "MAIL FROM:<{s}>\r\n", .{from});
         defer allocator.free(cmd);
         try transport.writeAll(cmd);
-        const n = readReply(transport, &recv_buf) catch return error.SmtpMailFromFailed;
-        if (n < 3 or !std.mem.startsWith(u8, recv_buf[0..n], "250")) {
-            std.log.err("MAIL FROM rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(n, 100)] });
+        const reply = readReply(transport, &recv_buf) catch return error.SmtpMailFromFailed;
+        if (reply.code != 250) {
+            std.log.err("MAIL FROM rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             return error.SmtpMailFromFailed;
         }
     }
@@ -382,11 +403,11 @@ fn deliverOnce(
         const cmd = try std.fmt.allocPrint(allocator, "RCPT TO:<{s}>\r\n", .{to});
         defer allocator.free(cmd);
         try transport.writeAll(cmd);
-        const n = readReply(transport, &recv_buf) catch return error.SmtpRcptToFailed;
-        if (n < 3 or !std.mem.startsWith(u8, recv_buf[0..n], "250")) {
-            std.log.err("RCPT TO rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(n, 100)] });
+        const reply = readReply(transport, &recv_buf) catch return error.SmtpRcptToFailed;
+        if (reply.code != 250 and reply.code != 251) {
+            std.log.err("RCPT TO rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             // The address does not exist: no later attempt can change that.
-            if (recipientRefusedForGood(recv_buf[0..n])) return error.SmtpRecipientRejected;
+            if (recipientRefusedForGood(recv_buf[0..reply.len])) return error.SmtpRecipientRejected;
             return error.SmtpRcptToFailed;
         }
     }
@@ -394,9 +415,9 @@ fn deliverOnce(
     // DATA
     try transport.writeAll("DATA\r\n");
     {
-        const n = readReply(transport, &recv_buf) catch return error.SmtpDataFailed;
-        if (n < 3 or !std.mem.startsWith(u8, recv_buf[0..n], "354")) {
-            std.log.err("DATA rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(n, 100)] });
+        const reply = readReply(transport, &recv_buf) catch return error.SmtpDataFailed;
+        if (reply.code != 354) {
+            std.log.err("DATA rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             return error.SmtpDataFailed;
         }
     }
@@ -417,9 +438,9 @@ fn deliverOnce(
     try transport.writeAll(".\r\n");
 
     {
-        const n = readReply(transport, &recv_buf) catch return error.SmtpDataFailed;
-        if (n < 3 or !std.mem.startsWith(u8, recv_buf[0..n], "250")) {
-            std.log.err("Message rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(n, 100)] });
+        const reply = readReply(transport, &recv_buf) catch return error.SmtpDataFailed;
+        if (reply.code != 250) {
+            std.log.err("Message rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             return error.SmtpDeliveryRejected;
         }
     }
@@ -438,23 +459,26 @@ fn ehlo(allocator: std.mem.Allocator, transport: Transport, our_hostname: []cons
     const ehlo_cmd = try std.fmt.allocPrint(allocator, "EHLO {s}\r\n", .{our_hostname});
     defer allocator.free(ehlo_cmd);
     try transport.writeAll(ehlo_cmd);
-    const ehlo_len = readReply(transport, recv_buf) catch return error.SmtpEhloFailed;
-    if (ehlo_len >= 3 and std.mem.startsWith(u8, recv_buf[0..ehlo_len], "250")) return ehlo_len;
+    const ehlo_reply = readReply(transport, recv_buf) catch return error.SmtpEhloFailed;
+    if (ehlo_reply.code == 250) return ehlo_reply.len;
 
     // HELO fallback for non-ESMTP servers.
     const helo_cmd = try std.fmt.allocPrint(allocator, "HELO {s}\r\n", .{our_hostname});
     defer allocator.free(helo_cmd);
     try transport.writeAll(helo_cmd);
-    const helo_len = readReply(transport, recv_buf) catch return error.SmtpHeloFailed;
-    if (helo_len < 3 or !std.mem.startsWith(u8, recv_buf[0..helo_len], "250")) return error.SmtpHeloFailed;
-    return helo_len;
+    const helo_reply = readReply(transport, recv_buf) catch return error.SmtpHeloFailed;
+    if (helo_reply.code != 250) return error.SmtpHeloFailed;
+    return helo_reply.len;
 }
 
-/// Send all bytes over a socket.
+/// Send all bytes over a socket without triggering SIGPIPE on peer close.
 fn sendAll(sock: std.posix.socket_t, data: []const u8) !void {
     var sent: usize = 0;
     while (sent < data.len) {
-        const n = std.c.write(sock, data[sent..].ptr, data.len - sent);
+        const n = if (@hasDecl(std.c.MSG, "NOSIGNAL"))
+            std.c.send(sock, data[sent..].ptr, data.len - sent, std.c.MSG.NOSIGNAL)
+        else
+            std.c.write(sock, data[sent..].ptr, data.len - sent);
         if (n <= 0) return error.SocketWriteFailed;
         sent += @intCast(n);
     }
