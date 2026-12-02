@@ -90,5 +90,5 @@ WantedBy=timers.target
 UNIT
 
 systemctl daemon-reload
-systemctl enable mail-restic-backup.timer mail-storage-health.timer >/dev/null
+systemctl enable --now mail-restic-backup.timer mail-storage-health.timer >/dev/null
 echo "setup-restic-backup: installed"

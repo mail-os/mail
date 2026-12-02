@@ -107,8 +107,19 @@ echo ""
 CLOUD_CONFIG="packages/cloud/cloud.config.ts"
 sed -i.bak "s/slug: 'smtp-server'/slug: 'mail-server'/" "$CLOUD_CONFIG"
 
-echo -e "${YELLOW}Deploying new stack with slug 'mail-server'...${NC}"
-cd packages/cloud && pantry run deploy 2>&1 && cd ../..
+case "$ENVIRONMENT" in
+    production) DEPLOY_SCRIPT="deploy:prod" ;;
+    dev)        DEPLOY_SCRIPT="deploy:dev" ;;
+    staging)    DEPLOY_SCRIPT="deploy:staging" ;;
+    *)
+        echo -e "${RED}Error: unsupported environment '${ENVIRONMENT}' (expected production, staging, or dev)${NC}"
+        mv "$CLOUD_CONFIG.bak" "$CLOUD_CONFIG"
+        exit 1
+        ;;
+esac
+
+echo -e "${YELLOW}Deploying new stack with slug 'mail-server' (${DEPLOY_SCRIPT})...${NC}"
+(cd packages/cloud && pantry run "$DEPLOY_SCRIPT" 2>&1)
 
 # Wait for the new instance to be ready
 echo -e "${YELLOW}Waiting for new instance to initialize (this may take a few minutes)...${NC}"
@@ -139,6 +150,7 @@ echo -e "${GREEN}New instance: ${NEW_INSTANCE_ID}${NC}"
 
 # Wait for SSM to be ready
 echo -e "${YELLOW}Waiting for SSM agent on new instance...${NC}"
+SSM_STATUS="None"
 for i in $(seq 1 30); do
     SSM_STATUS=$(aws ssm describe-instance-information \
         --filters "Key=InstanceIds,Values=${NEW_INSTANCE_ID}" \
@@ -151,6 +163,11 @@ for i in $(seq 1 30); do
     echo "  Waiting for SSM... (${i}/30)"
     sleep 10
 done
+if [ "$SSM_STATUS" != "Online" ]; then
+    echo -e "${RED}Error: SSM agent on ${NEW_INSTANCE_ID} did not come online in time (last status: ${SSM_STATUS}). Aborting before restore/EIP cutover.${NC}"
+    mv "$CLOUD_CONFIG.bak" "$CLOUD_CONFIG"
+    exit 1
+fi
 echo ""
 
 # Step 5: Restore backup to new instance

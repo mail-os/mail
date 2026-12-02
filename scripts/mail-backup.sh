@@ -26,10 +26,12 @@ umask 077
 timestamp="$(date -u +%Y%m%d-%H%M%S)"
 output="${BACKUP_DIR}/mail-backup-${timestamp}.tgz"
 partial="${output}.partial"
+env_partial=""
 work_dir="$(mktemp -d "${BACKUP_DIR}/.mail-backup-${timestamp}.XXXXXX")"
 
 cleanup() {
   rm -f "${partial}"
+  [[ -n "${env_partial}" ]] && rm -f "${env_partial}"
   find "${work_dir}" -depth -delete 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -64,10 +66,12 @@ mv "${partial}" "${output}"
 
 if [[ -f "${MAIL_BACKUP_ENV_FILE}" ]]; then
   env_output="${output%.tgz}.env.tar"
-  COPYFILE_DISABLE=1 tar cf "${env_output}.partial" -C "$(dirname "${MAIL_BACKUP_ENV_FILE}")" "$(basename "${MAIL_BACKUP_ENV_FILE}")"
-  tar tf "${env_output}.partial" >/dev/null
-  chmod 0600 "${env_output}.partial"
-  mv "${env_output}.partial" "${env_output}"
+  env_partial="${env_output}.partial"
+  COPYFILE_DISABLE=1 tar cf "${env_partial}" -C "$(dirname "${MAIL_BACKUP_ENV_FILE}")" "$(basename "${MAIL_BACKUP_ENV_FILE}")"
+  tar tf "${env_partial}" >/dev/null
+  chmod 0600 "${env_partial}"
+  mv "${env_partial}" "${env_output}"
+  env_partial=""
 fi
 
 find "${BACKUP_DIR}" -maxdepth 1 -type f \

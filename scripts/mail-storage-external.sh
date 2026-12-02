@@ -187,19 +187,31 @@ status_external() {
   echo "backup_timer=$(systemctl is-active mail-backup.timer 2>/dev/null || true)"
 }
 
+_KEY_CLEANUP_DIR=""
+declare -a _KEY_CLEANUP_FILES=()
+
+cleanup_temp_keys() {
+  local f
+  for f in "${_KEY_CLEANUP_FILES[@]}"; do
+    [[ -n "${f}" && -e "${f}" ]] && shred -u "${f}" 2>/dev/null || true
+    [[ -n "${f}" ]] && rm -f "${f}" || true
+  done
+  _KEY_CLEANUP_FILES=()
+  if [[ -n "${_KEY_CLEANUP_DIR}" && -d "${_KEY_CLEANUP_DIR}" ]]; then
+    rmdir "${_KEY_CLEANUP_DIR}" 2>/dev/null || true
+  fi
+  _KEY_CLEANUP_DIR=""
+}
+
 add_recovery_key() {
   local key_dir current_key recovery_key
+  umask 077
   key_dir="$(mktemp -d /run/mail-storage-recovery.XXXXXX)"
   current_key="${key_dir}/current"
   recovery_key="${key_dir}/recovery"
-  cleanup_recovery_keys() {
-    [[ -n "${current_key:-}" ]] && shred -u "${current_key}" 2>/dev/null || true
-    [[ -n "${recovery_key:-}" ]] && shred -u "${recovery_key}" 2>/dev/null || true
-    [[ -n "${current_key:-}" ]] && rm -f "${current_key}" || true
-    [[ -n "${recovery_key:-}" ]] && rm -f "${recovery_key}" || true
-    [[ -n "${key_dir:-}" ]] && rmdir "${key_dir}" 2>/dev/null || true
-  }
-  trap cleanup_recovery_keys EXIT
+  _KEY_CLEANUP_DIR="${key_dir}"
+  _KEY_CLEANUP_FILES=("${current_key}" "${recovery_key}")
+  trap cleanup_temp_keys EXIT
 
   dd if=/dev/stdin of="${current_key}" bs=64 count=1 iflag=fullblock status=none
   dd if=/dev/stdin of="${recovery_key}" bs=64 count=1 iflag=fullblock status=none
@@ -216,25 +228,25 @@ add_recovery_key() {
     --type luks2 \
     --key-file "${recovery_key}" \
     "${IMAGE_PATH}"
+  cleanup_temp_keys
   echo "mail-storage: independent recovery keyslot added and verified"
 }
 
 remove_keyslot() {
   local slot="${2:-}" key_dir current_key
   [[ "${slot}" =~ ^[0-9]+$ ]] || die "a numeric LUKS keyslot is required"
+  umask 077
   key_dir="$(mktemp -d /run/mail-storage-keyslot.XXXXXX)"
   current_key="${key_dir}/current"
-  cleanup_keyslot_key() {
-    [[ -n "${current_key:-}" ]] && shred -u "${current_key}" 2>/dev/null || true
-    [[ -n "${current_key:-}" ]] && rm -f "${current_key}" || true
-    [[ -n "${key_dir:-}" ]] && rmdir "${key_dir}" 2>/dev/null || true
-  }
-  trap cleanup_keyslot_key EXIT
+  _KEY_CLEANUP_DIR="${key_dir}"
+  _KEY_CLEANUP_FILES=("${current_key}")
+  trap cleanup_temp_keys EXIT
 
   dd if=/dev/stdin of="${current_key}" bs=64 count=1 iflag=fullblock status=none
   [[ "$(stat -c %s "${current_key}")" -eq 64 ]] || die "invalid current key length"
   chmod 0400 "${current_key}"
   "${CRYPTSETUP}" luksKillSlot --key-file "${current_key}" "${IMAGE_PATH}" "${slot}"
+  cleanup_temp_keys
   echo "mail-storage: removed keyslot ${slot}"
 }
 

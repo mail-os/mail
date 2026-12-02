@@ -8,6 +8,7 @@ traffic secrets exist only in a private temporary directory and subprocess stdin
 import argparse
 import json
 import pathlib
+import re
 import shutil
 import socket
 import ssl
@@ -153,7 +154,7 @@ def padded_smtp(args, padding):
             }).encode(), capture_output=True, timeout=args.timeout, check=True)
             raw.sendall(result.stdout)
             response = bytearray()
-            while b'250 ' not in response:
+            while not re.search(rb'(?:^|\r\n)250 [^\r\n]*\r\n$', response):
                 try:
                     chunk = secure.read(16384)
                     if not chunk:

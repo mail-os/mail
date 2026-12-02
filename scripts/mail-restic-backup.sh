@@ -34,6 +34,11 @@ set +a
 : "${AWS_SECRET_ACCESS_KEY:?AWS_SECRET_ACCESS_KEY is required}"
 
 umask 077
+if command -v flock >/dev/null 2>&1; then
+  install -d -m 0755 /run/lock
+  exec 9>/run/lock/host-backup.lock
+  flock -x 9
+fi
 MAIL_DIR="${MAIL_ROOT}" "${BACKUP_SCRIPT}"
 
 latest="$(find -L "${MAIL_ROOT}/backups" -maxdepth 1 -type f -name 'mail-backup-*.tgz' \
@@ -45,20 +50,20 @@ declare -a inputs=("${latest}")
 env_archive="${latest%.tgz}.env.tar"
 [[ -f "${env_archive}" ]] && inputs+=("${env_archive}")
 
-restic backup \
+restic --no-cache backup \
   --host "$(hostname -f 2>/dev/null || hostname)" \
   --tag mail \
   --tag production \
   "${inputs[@]}"
 
-restic forget \
+restic --no-cache forget \
   --tag mail \
   --keep-daily 7 \
   --keep-weekly 5 \
   --keep-monthly 12 \
   --prune
 
-restic check --read-data-subset="${CHECK_SUBSET}"
+restic --no-cache check --read-data-subset="${CHECK_SUBSET}"
 
 install -d -m 0700 "$(dirname "${STATUS_FILE}")"
 status_tmp="${STATUS_FILE}.tmp"
