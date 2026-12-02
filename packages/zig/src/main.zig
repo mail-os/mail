@@ -585,13 +585,23 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
 
     // Initialize ManageSieve server
     var managesieve_server: ?managesieve.ManageSieveServer = null;
+    var managesieve_auth: ?managesieve.ManageSieveServer.AuthBackendInterface = null;
     var managesieve_thread: ?std.Thread = null;
     if (cfg.enable_managesieve) {
+        if (auth_ptr) |backend| {
+            managesieve_auth = managesieve.ManageSieveServer.AuthBackendInterface.from(backend);
+        }
+        const ms_tls = cfg.enable_tls and cfg.tls_cert_path != null and cfg.tls_key_path != null;
         const ms_config = managesieve.ManageSieveConfig{
             .port = cfg.managesieve_port,
+            .enable_tls = ms_tls,
+            .cert_path = if (ms_tls) cfg.tls_cert_path else null,
+            .key_path = if (ms_tls) cfg.tls_key_path else null,
+            .hostname = cfg.hostname,
         };
-        managesieve_server = managesieve.ManageSieveServer.init(allocator, ms_config, null);
-        log.info("ManageSieve server configured on port {d}", .{cfg.managesieve_port});
+        const ms_auth_ptr: ?*managesieve.ManageSieveServer.AuthBackendInterface = if (managesieve_auth) |*a| a else null;
+        managesieve_server = managesieve.ManageSieveServer.init(allocator, ms_config, ms_auth_ptr);
+        log.info("ManageSieve server configured on port {d} (STARTTLS={})", .{ cfg.managesieve_port, ms_tls });
     }
     defer if (managesieve_server) |*ms| ms.deinit();
 

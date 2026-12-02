@@ -1,7 +1,10 @@
 const std = @import("std");
+const tls = @import("tls");
+const io_compat = @import("../core/io_compat.zig");
 const mutex_compat = @import("../core/mutex_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
 const socket = @import("../core/socket_compat.zig");
+const webmail_tls = @import("../api/webmail_tls.zig");
 
 // ManageSieve Protocol (RFC 5804) - remote Sieve script management on port 4190
 
@@ -170,7 +173,10 @@ pub const SaslPlainCredentials = struct {
     pub fn decode(allocator: std.mem.Allocator, b64: []const u8) !?SaslPlainCredentials {
         const len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
         const dec = try allocator.alloc(u8, len);
-        defer allocator.free(dec);
+        defer {
+            std.crypto.secureZero(u8, dec);
+            allocator.free(dec);
+        }
         std.base64.standard.Decoder.decode(dec, b64) catch return null;
         const n1 = std.mem.indexOfScalar(u8, dec, 0) orelse return null;
         if (n1 + 1 >= dec.len) return null;
@@ -180,17 +186,22 @@ pub const SaslPlainCredentials = struct {
         const authcid = rest[0..n2];
         const passwd = rest[n2 + 1 ..];
         if (authcid.len == 0 or passwd.len == 0) return null;
+        const authzid_copy = try allocator.dupe(u8, dec[0..n1]);
+        errdefer allocator.free(authzid_copy);
+        const authcid_copy = try allocator.dupe(u8, authcid);
+        errdefer allocator.free(authcid_copy);
+        const passwd_copy = try allocator.dupe(u8, passwd);
         return .{
-            .authzid = try allocator.dupe(u8, dec[0..n1]),
-            .authcid = try allocator.dupe(u8, authcid),
-            .passwd = try allocator.dupe(u8, passwd),
+            .authzid = authzid_copy,
+            .authcid = authcid_copy,
+            .passwd = passwd_copy,
         };
     }
 
     pub fn deinit(self: *SaslPlainCredentials, allocator: std.mem.Allocator) void {
         if (self.passwd.len > 0) {
             const p: []u8 = @constCast(self.passwd);
-            @memset(p, 0);
+            std.crypto.secureZero(u8, p);
             allocator.free(p);
         }
         if (self.authcid.len > 0) allocator.free(self.authcid);
@@ -297,30 +308,50 @@ pub fn checkScriptSize(size: usize, max: usize) bool {
     return size <= max;
 }
 
+const max_command_line_bytes: usize = 64 * 1024;
+
+/// If `line` ends with an RFC 5804 literal count (`{N+}` or `{N}`), return `N`.
+fn parseTrailingLiteralLength(line: []const u8) ?usize {
+    const trimmed = std.mem.trimEnd(u8, line, " \t");
+    if (trimmed.len < 3 or trimmed[trimmed.len - 1] != '}') return null;
+    const open = std.mem.lastIndexOfScalar(u8, trimmed, '{') orelse return null;
+    if (open > 0 and trimmed[open - 1] != ' ' and trimmed[open - 1] != '\t') return null;
+    var digits = trimmed[open + 1 .. trimmed.len - 1];
+    if (digits.len > 0 and digits[digits.len - 1] == '+') {
+        digits = digits[0 .. digits.len - 1];
+    }
+    if (digits.len == 0) return null;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(usize, digits, 10) catch null;
+}
+
 pub const ManageSieveSession = struct {
     allocator: std.mem.Allocator,
-    stream: socket.Connection,
+    stream: webmail_tls.Stream,
     server: *ManageSieveServer,
     state: ManageSieveState,
     username: ?[]const u8,
     tls_active: bool,
+    reset_read_buf: bool,
     scripts: std.StringHashMap(SieveScript),
     active_script: ?[]const u8,
 
     pub fn init(allocator: std.mem.Allocator, connection: socket.Connection, server: *ManageSieveServer) ManageSieveSession {
         return .{
             .allocator = allocator,
-            .stream = connection,
+            .stream = webmail_tls.Stream.plain(connection),
             .server = server,
             .state = .connected,
             .username = null,
             .tls_active = false,
+            .reset_read_buf = false,
             .scripts = std.StringHashMap(SieveScript).init(allocator),
             .active_script = null,
         };
     }
 
     pub fn deinit(self: *ManageSieveSession) void {
+        self.stream.closeTls();
         if (self.username) |u| self.allocator.free(u);
         if (self.active_script) |a| self.allocator.free(a);
         var it = self.scripts.iterator();
@@ -332,10 +363,7 @@ pub const ManageSieveSession = struct {
     }
 
     fn send(self: *ManageSieveSession, data: []const u8) !void {
-        var sent: usize = 0;
-        while (sent < data.len) {
-            sent += self.stream.write(data[sent..]) catch return error.BrokenPipe;
-        }
+        self.stream.writeAll(data) catch return error.BrokenPipe;
     }
 
     fn sendOk(self: *ManageSieveSession, code: ?ResponseCode, msg: ?[]const u8) !void {
@@ -356,7 +384,7 @@ pub const ManageSieveSession = struct {
 
     fn sendCapabilities(self: *ManageSieveSession) !void {
         var cap = ManageSieveCapability.init(&self.server.config);
-        if (self.tls_active) cap.starttls = false;
+        if (self.tls_active or self.server.cert_key_pair == null) cap.starttls = false;
         const s = try cap.format(self.allocator);
         defer self.allocator.free(s);
         try self.send(s);
@@ -376,12 +404,60 @@ pub const ManageSieveSession = struct {
             if (n == 0) break;
             try lbuf.appendSlice(self.allocator, rbuf[0..n]);
             while (self.state != .closing) {
-                const end = std.mem.indexOf(u8, lbuf.items, "\r\n") orelse break;
-                const line = lbuf.items[0..end];
-                const cont = try self.processLine(line);
-                const consumed = end + 2;
-                if (consumed < lbuf.items.len) std.mem.copyForwards(u8, lbuf.items[0..], lbuf.items[consumed..]);
-                lbuf.shrinkRetainingCapacity(lbuf.items.len - consumed);
+                const end = std.mem.indexOf(u8, lbuf.items, "\r\n") orelse {
+                    if (lbuf.items.len > max_command_line_bytes) {
+                        try self.sendBye(null, "Line too long");
+                        self.state = .closing;
+                    }
+                    break;
+                };
+                if (end > max_command_line_bytes) {
+                    try self.sendBye(null, "Line too long");
+                    self.state = .closing;
+                    break;
+                }
+
+                const header_line = lbuf.items[0..end];
+                var command_end = end;
+                var consumed = end + 2;
+                if (parseTrailingLiteralLength(header_line)) |lit_len| {
+                    if (lit_len > self.server.config.max_script_size) {
+                        try self.sendBye(.QUOTA_MAXSIZE, "Script too large");
+                        self.state = .closing;
+                        break;
+                    }
+                    const payload_end = std.math.add(usize, end + 2, lit_len) catch {
+                        try self.sendBye(.QUOTA_MAXSIZE, "Script too large");
+                        self.state = .closing;
+                        break;
+                    };
+                    const total_needed = std.math.add(usize, payload_end, 2) catch {
+                        try self.sendBye(.QUOTA_MAXSIZE, "Script too large");
+                        self.state = .closing;
+                        break;
+                    };
+                    if (lbuf.items.len < total_needed) {
+                        // Wait for more bytes to complete the literal and trailing CRLF.
+                        break;
+                    }
+                    if (lbuf.items[payload_end] != '\r' or lbuf.items[payload_end + 1] != '\n') {
+                        try self.sendBye(null, "Malformed literal terminator");
+                        self.state = .closing;
+                        break;
+                    }
+                    command_end = payload_end;
+                    consumed = total_needed;
+                }
+
+                const cont = try self.processLine(lbuf.items[0..command_end]);
+                if (self.reset_read_buf) {
+                    // Discard any pipelined pre-TLS bytes after STARTTLS upgrade.
+                    self.reset_read_buf = false;
+                    lbuf.clearRetainingCapacity();
+                } else {
+                    if (consumed < lbuf.items.len) std.mem.copyForwards(u8, lbuf.items[0..], lbuf.items[consumed..]);
+                    lbuf.shrinkRetainingCapacity(lbuf.items.len - consumed);
+                }
                 if (!cont) {
                     self.state = .closing;
                     break;
@@ -497,7 +573,7 @@ pub const ManageSieveSession = struct {
             try self.sendNo(null, "TLS already active");
             return;
         }
-        if (!self.server.config.enable_tls) {
+        if (!self.server.config.enable_tls or self.server.cert_key_pair == null) {
             try self.sendNo(null, "STARTTLS not available");
             return;
         }
@@ -506,8 +582,15 @@ pub const ManageSieveSession = struct {
             return;
         }
         try self.sendOk(null, "Begin TLS negotiation now");
+        const cert = &(self.server.cert_key_pair.?);
+        self.stream = webmail_tls.handshake(self.stream.conn, cert) catch {
+            self.state = .closing;
+            return error.HandshakeFailed;
+        };
         self.tls_active = true;
+        self.reset_read_buf = true;
         self.state = .connected; // client must re-authenticate
+        try self.sendCapabilities();
     }
 
     fn handleHaveSpace(self: *ManageSieveSession, args: []const u8) !void {
@@ -617,11 +700,12 @@ pub const ManageSieveSession = struct {
             try self.sendNo(.NONEXISTENT, "Script does not exist");
             return;
         }
+        const new_active = try self.allocator.dupe(u8, nm.value);
         var it = self.scripts.iterator();
         while (it.next()) |e| e.value_ptr.*.active = false;
         if (self.scripts.getPtr(nm.value)) |s| s.active = true;
         if (self.active_script) |a| self.allocator.free(a);
-        self.active_script = try self.allocator.dupe(u8, nm.value);
+        self.active_script = new_active;
         try self.sendOk(null, "Script activated");
     }
 
@@ -689,14 +773,16 @@ pub const ManageSieveSession = struct {
         errdefer self.allocator.free(cc);
         const wa = old.active;
         const cr = old.created_at;
+        const new_active = if (wa) try self.allocator.dupe(u8, nn.value) else null;
+        errdefer if (new_active) |na| self.allocator.free(na);
         if (self.scripts.fetchRemove(on.value)) |o| {
             var s = o.value;
             s.deinit(self.allocator);
         }
         try self.scripts.put(nk, .{ .name = nk, .content = cc, .active = wa, .size = cc.len, .created_at = cr, .modified_at = time_compat.timestamp() });
-        if (wa) {
+        if (new_active) |na| {
             if (self.active_script) |a| self.allocator.free(a);
-            self.active_script = try self.allocator.dupe(u8, nn.value);
+            self.active_script = na;
         }
         try self.sendOk(null, "Script renamed");
     }
@@ -753,6 +839,7 @@ pub const ManageSieveServer = struct {
     allocator: std.mem.Allocator,
     config: ManageSieveConfig,
     listener: ?socket.Server,
+    cert_key_pair: ?tls.config.CertKeyPair = null,
     running: std.atomic.Value(bool),
     mutex: mutex_compat.Mutex,
     active_sessions: usize,
@@ -805,20 +892,47 @@ pub const ManageSieveServer = struct {
 
     pub fn deinit(self: *ManageSieveServer) void {
         self.stop();
+        self.mutex.lock();
+        if (self.listener) |*l| {
+            l.close();
+            self.listener = null;
+        }
+        self.mutex.unlock();
     }
 
     pub fn start(self: *ManageSieveServer) !void {
+        if (self.config.enable_tls and self.config.cert_path != null and self.config.key_path != null and self.cert_key_pair == null) {
+            self.cert_key_pair = try tls.config.CertKeyPair.fromFilePathAbsolute(
+                self.allocator,
+                io_compat.getIo(),
+                self.config.cert_path.?,
+                self.config.key_path.?,
+            );
+        }
         const addr = try socket.Address.parseIp("0.0.0.0", self.config.port);
-        const listener = try socket.Server.listen(addr, .{ .reuse_address = true });
+        var listener = try socket.Server.listen(addr, .{ .reuse_address = true });
+        errdefer listener.close();
+        try listener.setNonBlocking(true);
+        self.mutex.lock();
         self.listener = listener;
-        try self.listener.?.setNonBlocking(true);
-        self.running.store(true, .monotonic);
+        self.mutex.unlock();
+        self.running.store(true, .release);
+        defer {
+            self.running.store(false, .release);
+            self.mutex.lock();
+            if (self.listener) |*l| {
+                l.close();
+                self.listener = null;
+            }
+            self.mutex.unlock();
+            while (self.getActiveSessionCount() > 0) time_compat.sleepMs(10);
+        }
         std.log.info("ManageSieve listening on port {d}", .{self.config.port});
-        while (self.running.load(.monotonic)) {
-            const conn = self.listener.?.accept() catch |err| {
-                if (!self.running.load(.monotonic)) break;
+        while (self.running.load(.acquire)) {
+            const conn = listener.accept() catch |err| {
+                if (!self.running.load(.acquire)) break;
                 if (err == error.OperationCancelled or err == error.WouldBlock) {
-                    self.listener.?.waitReadable(1000);
+                    listener.waitReadable(1000);
                     continue;
                 }
                 std.log.warn("ManageSieve accept: {}", .{err});
@@ -839,25 +953,34 @@ pub const ManageSieveServer = struct {
             }
             self.active_sessions += 1;
             self.mutex.unlock();
-            self.handleConn(conn) catch |err| {
-                std.log.err("ManageSieve conn error: {}", .{err});
+            const thread = std.Thread.spawn(.{}, handleConnThread, .{ self, conn }) catch |err| {
+                std.log.err("ManageSieve spawn error: {}", .{err});
                 conn.close();
                 self.mutex.lock();
                 self.active_sessions -|= 1;
                 self.mutex.unlock();
+                continue;
             };
+            thread.detach();
         }
     }
 
     pub fn stop(self: *ManageSieveServer) void {
-        self.running.store(false, .monotonic);
+        self.running.store(false, .release);
+        self.mutex.lock();
+        defer self.mutex.unlock();
         if (self.listener) |*l| {
-            l.close();
-            self.listener = null;
+            _ = std.c.shutdown(l.fd, std.posix.SHUT.RDWR);
         }
     }
 
-    fn handleConn(self: *ManageSieveServer, stream: socket.Connection) !void {
+    fn handleConnThread(self: *ManageSieveServer, stream: socket.Connection) void {
+        stream.setBlocking();
+        const timeout_secs: isize = @intCast(std.math.clamp(self.config.connection_timeout_seconds, 1, 3600));
+        const tv: std.posix.timeval = .{ .sec = timeout_secs, .usec = 0 };
+        std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+
         var sess = ManageSieveSession.init(self.allocator, stream, self);
         defer {
             sess.deinit();
@@ -1161,4 +1284,36 @@ test "security: native ManageSieve adapters retain the shared login budget" {
     _ = try backend.verifyBasicAuthForPeer("192.0.2.1", "invalid");
     var adapter = ManageSieveServer.AuthBackendInterface.from(&backend);
     try std.testing.expectError(ManageSieveServer.AuthBackendInterface.VerifyError.Unexpected, adapter.verifyCredentialsForPeer("192.0.2.1", "unknown", "wrong"));
+}
+
+test "parseTrailingLiteralLength parses RFC 5804 literal prefixes" {
+    try std.testing.expectEqual(@as(?usize, 25), parseTrailingLiteralLength("PUTSCRIPT \"default\" {25+}"));
+    try std.testing.expectEqual(@as(?usize, 10), parseTrailingLiteralLength("CHECKSCRIPT {10}"));
+    try std.testing.expectEqual(@as(?usize, 0), parseTrailingLiteralLength("PUTSCRIPT \"empty\" {0+}"));
+    try std.testing.expectEqual(@as(?usize, null), parseTrailingLiteralLength("PUTSCRIPT \"default\" \"keep;\""));
+    try std.testing.expectEqual(@as(?usize, null), parseTrailingLiteralLength("PUTSCRIPT \"default\"{10+}"));
+    try std.testing.expectEqual(@as(?usize, null), parseTrailingLiteralLength("PUTSCRIPT \"default\" {abc+}"));
+}
+
+test "STARTTLS is not advertised and is rejected when no TLS cert is loaded" {
+    const a = std.testing.allocator;
+    var server = ManageSieveServer.init(a, .{ .enable_tls = true }, null);
+    defer server.deinit();
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, @intCast(@as(u32, std.posix.SOCK.STREAM)), 0, &fds) != 0) return error.SocketPairFailed;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var sess = ManageSieveSession.init(a, .{ .fd = fds[0] }, &server);
+    defer sess.deinit();
+
+    try sess.sendCapabilities();
+    try sess.handleStartTls();
+    try std.testing.expect(!sess.tls_active);
+
+    var buf: [4096]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    const out = buf[0..@intCast(n)];
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"STARTTLS\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "NO \"STARTTLS not available\"") != null);
 }

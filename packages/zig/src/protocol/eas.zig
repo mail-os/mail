@@ -1521,7 +1521,9 @@ fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Wri
     for (pending[0..window]) |change| {
         const length = w.buf.items.len;
         const code_page = w.current_page;
-        writeSyncChange(a, ctx, w, change) catch |err| switch (err) {
+        var item_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer item_arena.deinit();
+        writeSyncChange(item_arena.allocator(), ctx, w, change) catch |err| switch (err) {
             error.FileNotFound, error.EventNotFound, error.ContactNotFound, error.RevisionChanged => {
                 w.buf.shrinkRetainingCapacity(length);
                 w.current_page = code_page;
@@ -1622,6 +1624,19 @@ fn handleGetItemEstimate(ctx: *Context, account: sync_state.Account, body: []con
 
 const max_ping_folders = 32;
 
+fn pingAccessStatus(ctx: *Context, account: sync_state.Account) ?u16 {
+    if (ctx.client_password_id) |id| {
+        if (!(client_passwords.active(ctx.db, id) catch false)) return 401;
+    }
+    const enabled_id = ctx.db.enabledMailboxId(ctx.username) catch return 503;
+    if (enabled_id != account.user_id) return 403;
+    if (ctx.hosted) {
+        const access = ctx.db.mailboxAccess(ctx.username) catch return 503;
+        if (!access.readable()) return 403;
+    }
+    return null;
+}
+
 fn handlePing(ctx: *Context, account: sync_state.Account, body: []const u8) !Response {
     const Pg = wbxml.Ping;
     var arena = std.heap.ArenaAllocator.init(ctx.allocator);
@@ -1657,9 +1672,7 @@ fn handlePing(ctx: *Context, account: sync_state.Account, body: []const u8) !Res
         return pingResponse(ctx, page, 8, &.{})) orelse return pingResponse(ctx, page, 3, &.{});
     var remaining = settings.heartbeat;
     while (true) {
-        if (ctx.client_password_id) |id| {
-            if (!(client_passwords.active(ctx.db, id) catch false)) return .{ .status = 401 };
-        }
+        if (pingAccessStatus(ctx, account)) |status| return .{ .status = status };
         var changed: [max_ping_folders][]const u8 = undefined;
         var count: usize = 0;
         for (settings.folders) |id| {
@@ -1679,12 +1692,10 @@ fn handlePing(ctx: *Context, account: sync_state.Account, body: []const u8) !Res
         if (count != 0) return pingResponse(ctx, page, 2, changed[0..count]);
         if (remaining == 0) return pingResponse(ctx, page, 1, &.{});
         const delay: u64 = @min(remaining, PING_INTERVAL_S);
-        if (ctx.client_password_id) |id| {
-            for (0..delay) |_| {
-                time_compat.sleep(std.time.ns_per_s);
-                if (!(client_passwords.active(ctx.db, id) catch false)) return .{ .status = 401 };
-            }
-        } else time_compat.sleep(delay * std.time.ns_per_s);
+        for (0..delay) |_| {
+            time_compat.sleep(std.time.ns_per_s);
+            if (pingAccessStatus(ctx, account)) |status| return .{ .status = status };
+        }
         remaining -= delay;
     }
 }
@@ -1778,11 +1789,17 @@ fn maildirEpoch(base: []const u8) i64 {
 // WBXML item serialisation
 // ============================================================================
 
+const MAX_MAIL_SYNC_READ: usize = 256 * 1024;
+
 fn writeMailAppData(a: std.mem.Allocator, w: *wbxml.Writer, it: MailItem) !void {
     const E = wbxml.Email;
     const B = wbxml.AirSyncBase;
 
-    const raw = try fs_compat.readFileAlloc(a, it.path);
+    const file = try fs_compat.cwd().openFile(it.path, .{});
+    defer file.close();
+    const buf = try a.alloc(u8, MAX_MAIL_SYNC_READ);
+    const n = try file.readAll(buf);
+    const raw = buf[0..n];
     const split = headerBodySplit(raw);
     const headers = raw[0..split.header_end];
     const body_raw = raw[split.body_start..];
