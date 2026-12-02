@@ -14,13 +14,23 @@ pub const SMTPRelay = struct {
     cached_fd: ?posix.socket_t = null,
 
     pub fn init(allocator: std.mem.Allocator, host: []const u8, port: u16, our_hostname: []const u8) !SMTPRelay {
+        if (!isSafeSmtpToken(our_hostname)) return error.InvalidAddress;
+        const host_dup = try allocator.dupe(u8, host);
+        errdefer allocator.free(host_dup);
         return .{
             .allocator = allocator,
-            .host = try allocator.dupe(u8, host),
+            .host = host_dup,
             .port = port,
             .timeout_ms = 30000, // 30 seconds
             .our_hostname = try allocator.dupe(u8, our_hostname),
         };
+    }
+
+    fn isSafeSmtpToken(value: []const u8) bool {
+        for (value) |c| {
+            if (c == '\r' or c == '\n' or c == 0) return false;
+        }
+        return true;
     }
 
     pub fn deinit(self: *SMTPRelay) void {
@@ -113,6 +123,9 @@ pub const SMTPRelay = struct {
         to: []const u8,
         data: []const u8,
     ) !void {
+        if (!isSafeSmtpToken(from) or !isSafeSmtpToken(to) or !isSafeSmtpToken(self.our_hostname)) {
+            return error.InvalidAddress;
+        }
         const fd = try self.ensureConnection();
         errdefer {
             // On error, discard the connection
@@ -285,6 +298,11 @@ pub const RelayWorker = struct {
         while (self.running.load(.monotonic)) {
             // Get next message from queue
             if (self.queue.getNextPending()) |msg| {
+                // Copy id before markDelivered/markForRetry, which free `msg`
+                // on removal from the queue.
+                const msg_id = try self.allocator.dupe(u8, msg.id);
+                defer self.allocator.free(msg_id);
+
                 // Try to relay the message
                 self.relay.sendMessage(msg.from, msg.to, msg.data) catch |err| {
                     const err_msg = try std.fmt.allocPrint(
@@ -294,14 +312,14 @@ pub const RelayWorker = struct {
                     );
                     defer self.allocator.free(err_msg);
 
-                    _ = try self.queue.markForRetry(msg.id, err_msg);
-                    std.log.err("Failed to relay message {s}: {any}", .{ msg.id, err });
+                    _ = try self.queue.markForRetry(msg_id, err_msg);
+                    std.log.err("Failed to relay message {s}: {any}", .{ msg_id, err });
                     continue;
                 };
 
                 // Mark as delivered
-                try self.queue.markDelivered(msg.id);
-                std.log.info("Successfully relayed message {s}", .{msg.id});
+                try self.queue.markDelivered(msg_id);
+                std.log.info("Successfully relayed message {s}", .{msg_id});
             } else {
                 // No messages, sleep for a bit
                 time_compat.sleepMs(self.poll_interval_ms);

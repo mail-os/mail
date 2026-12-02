@@ -2177,10 +2177,19 @@ pub const Database = struct {
         const user_id = state.columnInt64(0);
         if (matched) {
             const destination = state.columnTextOpt(6) orelse return false;
+            var fallback_scope: ?ForwardScope = null;
+            defer if (fallback_scope) |fs| {
+                if (fs.sender) |s| a.free(s);
+                if (fs.recipient) |r| a.free(r);
+            };
+            const effective_scope = scope orelse blk: {
+                fallback_scope = try readForwardScope(a, state, 8);
+                break :blk fallback_scope.?;
+            };
             try self.writeForwardDestinationLocked(user_id, revision, .{
                 .address = destination,
                 .mailbox_id = state.columnInt64Opt(7),
-                .scope = scope orelse try readForwardScope(a, state, 8),
+                .scope = effective_scope,
             }, true);
         } else {
             const update = try self.prepareLocked("UPDATE mailbox_forwarding SET attempts=attempts-1 WHERE user_id=?1");
@@ -4325,12 +4334,19 @@ pub const Database = struct {
             try self.allocator.dupe(u8, std.mem.span(digest_ha1_ptr))
         else
             null;
+        errdefer if (digest_ha1) |h| self.allocator.free(h);
+
+        const username_dup = try self.allocator.dupe(u8, std.mem.span(username_ptr));
+        errdefer self.allocator.free(username_dup);
+        const password_dup = try self.allocator.dupe(u8, std.mem.span(password_ptr));
+        errdefer self.allocator.free(password_dup);
+        const email_dup = try self.allocator.dupe(u8, std.mem.span(email_ptr));
 
         return User{
             .id = id,
-            .username = try self.allocator.dupe(u8, std.mem.span(username_ptr)),
-            .password_hash = try self.allocator.dupe(u8, std.mem.span(password_ptr)),
-            .email = try self.allocator.dupe(u8, std.mem.span(email_ptr)),
+            .username = username_dup,
+            .password_hash = password_dup,
+            .email = email_dup,
             .enabled = enabled,
             .created_at = created_at,
             .updated_at = updated_at,
@@ -4615,11 +4631,19 @@ pub const Database = struct {
         const last_activity = sqlite.sqlite3_column_int64(stmt, 5);
         const expires_at = sqlite.sqlite3_column_int64(stmt, 6);
 
+        const session_dup = try self.allocator.dupe(u8, std.mem.span(session_ptr));
+        errdefer self.allocator.free(session_dup);
+        const username_dup = try self.allocator.dupe(u8, std.mem.span(username_ptr));
+        errdefer self.allocator.free(username_dup);
+        const email_dup = try self.allocator.dupe(u8, std.mem.span(email_ptr));
+        errdefer self.allocator.free(email_dup);
+        const csrf_dup = try self.allocator.dupe(u8, std.mem.span(csrf_ptr));
+
         return WebmailSessionRow{
-            .session_id = try self.allocator.dupe(u8, std.mem.span(session_ptr)),
-            .username = try self.allocator.dupe(u8, std.mem.span(username_ptr)),
-            .email = try self.allocator.dupe(u8, std.mem.span(email_ptr)),
-            .csrf_secret = try self.allocator.dupe(u8, std.mem.span(csrf_ptr)),
+            .session_id = session_dup,
+            .username = username_dup,
+            .email = email_dup,
+            .csrf_secret = csrf_dup,
             .created_at = created_at,
             .last_activity = last_activity,
             .expires_at = expires_at,
@@ -5178,9 +5202,7 @@ pub const Database = struct {
         try checkBind(sqlite.sqlite3_bind_int64(stmt, 4, expires_at));
 
         if (ip_address) |ip| {
-            const ip_z = try self.allocator.dupeSentinel(u8, ip, 0);
-            defer self.allocator.free(ip_z);
-            try checkBind(sqlite.sqlite3_bind_text(stmt, 5, ip_z.ptr, -1, null));
+            try checkBind(sqlite3_bind_text_raw(stmt, 5, ip.ptr, @intCast(ip.len), SQLITE_TRANSIENT_PTR));
         } else {
             try checkBind(sqlite.sqlite3_bind_null(stmt, 5));
         }
@@ -5637,6 +5659,7 @@ pub const Database = struct {
 
         // Current uidnext for the mailbox
         var uidnext: i64 = 1;
+        var had_mailbox = false;
         {
             const sql: [:0]const u8 = "SELECT uidnext FROM imap_mailboxes WHERE username = ?1 AND mailbox = ?2";
             var stmt: ?*sqlite.sqlite3_stmt = null;
@@ -5645,8 +5668,12 @@ pub const Database = struct {
             defer _ = sqlite.sqlite3_finalize(stmt);
             try checkBind(sqlite3_bind_text_raw(stmt, 1, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
             try checkBind(sqlite3_bind_text_raw(stmt, 2, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
-            if (sqlite.sqlite3_step(stmt) == sqlite.SQLITE_ROW) {
+            const step_rc = sqlite.sqlite3_step(stmt);
+            if (step_rc == sqlite.SQLITE_ROW) {
                 uidnext = sqlite.sqlite3_column_int64(stmt, 0);
+                had_mailbox = true;
+            } else if (step_rc != sqlite.SQLITE_DONE) {
+                return DatabaseError.StepFailed;
             }
         }
         const start_uidnext = uidnext;
@@ -5700,16 +5727,19 @@ pub const Database = struct {
             }
         }
 
-        // Persist uidnext once for the whole batch
-        if (uidnext != start_uidnext) {
-            const upd_sql: [:0]const u8 = "UPDATE imap_mailboxes SET uidnext = ?1 WHERE username = ?2 AND mailbox = ?3";
+        // Persist uidnext once for the whole batch (upsert if mailbox row did not exist yet)
+        if (uidnext != start_uidnext or !had_mailbox) {
+            const upd_sql: [:0]const u8 =
+                "INSERT INTO imap_mailboxes (username, mailbox, uidvalidity, uidnext) VALUES (?1, ?2, ?3, ?4) " ++
+                "ON CONFLICT(username, mailbox) DO UPDATE SET uidnext = excluded.uidnext";
             var upd_stmt: ?*sqlite.sqlite3_stmt = null;
             if (sqlite.sqlite3_prepare_v2(self.db, upd_sql.ptr, -1, &upd_stmt, null) != sqlite.SQLITE_OK)
                 return DatabaseError.PrepareFailed;
             defer _ = sqlite.sqlite3_finalize(upd_stmt);
-            try checkBind(sqlite.sqlite3_bind_int64(upd_stmt, 1, uidnext));
-            try checkBind(sqlite3_bind_text_raw(upd_stmt, 2, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
-            try checkBind(sqlite3_bind_text_raw(upd_stmt, 3, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
+            try checkBind(sqlite3_bind_text_raw(upd_stmt, 1, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
+            try checkBind(sqlite3_bind_text_raw(upd_stmt, 2, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
+            try checkBind(sqlite.sqlite3_bind_int64(upd_stmt, 3, @max(@as(i64, 1), time_compat.timestamp())));
+            try checkBind(sqlite.sqlite3_bind_int64(upd_stmt, 4, uidnext));
             if (sqlite.sqlite3_step(upd_stmt) != sqlite.SQLITE_DONE) return DatabaseError.StepFailed;
         }
 
@@ -5948,7 +5978,11 @@ pub const Database = struct {
                         try ids_to_delete.append(self.allocator, id);
                     }
                 }
-            } else break;
+            } else if (rc == sqlite.SQLITE_DONE) {
+                break;
+            } else {
+                return DatabaseError.StepFailed;
+            }
         }
 
         if (ids_to_delete.items.len == 0) return;
@@ -5967,7 +6001,7 @@ pub const Database = struct {
         for (ids_to_delete.items) |id| {
             _ = sqlite.sqlite3_reset(del_stmt);
             try checkBind(sqlite.sqlite3_bind_int64(del_stmt, 1, id));
-            _ = sqlite.sqlite3_step(del_stmt);
+            if (sqlite.sqlite3_step(del_stmt) != sqlite.SQLITE_DONE) return DatabaseError.StepFailed;
         }
 
         try self.execLocked("COMMIT");

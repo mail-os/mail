@@ -57,11 +57,18 @@ pub const BounceGenerator = struct {
         const seq = boundary_seq.fetchAdd(1, .monotonic);
         const boundary = try std.fmt.bufPrint(&boundary_buf, "=_Bounce_{d}_{d}", .{ timestamp, seq });
 
+        const safe_from = try sanitizeHeaderValue(self.allocator, original_from);
+        defer self.allocator.free(safe_from);
+        const safe_to = try sanitizeHeaderValue(self.allocator, original_to);
+        defer self.allocator.free(safe_to);
+        const safe_err = try sanitizeHeaderValue(self.allocator, error_message);
+        defer self.allocator.free(safe_err);
+
         var bounce: std.ArrayList(u8) = .empty;
         defer bounce.deinit(self.allocator);
 
         try self.appendf(&bounce, "From: Mail Delivery System <mailer-daemon@{s}>\r\n", .{self.our_hostname});
-        try self.appendf(&bounce, "To: {s}\r\n", .{original_from});
+        try self.appendf(&bounce, "To: {s}\r\n", .{safe_from});
         try bounce.appendSlice(self.allocator, "Subject: Mail delivery failed: returning message to sender\r\n");
         try self.appendf(&bounce, "Date: {s}\r\n", .{date_str});
         try bounce.appendSlice(self.allocator, "Auto-Submitted: auto-replied\r\n");
@@ -75,18 +82,18 @@ pub const BounceGenerator = struct {
         try self.appendf(&bounce, "This is the mail system at host {s}.\r\n\r\n", .{self.our_hostname});
         try bounce.appendSlice(self.allocator, "I'm sorry to have to inform you that your message could not\r\n");
         try bounce.appendSlice(self.allocator, "be delivered to one or more recipients.\r\n\r\n");
-        try self.appendf(&bounce, "Failed recipient: {s}\r\n", .{original_to});
-        try self.appendf(&bounce, "Error: {s}\r\n\r\n", .{error_message});
+        try self.appendf(&bounce, "Failed recipient: {s}\r\n", .{safe_to});
+        try self.appendf(&bounce, "Error: {s}\r\n\r\n", .{safe_err});
         try bounce.appendSlice(self.allocator, "The mail system will not retry delivery.\r\n\r\n");
 
         // Machine-readable delivery status
         try self.appendf(&bounce, "--{s}\r\n", .{boundary});
         try bounce.appendSlice(self.allocator, "Content-Type: message/delivery-status\r\n\r\n");
         try self.appendf(&bounce, "Reporting-MTA: dns; {s}\r\n\r\n", .{self.our_hostname});
-        try self.appendf(&bounce, "Final-Recipient: rfc822; {s}\r\n", .{original_to});
+        try self.appendf(&bounce, "Final-Recipient: rfc822; {s}\r\n", .{safe_to});
         try bounce.appendSlice(self.allocator, "Action: failed\r\n");
         try self.appendf(&bounce, "Status: {s}\r\n", .{status});
-        try self.appendf(&bounce, "Diagnostic-Code: smtp; {s}\r\n\r\n", .{error_message});
+        try self.appendf(&bounce, "Diagnostic-Code: smtp; {s}\r\n\r\n", .{safe_err});
 
         // Original message headers (if available)
         if (original_message) |msg| {
@@ -111,6 +118,21 @@ pub const BounceGenerator = struct {
         const s = try std.fmt.allocPrint(self.allocator, fmt, args);
         defer self.allocator.free(s);
         try list.appendSlice(self.allocator, s);
+    }
+
+    /// Strip CR/LF and control characters so untrusted envelope addresses and
+    /// remote SMTP diagnostics cannot inject arbitrary headers or MIME boundaries.
+    fn sanitizeHeaderValue(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (value) |c| {
+            if (c == '\r' or c == '\n' or c == '\t') {
+                try out.append(allocator, ' ');
+            } else if (c >= 0x20 and c != 0x7f) {
+                try out.append(allocator, c);
+            }
+        }
+        return out.toOwnedSlice(allocator);
     }
 };
 
@@ -182,4 +204,22 @@ test "bounce date uses shared RFC 5322 formatter" {
     const date = try time_compat.formatRfc5322Date(testing.allocator, 1781094896);
     defer testing.allocator.free(date);
     try testing.expectEqualStrings("Wed, 10 Jun 2026 12:34:56 +0000", date);
+}
+
+test "generateBounce strips CRLF header injection from envelope and diagnostics" {
+    const testing = std.testing;
+    var gen = try BounceGenerator.init(testing.allocator, "mail.example.com");
+    defer gen.deinit();
+
+    const bounce = try gen.generateBounce(
+        "sender@example.com\r\nBcc: evil@attacker.com",
+        "rcpt@example.com\r\nAction: delivered",
+        "550 rejected\r\nX-Injected: yes",
+        null,
+    );
+    defer testing.allocator.free(bounce);
+
+    try testing.expect(std.mem.indexOf(u8, bounce, "\r\nBcc:") == null);
+    try testing.expect(std.mem.indexOf(u8, bounce, "\r\nAction: delivered") == null);
+    try testing.expect(std.mem.indexOf(u8, bounce, "\r\nX-Injected:") == null);
 }

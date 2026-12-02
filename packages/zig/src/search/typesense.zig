@@ -18,6 +18,7 @@ const std = @import("std");
 const se = @import("search-engine");
 const mime = @import("../message/mime.zig").lib;
 const address_header = @import("../message/address_header.zig");
+const mutex_compat = @import("../core/mutex_compat.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 // Earlier collections contain raw, sometimes truncated header values.
@@ -54,6 +55,7 @@ pub const max_indexed_body = 32 * 1024;
 // Engine configuration (env, read once)
 // =============================================================================
 
+var config_mutex = mutex_compat.Mutex{};
 var config_once = std.atomic.Value(u8).init(0); // 0=unread 1=disabled 2=enabled
 var config_host_buf: [256]u8 = undefined;
 var config_key_buf: [256]u8 = undefined;
@@ -63,6 +65,15 @@ var config_key: []const u8 = "";
 var collection_ready = std.atomic.Value(bool).init(false);
 
 fn loadEngine() ?se.Typesense {
+    switch (config_once.load(.acquire)) {
+        1 => return null,
+        2 => return se.Typesense.init(.{ .host = config_host, .port = config_port, .api_key = config_key }),
+        else => {},
+    }
+
+    config_mutex.lock();
+    defer config_mutex.unlock();
+
     switch (config_once.load(.acquire)) {
         1 => return null,
         2 => return se.Typesense.init(.{ .host = config_host, .port = config_port, .api_key = config_key }),
@@ -147,11 +158,16 @@ pub fn indexRawMessage(allocator: std.mem.Allocator, username: []const u8, mailb
 
     const base = baseName(filename);
 
-    const hdr_end = std.mem.indexOf(u8, content, "\r\n\r\n") orelse
-        std.mem.indexOf(u8, content, "\n\n") orelse content.len;
-    const headers = content[0..hdr_end];
-    const body_start = @min(content.len, hdr_end + 2);
-    const body = content[body_start..];
+    const crlf = std.mem.indexOf(u8, content, "\r\n\r\n");
+    const lf = std.mem.indexOf(u8, content, "\n\n");
+    const split = if (crlf) |c|
+        (if (lf) |l| (if (l < c) .{ .hdr_end = l, .body_start = l + 2 } else .{ .hdr_end = c, .body_start = c + 4 }) else .{ .hdr_end = c, .body_start = c + 4 })
+    else if (lf) |l|
+        .{ .hdr_end = l, .body_start = l + 2 }
+    else
+        .{ .hdr_end = content.len, .body_start = content.len };
+    const headers = content[0..split.hdr_end];
+    const body = content[split.body_start..];
     const header_copy = try allocator.dupe(u8, headers);
     defer allocator.free(header_copy);
     const unfolded: mime.Headers = .{ .block = mime.headers.unfold(header_copy) };
@@ -228,11 +244,11 @@ pub fn searchMessageIds(
     var filter: std.ArrayList(u8) = .empty;
     defer filter.deinit(allocator);
     try filter.appendSlice(allocator, "username:=`");
-    try filter.appendSlice(allocator, username);
+    try appendEscapedFilterValue(allocator, &filter, username);
     try filter.appendSlice(allocator, "`");
     if (mailbox) |mb| {
         try filter.appendSlice(allocator, " && mailbox:=`");
-        try filter.appendSlice(allocator, mb);
+        try appendEscapedFilterValue(allocator, &filter, mb);
         try filter.appendSlice(allocator, "`");
     }
 
@@ -320,11 +336,11 @@ pub fn searchDocs(
     var filter: std.ArrayList(u8) = .empty;
     defer filter.deinit(allocator);
     try filter.appendSlice(allocator, "username:=`");
-    try filter.appendSlice(allocator, username);
+    try appendEscapedFilterValue(allocator, &filter, username);
     try filter.appendSlice(allocator, "`");
     if (mailbox) |mb| {
         try filter.appendSlice(allocator, " && mailbox:=`");
-        try filter.appendSlice(allocator, mb);
+        try appendEscapedFilterValue(allocator, &filter, mb);
         try filter.appendSlice(allocator, "`");
     }
 
@@ -347,13 +363,19 @@ pub fn searchDocs(
         const identity = try IndexedIdentity.fromDocument(doc);
         if (!identity.matches(username, mailbox)) continue;
 
+        const date_val: i64 = if (doc.get("date")) |v| switch (v) {
+            .integer => |n| n,
+            .string => |s| std.fmt.parseInt(i64, s, 10) catch 0,
+            else => 0,
+        } else 0;
+
         var hit = MessageHit{
             .mailbox = try allocator.dupe(u8, identity.folder),
             .filename = undefined,
             .subject = undefined,
             .sender = undefined,
             .recipients = undefined,
-            .date = std.fmt.parseInt(i64, se.SearchResponse.docString(doc, "date"), 10) catch 0,
+            .date = date_val,
         };
         errdefer allocator.free(hit.mailbox);
         hit.filename = try allocator.dupe(u8, identity.filename);
@@ -363,6 +385,7 @@ pub fn searchDocs(
         hit.sender = try allocator.dupe(u8, se.SearchResponse.docString(doc, "sender"));
         errdefer allocator.free(hit.sender);
         hit.recipients = try allocator.dupe(u8, se.SearchResponse.docString(doc, "recipients"));
+        errdefer allocator.free(hit.recipients);
 
         try out.append(allocator, hit);
     }
@@ -377,6 +400,13 @@ pub fn searchDocs(
 fn baseName(filename: []const u8) []const u8 {
     if (std.mem.indexOf(u8, filename, ":2,")) |pos| return filename[0..pos];
     return filename;
+}
+
+fn appendEscapedFilterValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8) !void {
+    for (value) |c| {
+        if (c == '`' or c == '\\') try out.append(allocator, '\\');
+        try out.append(allocator, c);
+    }
 }
 
 fn putHeader(doc: *se.DocBuilder, name: []const u8, unfolded_value: []const u8, kind: enum { text, addresses }) !void {

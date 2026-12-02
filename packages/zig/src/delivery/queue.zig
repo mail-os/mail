@@ -388,7 +388,8 @@ pub const MessageQueue = struct {
             self.allocator.free(next_error);
             return .permanent;
         } else {
-            const backoff_seconds: i64 = @as(i64, @intCast(std.math.pow(u32, 2, msg.attempts))) * 60;
+            const backoff_exp: u32 = @min(msg.attempts, 16);
+            const backoff_seconds: i64 = @as(i64, @intCast(std.math.pow(u32, 2, backoff_exp))) * 60;
             updated.status = .retry;
             updated.next_retry = now + backoff_seconds;
             try self.persistMessage(&updated);
@@ -455,20 +456,36 @@ pub const MessageQueue = struct {
         defer self.mutex.unlock();
 
         var list = try allocator.alloc(QueuedMessage, self.messages.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (list[0..built]) |*item| item.deinit(allocator);
+            allocator.free(list);
+        }
         for (self.messages.items, 0..) |msg, i| {
+            const id_dup = try allocator.dupe(u8, msg.id);
+            errdefer allocator.free(id_dup);
+            const from_dup = try allocator.dupe(u8, msg.from);
+            errdefer allocator.free(from_dup);
+            const to_dup = try allocator.dupe(u8, msg.to);
+            errdefer allocator.free(to_dup);
+            const data_dup = try allocator.dupe(u8, msg.data);
+            errdefer allocator.free(data_dup);
+            const err_dup = if (msg.error_message) |err| try allocator.dupe(u8, err) else null;
+
             list[i] = .{
-                .id = try allocator.dupe(u8, msg.id),
-                .from = try allocator.dupe(u8, msg.from),
-                .to = try allocator.dupe(u8, msg.to),
-                .data = try allocator.dupe(u8, msg.data),
+                .id = id_dup,
+                .from = from_dup,
+                .to = to_dup,
+                .data = data_dup,
                 .status = msg.status,
                 .attempts = msg.attempts,
                 .max_attempts = msg.max_attempts,
                 .next_retry = msg.next_retry,
                 .created_at = msg.created_at,
                 .updated_at = msg.updated_at,
-                .error_message = if (msg.error_message) |err| try allocator.dupe(u8, err) else null,
+                .error_message = err_dup,
             };
+            built = i + 1;
         }
 
         return list;

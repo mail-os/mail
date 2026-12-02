@@ -1,11 +1,10 @@
 const std = @import("std");
+const io_compat = @import("../core/io_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
 const env = @import("../core/env.zig");
 const logger = @import("../core/logger.zig");
 
-extern "c" fn system(command: [*:0]const u8) c_int;
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
-extern "c" fn unlink(path: [*:0]const u8) c_int;
 
 /// Discord Health Monitor
 /// Sends health alerts to a Discord channel via webhook.
@@ -18,7 +17,8 @@ pub const DiscordHealthMonitor = struct {
     active_connections: *const std.atomic.Value(u32),
     max_connections: usize,
     shutdown: *std.atomic.Value(bool),
-    hostname: []const u8,
+    hostname_buf: [std.posix.HOST_NAME_MAX]u8,
+    hostname_len: usize,
     start_time: i64,
     domain: []const u8,
 
@@ -49,7 +49,11 @@ pub const DiscordHealthMonitor = struct {
         shutdown: *std.atomic.Value(bool),
     ) DiscordHealthMonitor {
         var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-        const hostname = std.posix.gethostname(&hostname_buf) catch "unknown";
+        const hostname_slice = std.posix.gethostname(&hostname_buf) catch blk: {
+            const fallback = "unknown";
+            @memcpy(hostname_buf[0..fallback.len], fallback);
+            break :blk hostname_buf[0..fallback.len];
+        };
 
         return .{
             .allocator = allocator,
@@ -58,10 +62,15 @@ pub const DiscordHealthMonitor = struct {
             .active_connections = active_connections,
             .max_connections = max_connections,
             .shutdown = shutdown,
-            .hostname = hostname,
+            .hostname_buf = hostname_buf,
+            .hostname_len = hostname_slice.len,
             .start_time = time_compat.timestamp(),
             .domain = env.get("SMTP_HOSTNAME") orelse env.get("DOMAIN") orelse "mail.stacksjs.com",
         };
+    }
+
+    fn hostname(self: *const DiscordHealthMonitor) []const u8 {
+        return self.hostname_buf[0..self.hostname_len];
     }
 
     /// Run the health monitor loop (call from a spawned thread)
@@ -282,7 +291,7 @@ pub const DiscordHealthMonitor = struct {
                 .fields = &[_]Field{
                     .{ .name = "Usage", .value_fmt = .{ .pct = pct }, .inline_field = true },
                     .{ .name = "Monitored Path", .value_str = monitor_path, .inline_field = true },
-                    .{ .name = "Host", .value_str = self.hostname, .inline_field = true },
+                    .{ .name = "Host", .value_str = self.hostname(), .inline_field = true },
                 },
             });
         } else if (pct >= self.disk_warn_pct and now - self.last_disk_alert > 3600) { // Hourly warning
@@ -294,7 +303,7 @@ pub const DiscordHealthMonitor = struct {
                 .fields = &[_]Field{
                     .{ .name = "Usage", .value_fmt = .{ .pct = pct }, .inline_field = true },
                     .{ .name = "Monitored Path", .value_str = monitor_path, .inline_field = true },
-                    .{ .name = "Host", .value_str = self.hostname, .inline_field = true },
+                    .{ .name = "Host", .value_str = self.hostname(), .inline_field = true },
                 },
             });
         }
@@ -330,7 +339,7 @@ pub const DiscordHealthMonitor = struct {
             .color = Color.green,
             .fields = &[_]Field{
                 .{ .name = "Domain", .value_str = self.domain, .inline_field = true },
-                .{ .name = "Host", .value_str = self.hostname, .inline_field = true },
+                .{ .name = "Host", .value_str = self.hostname(), .inline_field = true },
                 .{ .name = "Max Connections", .value_fmt = .{ .uint = @intCast(self.max_connections) }, .inline_field = true },
             },
         });
@@ -455,58 +464,47 @@ pub const DiscordHealthMonitor = struct {
     }
 
     /// Detached webhook post: a slow or hung Discord endpoint must not
-    /// stall the health-check loop (system() previously blocked it for the
-    /// whole request, freezing all checks).
+    /// stall the health-check loop. Uses argv-based std.process.run so there
+    /// is no shell interpolation or temp-file race.
     const PostJob = struct {
         allocator: std.mem.Allocator,
-        cmd: [:0]u8,
-        tmp_path: [:0]u8,
+        webhook_url: []u8,
+        json: []u8,
 
         fn run(job: *PostJob) void {
-            _ = system(job.cmd.ptr);
-            _ = unlink(job.tmp_path.ptr);
-            job.allocator.free(job.cmd);
-            job.allocator.free(job.tmp_path);
             const allocator = job.allocator;
-            allocator.destroy(job);
+            defer {
+                allocator.free(job.webhook_url);
+                allocator.free(job.json);
+                allocator.destroy(job);
+            }
+            const res = std.process.run(allocator, io_compat.getIo(), .{
+                .argv = &.{
+                    "curl", "-s",            "-m", "10",                             "-o",         "/dev/null",
+                    "-X",   "POST",          "-H", "Content-Type: application/json", "--data-raw", job.json,
+                    "--",   job.webhook_url,
+                },
+            }) catch |err| {
+                logger.err("Failed to post Discord webhook: {}", .{err});
+                return;
+            };
+            allocator.free(res.stdout);
+            allocator.free(res.stderr);
         }
     };
 
-    /// Sequence for unique temp-file names (concurrent posts previously
-    /// overwrote one fixed path mid-send).
-    var post_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
-
     fn postWebhook(self: *DiscordHealthMonitor, json: []const u8) !void {
-        // Write JSON to a per-post temp file to avoid shell escaping issues
-        const seq = post_seq.fetchAdd(1, .monotonic);
-        const tmp_path_s = try std.fmt.allocPrint(self.allocator, "/tmp/.mail_discord_{d}.json", .{seq});
-        defer self.allocator.free(tmp_path_s);
-        const tmp_path = try self.allocator.dupeSentinel(u8, tmp_path_s, 0);
-        errdefer self.allocator.free(tmp_path);
-
-        const fp = std.c.fopen(tmp_path.ptr, "w") orelse {
-            logger.err("Failed to create temp file for Discord webhook", .{});
-            return error.TempFileCreationFailed;
-        };
-        _ = std.c.fwrite(json.ptr, 1, json.len, fp);
-        _ = std.c.fclose(fp);
-
-        // curl handles HTTPS natively; -m bounds a hung endpoint.
-        const cmd_s = try std.fmt.allocPrint(self.allocator, "curl -s -m 10 -o /dev/null -X POST -H 'Content-Type: application/json' -d @{s} '{s}' 2>/dev/null", .{ tmp_path_s, self.webhook_url });
-        defer self.allocator.free(cmd_s);
-        const cmd = try self.allocator.dupeSentinel(u8, cmd_s, 0);
-        errdefer self.allocator.free(cmd);
+        const webhook_copy = try self.allocator.dupe(u8, self.webhook_url);
+        errdefer self.allocator.free(webhook_copy);
+        const json_copy = try self.allocator.dupe(u8, json);
+        errdefer self.allocator.free(json_copy);
 
         const job = try self.allocator.create(PostJob);
-        job.* = .{ .allocator = self.allocator, .cmd = cmd, .tmp_path = tmp_path };
+        job.* = .{ .allocator = self.allocator, .webhook_url = webhook_copy, .json = json_copy };
 
         const thread = std.Thread.spawn(.{}, PostJob.run, .{job}) catch {
             // Couldn't spawn — post synchronously rather than dropping the alert.
-            self.allocator.destroy(job);
-            _ = system(cmd.ptr);
-            _ = unlink(tmp_path.ptr);
-            self.allocator.free(cmd);
-            self.allocator.free(tmp_path);
+            PostJob.run(job);
             return;
         };
         thread.detach();
@@ -561,62 +559,75 @@ pub const DiscordHealthMonitor = struct {
     }
 };
 
-/// Parse openssl x509 -enddate output to epoch timestamp
+fn parseMonthAbbr(mon: []const u8) ?u8 {
+    const months = [_][]const u8{
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    };
+    for (months, 1..) |name, idx| {
+        if (std.ascii.eqlIgnoreCase(mon, name)) return @intCast(idx);
+    }
+    return null;
+}
+
+/// Convert a UTC civil date to days since 1970-01-01 (Howard Hinnant algorithm).
+fn daysFromCivil(year_in: i64, month: u8, day: u8) i64 {
+    const y: i64 = year_in - @as(i64, if (month <= 2) 1 else 0);
+    const era: i64 = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m: u64 = month;
+    const doy: u64 = (153 * (if (m > 2) m - 3 else m + 9) + 2) / 5 + day - 1;
+    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
+}
+
+/// Parse openssl x509 -enddate output (`notAfter=Mon DD HH:MM:SS YYYY GMT`)
+/// directly to a UTC Unix epoch timestamp without shelling out to `date`.
 fn parseCertExpiry(output: []const u8) ?i64 {
-    // Format: "notAfter=Mon  5 12:00:00 2025 GMT\n" or similar
     const prefix = "notAfter=";
     const start = std.mem.indexOf(u8, output, prefix) orelse return null;
     const date_start = start + prefix.len;
     const date_end = std.mem.indexOfPos(u8, output, date_start, "\n") orelse output.len;
-    const date_str = std.mem.trim(u8, output[date_start..date_end], " \r\n");
+    const date_str = std.mem.trim(u8, output[date_start..date_end], " \t\r\n");
 
-    // Shell out to date for parsing (cross-platform)
-    const alloc = std.heap.page_allocator;
-    const result = runCommand(alloc, &.{ "date", "-d", date_str, "+%s" }) catch {
-        // macOS date syntax differs
-        const mac_result = runCommand(alloc, &.{ "date", "-jf", "%b %d %H:%M:%S %Y %Z", date_str, "+%s" }) catch return null;
-        defer alloc.free(mac_result);
-        return std.fmt.parseInt(i64, std.mem.trim(u8, mac_result, " \n\r"), 10) catch null;
-    };
-    defer alloc.free(result);
-    return std.fmt.parseInt(i64, std.mem.trim(u8, result, " \n\r"), 10) catch null;
+    var tok = std.mem.tokenizeAny(u8, date_str, " \t");
+    const mon_str = tok.next() orelse return null;
+    const day_str = tok.next() orelse return null;
+    const time_str = tok.next() orelse return null;
+    const year_str = tok.next() orelse return null;
+
+    const month = parseMonthAbbr(mon_str) orelse return null;
+    const day = std.fmt.parseInt(u8, day_str, 10) catch return null;
+    if (day < 1 or day > 31) return null;
+
+    var time_parts = std.mem.splitScalar(u8, time_str, ':');
+    const hour = std.fmt.parseInt(u8, time_parts.next() orelse return null, 10) catch return null;
+    const minute = std.fmt.parseInt(u8, time_parts.next() orelse return null, 10) catch return null;
+    const second = std.fmt.parseInt(u8, time_parts.next() orelse return null, 10) catch return null;
+    if (time_parts.next() != null) return null;
+    if (hour > 23 or minute > 59 or second > 60) return null;
+
+    const year = std.fmt.parseInt(i64, year_str, 10) catch return null;
+    if (year < 1970 or year > 9999) return null;
+
+    const days = daysFromCivil(year, month, day);
+    return days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
 }
 
 fn runCommand(allocator: std.mem.Allocator, argv: []const []const u8) ![]u8 {
-    // Build command string from argv
-    var cmd_buf: [1024:0]u8 = undefined;
-    var pos: usize = 0;
-    for (argv, 0..) |arg, i| {
-        if (i > 0) {
-            if (pos >= 1024) return error.CommandTooLong;
-            cmd_buf[pos] = ' ';
-            pos += 1;
-        }
-        if (pos + arg.len >= 1024) return error.CommandTooLong;
-        @memcpy(cmd_buf[pos..][0..arg.len], arg);
-        pos += arg.len;
+    const res = std.process.run(allocator, io_compat.getIo(), .{
+        .argv = argv,
+    }) catch return error.CommandFailed;
+    defer allocator.free(res.stderr);
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok or res.stdout.len == 0) {
+        allocator.free(res.stdout);
+        return error.CommandFailed;
     }
-
-    // Redirect to temp file
-    const suffix = " > /tmp/.mail_cmd_output 2>/dev/null";
-    if (pos + suffix.len >= 1024) return error.CommandTooLong;
-    @memcpy(cmd_buf[pos..][0..suffix.len], suffix);
-    pos += suffix.len;
-    cmd_buf[pos] = 0;
-
-    const ret = system(&cmd_buf);
-    if (ret != 0) return error.CommandFailed;
-
-    // Read output via C FILE
-    const fp = std.c.fopen("/tmp/.mail_cmd_output", "r") orelse return error.CommandFailed;
-    defer _ = std.c.fclose(fp);
-    defer _ = unlink("/tmp/.mail_cmd_output");
-
-    var out_buf: [4096]u8 = undefined;
-    const n = std.c.fread(&out_buf, 1, out_buf.len, fp);
-    if (n == 0) return error.CommandFailed;
-
-    return try allocator.dupe(u8, out_buf[0..n]);
+    return res.stdout;
 }
 
 test "duration formatting" {
@@ -675,4 +686,14 @@ test "embed payload structure" {
     try testing.expect(std.mem.indexOf(u8, json, "\"name\":\"Count\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"value\":\"42\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"embeds\"") != null);
+    try testing.expect(monitor.hostname().len > 0);
+}
+
+test "parseCertExpiry parses openssl notAfter without subprocess" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?i64, 0), parseCertExpiry("notAfter=Jan  1 00:00:00 1970 GMT\n"));
+    try testing.expectEqual(@as(?i64, 1746446400), parseCertExpiry("notAfter=May  5 12:00:00 2025 GMT\n"));
+    try testing.expectEqual(@as(?i64, 1772236800), parseCertExpiry("notAfter=Feb 28 00:00:00 2026 GMT"));
+    try testing.expectEqual(@as(?i64, null), parseCertExpiry("notBefore=May  5 12:00:00 2025 GMT\n"));
+    try testing.expectEqual(@as(?i64, null), parseCertExpiry("notAfter=NotAMonth 5 12:00:00 2025 GMT\n"));
 }
