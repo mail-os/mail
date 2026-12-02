@@ -511,13 +511,9 @@ pub const AuthBackend = struct {
         const password_hash = try self.password_hasher.hashPassword(new_password);
         defer self.allocator.free(password_hash);
 
-        // Update in database
+        // Atomically update password, clear password_change_required and stale
+        // digest_ha1, revoke every browser session, and void outstanding reset links.
         try self.db.updateUserPassword(username, password_hash);
-        // Administrative resets and webmail changes have the same session
-        // boundary: an old authenticated browser must sign in again.
-        try self.db.deleteUserWebmailSessions(username);
-        // A reset link requested before this change must not undo it.
-        try self.db.deleteUserResetTokens(username);
     }
 
     /// Verify HTTP Basic Auth header and return username if valid

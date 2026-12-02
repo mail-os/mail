@@ -1310,6 +1310,10 @@ pub const Database = struct {
             try self.db.deleteUserResetTokensLocked(username);
         }
 
+        pub fn deleteUserSessions(self: Transaction, username: []const u8) !void {
+            try self.db.deleteUserSessionsLocked(username);
+        }
+
         pub fn commit(self: *Transaction) !void {
             try self.db.execLocked("COMMIT");
             self.committed = true;
@@ -4439,40 +4443,23 @@ pub const Database = struct {
     }
 
     pub fn updateUserPassword(self: *Database, username: []const u8, new_password_hash: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        const sql =
-            \\UPDATE users
-            \\SET password_hash = ?1, updated_at = ?2
-            \\WHERE username = ?3
-        ;
-
-        const sql_z = try self.allocator.dupeSentinel(u8, sql, 0);
-        defer self.allocator.free(sql_z);
-
-        var stmt: ?*sqlite.sqlite3_stmt = null;
-        var rc = sqlite.sqlite3_prepare_v2(self.db, sql_z.ptr, -1, &stmt, null);
-        if (rc != sqlite.SQLITE_OK) {
-            return DatabaseError.PrepareFailed;
+        var tx = try self.beginTransaction(.write);
+        defer tx.deinit();
+        {
+            const update = try tx.prepare(
+                \\UPDATE users
+                \\SET password_hash = ?1, password_change_required = 0, digest_ha1 = NULL, updated_at = ?2
+                \\WHERE username = ?3
+            );
+            defer update.finalize();
+            try update.bind(1, new_password_hash);
+            try update.bind(2, time_compat.timestamp());
+            try update.bind(3, username);
+            _ = try update.step();
         }
-        defer _ = sqlite.sqlite3_finalize(stmt);
-
-        const password_z = try self.allocator.dupeSentinel(u8, new_password_hash, 0);
-        defer self.allocator.free(password_z);
-        const username_z = try self.allocator.dupeSentinel(u8, username, 0);
-        defer self.allocator.free(username_z);
-
-        const now = time_compat.timestamp();
-
-        try checkBind(sqlite.sqlite3_bind_text(stmt, 1, password_z.ptr, -1, null));
-        try checkBind(sqlite.sqlite3_bind_int64(stmt, 2, now));
-        try checkBind(sqlite.sqlite3_bind_text(stmt, 3, username_z.ptr, -1, null));
-
-        rc = sqlite.sqlite3_step(stmt);
-        if (rc != sqlite.SQLITE_DONE) {
-            return DatabaseError.StepFailed;
-        }
+        try self.deleteUserSessionsLocked(username);
+        try self.deleteUserResetTokensLocked(username);
+        try tx.commit();
     }
 
     pub fn deleteUser(self: *Database, username: []const u8) !void {

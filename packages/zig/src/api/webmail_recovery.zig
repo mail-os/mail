@@ -189,9 +189,12 @@ pub const Issue = union(enum) {
 /// mailbox is unknown, disabled, has no recovery address, or has had too many
 /// links recently. A new token voids the mailbox's earlier unused ones.
 pub fn issue(allocator: std.mem.Allocator, db: *database.Database, username: []const u8, ip: ?[]const u8, now: i64) !Issue {
+    var tx = try db.beginTransaction(.write);
+    defer tx.deinit();
+
     var recovery: []const u8 = undefined;
     {
-        const s = try db.prepare("SELECT enabled, recovery_email FROM users WHERE username = ?1");
+        const s = try tx.prepare("SELECT enabled, recovery_email FROM users WHERE username = ?1");
         defer s.finalize();
         try s.bind(1, username);
         if (!try s.step()) return .unknown_mailbox;
@@ -204,13 +207,13 @@ pub fn issue(allocator: std.mem.Allocator, db: *database.Database, username: []c
 
     // Old rows are only kept for the count below.
     {
-        const s = try db.prepare("DELETE FROM mailbox_reset_tokens WHERE created_at < ?1");
+        const s = try tx.prepare("DELETE FROM mailbox_reset_tokens WHERE created_at < ?1");
         defer s.finalize();
         try s.bind(1, now - 24 * 60 * 60);
         _ = try s.step();
     }
     {
-        const s = try db.prepare("SELECT COUNT(*), MAX(created_at) FROM mailbox_reset_tokens WHERE username = ?1 AND created_at > ?2");
+        const s = try tx.prepare("SELECT COUNT(*), MAX(created_at) FROM mailbox_reset_tokens WHERE username = ?1 AND created_at > ?2");
         defer s.finalize();
         try s.bind(1, username);
         try s.bind(2, now - 60 * 60);
@@ -225,7 +228,7 @@ pub fn issue(allocator: std.mem.Allocator, db: *database.Database, username: []c
         }
     }
     {
-        const s = try db.prepare("UPDATE mailbox_reset_tokens SET used_at = ?2 WHERE username = ?1 AND used_at IS NULL");
+        const s = try tx.prepare("UPDATE mailbox_reset_tokens SET used_at = ?2 WHERE username = ?1 AND used_at IS NULL");
         defer s.finalize();
         try s.bind(1, username);
         try s.bind(2, now);
@@ -237,7 +240,7 @@ pub fn issue(allocator: std.mem.Allocator, db: *database.Database, username: []c
     const token = hexLower(32, random);
     const hash = hashToken(&token);
     {
-        const s = try db.prepare(
+        const s = try tx.prepare(
             \\INSERT INTO mailbox_reset_tokens (token_hash, username, recovery_email, created_at, expires_at, ip_address)
             \\VALUES (?1, ?2, ?3, ?4, ?5, ?6)
         );
@@ -250,6 +253,7 @@ pub fn issue(allocator: std.mem.Allocator, db: *database.Database, username: []c
         try s.bindOpt(6, ip);
         _ = try s.step();
     }
+    try tx.commit();
     return .{ .issued = .{ .token = token, .recovery = recovery } };
 }
 
@@ -277,14 +281,35 @@ pub const Completed = struct {
 /// Spend a token and set the mailbox's new password. Returns null when the
 /// token is unknown, used, expired, or its mailbox is gone or disabled.
 ///
-/// The token is marked used by a single conditional UPDATE before anything
-/// else happens, so two concurrent submissions of one link cannot both win.
+/// Claiming the token, checking `users.enabled`, updating the password, and
+/// revoking sessions/tokens all happen inside one write transaction so a
+/// concurrent submission cannot double-spend the token and a failure cannot
+/// burn the token without changing the password.
 pub fn complete(allocator: std.mem.Allocator, db: *database.Database, auth: *auth_mod.AuthBackend, token: []const u8, new_password: []const u8, now: i64) !?Completed {
     if (!wellFormedToken(token)) return null;
     const hash = hashToken(token);
-    const claimed: Completed = claim: {
-        var tx = try db.beginTransaction(.write);
-        defer tx.deinit();
+
+    // Avoid spending Argon2 CPU on unknown, used, expired, or disabled tokens.
+    {
+        const pre = try db.prepare(
+            \\SELECT 1 FROM mailbox_reset_tokens t JOIN users u ON u.username = t.username
+            \\WHERE t.token_hash = ?1 AND t.used_at IS NULL AND t.expires_at > ?2 AND u.enabled = 1
+        );
+        defer pre.finalize();
+        try pre.bind(1, @as([]const u8, &hash));
+        try pre.bind(2, now);
+        if (!try pre.step()) return null;
+    }
+
+    const password_hash = try auth.password_hasher.hashPassword(new_password);
+    defer auth.allocator.free(password_hash);
+
+    var tx = try db.beginTransaction(.write);
+    defer tx.deinit();
+
+    var username: []const u8 = undefined;
+    var recovery: []const u8 = undefined;
+    {
         const s = try tx.prepare(
             \\UPDATE mailbox_reset_tokens SET used_at = ?2
             \\WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2
@@ -294,34 +319,40 @@ pub fn complete(allocator: std.mem.Allocator, db: *database.Database, auth: *aut
         try s.bind(1, @as([]const u8, &hash));
         try s.bind(2, now);
         if (!try s.step()) return null;
-        const username = try allocator.dupe(u8, s.columnText(0));
+        username = try allocator.dupe(u8, s.columnText(0));
         errdefer allocator.free(username);
-        const recovery = try allocator.dupe(u8, s.columnText(1));
+        recovery = try allocator.dupe(u8, s.columnText(1));
         errdefer allocator.free(recovery);
         _ = try s.step();
-        try tx.commit();
-        break :claim .{ .username = username, .recovery = recovery };
-    };
-    const username = claimed.username;
-    const recovery = claimed.recovery;
+    }
     errdefer {
         allocator.free(username);
         allocator.free(recovery);
     }
+
     {
-        const s = try db.prepare("SELECT enabled FROM users WHERE username = ?1");
-        defer s.finalize();
-        try s.bind(1, username);
-        if (!try s.step() or s.columnInt64(0) == 0) {
+        const u = try tx.prepare(
+            \\UPDATE users
+            \\SET password_hash = ?1, password_change_required = 0, digest_ha1 = NULL, updated_at = ?2
+            \\WHERE username = ?3 AND enabled = 1
+            \\RETURNING id
+        );
+        defer u.finalize();
+        try u.bind(1, password_hash);
+        try u.bind(2, now);
+        try u.bind(3, username);
+        if (!try u.step()) {
             allocator.free(username);
             allocator.free(recovery);
             return null;
         }
+        _ = try u.step();
     }
-    // Hashes the password, signs out every browser session, and voids the
-    // mailbox's other reset links.
-    try auth.changePassword(username, new_password);
-    return claimed;
+
+    try tx.deleteUserSessions(username);
+    try tx.deleteUserResetTokens(username);
+    try tx.commit();
+    return .{ .username = username, .recovery = recovery };
 }
 
 // ── Messages ─────────────────────────────────────────────────────────────────
@@ -340,12 +371,37 @@ pub fn senderFor(allocator: std.mem.Allocator, username: []const u8, hostname: [
     return std.fmt.allocPrint(allocator, "no-reply@{s}", .{mailboxDomain(username, hostname)});
 }
 
-fn validHost(host: []const u8) bool {
-    if (host.len == 0 or host.len > 253) return false;
-    for (host) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == ':')) return false;
+fn validHostname(name: []const u8) bool {
+    if (name.len == 0 or name.len > 253) return false;
+    if (name[0] == '.' or name[name.len - 1] == '.') return false;
+    var prev_dot = false;
+    for (name) |c| {
+        if (c == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else if (std.ascii.isAlphanumeric(c) or c == '-') {
+            prev_dot = false;
+        } else {
+            return false;
+        }
     }
     return true;
+}
+
+fn splitValidHostPort(host: []const u8) ?struct { name: []const u8, port: ?[]const u8 } {
+    if (host.len == 0 or host.len > 259) return null;
+    if (std.mem.indexOfScalar(u8, host, ':')) |colon| {
+        const name = host[0..colon];
+        const port_str = host[colon + 1 ..];
+        if (!validHostname(name)) return null;
+        if (port_str.len == 0 or port_str.len > 5) return null;
+        for (port_str) |c| if (!std.ascii.isDigit(c)) return null;
+        const port = std.fmt.parseInt(u16, port_str, 10) catch return null;
+        if (port == 0) return null;
+        return .{ .name = name, .port = port_str };
+    }
+    if (!validHostname(host)) return null;
+    return .{ .name = host, .port = null };
 }
 
 /// Where a reset link points.
@@ -360,12 +416,15 @@ pub fn linkBase(allocator: std.mem.Allocator, request_host: ?[]const u8, usernam
     if (request_host) |raw| {
         const host = try std.ascii.allocLowerString(allocator, std.mem.trim(u8, raw, " \t"));
         defer allocator.free(host);
-        if (validHost(host)) {
-            const name = if (std.mem.indexOfScalar(u8, host, ':')) |colon| host[0..colon] else host;
+        if (splitValidHostPort(host)) |parsed| {
             const domain = mailboxDomain(username, hostname);
-            const tenant = std.mem.startsWith(u8, name, "mail.") and std.ascii.eqlIgnoreCase(name["mail.".len..], domain);
-            if (tenant or std.ascii.eqlIgnoreCase(name, hostname))
-                return std.fmt.allocPrint(allocator, "{s}://{s}", .{ scheme, host });
+            const tenant = std.mem.startsWith(u8, parsed.name, "mail.") and std.ascii.eqlIgnoreCase(parsed.name["mail.".len..], domain);
+            if (tenant or std.ascii.eqlIgnoreCase(parsed.name, hostname)) {
+                // Never include a client-supplied port on HTTPS links.
+                if (https or parsed.port == null)
+                    return std.fmt.allocPrint(allocator, "{s}://{s}", .{ scheme, parsed.name });
+                return std.fmt.allocPrint(allocator, "{s}://{s}:{s}", .{ scheme, parsed.name, parsed.port.? });
+            }
         }
     }
     return std.fmt.allocPrint(allocator, "{s}://{s}", .{ scheme, hostname });
@@ -662,6 +721,15 @@ test "linkBase only trusts hosts that belong to the mailbox or the server" {
     const dev = try linkBase(a, "localhost:8099", "dev@localhost", "localhost", false);
     defer a.free(dev);
     try testing.expectEqualStrings("http://localhost:8099", dev);
+
+    // HTTPS strips client-supplied ports and malformed ports fall back safely.
+    const https_port = try linkBase(a, "mail.hq.training:8443", "pawel@hq.training", "mail.stacksjs.com", true);
+    defer a.free(https_port);
+    try testing.expectEqualStrings("https://mail.hq.training", https_port);
+
+    const bad_port = try linkBase(a, "mail.hq.training:notaport:1", "pawel@hq.training", "mail.stacksjs.com", false);
+    defer a.free(bad_port);
+    try testing.expectEqualStrings("http://mail.stacksjs.com", bad_port);
 }
 
 test "the reset email goes to the recovery address from the mailbox's own domain" {

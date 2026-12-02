@@ -65,8 +65,9 @@ pub const PasswordHasher = struct {
         // Format: $argon2id$v=19$m=65536,t=3,p=1$<salt_b64>$<hash_b64>
         var parts = std.mem.splitSequence(u8, hash_str, "$");
 
-        // Skip empty first part
-        _ = parts.next();
+        // Must start with leading '$'
+        const leading = parts.next() orelse return error.InvalidHashFormat;
+        if (leading.len != 0) return error.InvalidHashFormat;
 
         // Check algorithm
         const algo = parts.next() orelse return error.InvalidHashFormat;
@@ -74,24 +75,40 @@ pub const PasswordHasher = struct {
             return error.UnsupportedAlgorithm;
         }
 
-        // Skip version
-        _ = parts.next();
+        // Verify version (Argon2 v1.3 = 0x13 = 19)
+        const version = parts.next() orelse return error.InvalidHashFormat;
+        if (!std.mem.eql(u8, version, "v=19")) {
+            return error.InvalidHashFormat;
+        }
 
-        // Parse parameters (m=65536,t=3,p=1)
+        // Parse parameters (m=65536,t=3,p=1) strictly without silent fallbacks
         const params_str = parts.next() orelse return error.InvalidHashFormat;
-        var m: u32 = 65536;
-        var t: u32 = 3;
-        var p: u24 = 1;
+        var m: ?u32 = null;
+        var t: ?u32 = null;
+        var p: ?u24 = null;
 
         var param_parts = std.mem.splitScalar(u8, params_str, ',');
         while (param_parts.next()) |param| {
             if (std.mem.startsWith(u8, param, "m=")) {
-                m = std.fmt.parseInt(u32, param[2..], 10) catch 65536;
+                if (m != null) return error.InvalidHashFormat;
+                m = std.fmt.parseInt(u32, param[2..], 10) catch return error.InvalidHashFormat;
             } else if (std.mem.startsWith(u8, param, "t=")) {
-                t = std.fmt.parseInt(u32, param[2..], 10) catch 3;
+                if (t != null) return error.InvalidHashFormat;
+                t = std.fmt.parseInt(u32, param[2..], 10) catch return error.InvalidHashFormat;
             } else if (std.mem.startsWith(u8, param, "p=")) {
-                p = std.fmt.parseInt(u24, param[2..], 10) catch 4;
+                if (p != null) return error.InvalidHashFormat;
+                p = std.fmt.parseInt(u24, param[2..], 10) catch return error.InvalidHashFormat;
+            } else {
+                return error.InvalidHashFormat;
             }
+        }
+
+        const m_val = m orelse return error.InvalidHashFormat;
+        const t_val = t orelse return error.InvalidHashFormat;
+        const p_val = p orelse return error.InvalidHashFormat;
+        // Enforce Argon2 RFC 9106 minimums and sane DoS upper bounds.
+        if (p_val < 1 or p_val > 4 or t_val < 1 or t_val > 20 or m_val < @as(u32, p_val) * 8 or m_val > 262144) {
+            return error.InvalidHashFormat;
         }
 
         // Get salt base64
@@ -100,27 +117,38 @@ pub const PasswordHasher = struct {
         // Get hash base64
         const hash_b64 = parts.next() orelse return error.InvalidHashFormat;
 
-        // Decode salt and hash from base64 (no padding required)
-        // The stored hashes use base64 without padding characters
+        // Reject trailing '$' segments
+        if (parts.next() != null) return error.InvalidHashFormat;
+
+        // Validate exact decoded lengths before decoding into fixed stack buffers
+        // to prevent stack buffer overflows or uninitialized trailing bytes.
         const decoder = std.base64.standard_no_pad.Decoder;
+        const decoded_salt_len = decoder.calcSizeForSlice(salt_b64) catch return error.InvalidHashFormat;
+        if (decoded_salt_len != salt_len) return error.InvalidHashFormat;
+
+        const decoded_hash_len = decoder.calcSizeForSlice(hash_b64) catch return error.InvalidHashFormat;
+        if (decoded_hash_len != hash_len) return error.InvalidHashFormat;
 
         var salt: [salt_len]u8 = undefined;
+        defer crypto.secureZero(u8, &salt);
         decoder.decode(&salt, salt_b64) catch return error.InvalidHashFormat;
 
         var expected_hash: [hash_len]u8 = undefined;
+        defer crypto.secureZero(u8, &expected_hash);
         decoder.decode(&expected_hash, hash_b64) catch return error.InvalidHashFormat;
 
         // Hash the provided password with the same salt and parsed parameters
         var computed_hash: [hash_len]u8 = undefined;
+        defer crypto.secureZero(u8, &computed_hash);
         try crypto.pwhash.argon2.kdf(
             self.allocator,
             &computed_hash,
             password,
             &salt,
             .{
-                .t = t,
-                .m = m,
-                .p = p,
+                .t = t_val,
+                .m = m_val,
+                .p = p_val,
             },
             .argon2id,
             io_compat.getIo(),
@@ -158,4 +186,46 @@ test "hash format" {
 
     // Should start with $argon2id$
     try testing.expect(std.mem.startsWith(u8, hash, "$argon2id$"));
+}
+
+test "verifyPassword rejects oversized, truncated, and malformed hashes" {
+    const testing = std.testing;
+    var hasher = PasswordHasher.init(testing.allocator);
+
+    // Oversized base64 salt (> 16 bytes) must fail cleanly without overflowing stack buffer
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=19$m=8,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    );
+    // Oversized base64 hash (> 32 bytes)
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    );
+    // Truncated salt (< 16 bytes) and truncated hash (< 32 bytes)
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=19$m=8,t=1,p=1$AAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    );
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAA"),
+    );
+    // Malformed version, params, out-of-bounds memory/parallelism, and trailing segments
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=16$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    );
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=19$m=8,t=1,p=bad$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    );
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=19$m=99999999,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    );
+    try testing.expectError(
+        error.InvalidHashFormat,
+        hasher.verifyPassword("pw", "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA$extra"),
+    );
 }
