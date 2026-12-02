@@ -58,6 +58,10 @@ export class QPDecoder {
   update(line: Uint8Array): void {
     let len = line.length
 
+    // RFC 2045 §6.7: strip trailing SP/HTAB before checking for a soft line break '='
+    while (len > 0 && (line[len - 1] === 0x20 || line[len - 1] === 0x09))
+      len--
+
     // a line ending in '=' is a soft line break, the newline is not part of the content
     const softBreak = len > 0 && line[len - 1] === CHR_EQUALS
     if (softBreak)

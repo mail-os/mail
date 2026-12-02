@@ -214,7 +214,7 @@ function handleAddress(tokens: Token[], depth: number): Address[] {
     // Only re-parse if the decoded text contains an angle-bracket address. Without this,
     // a bare encoded email is fabricated into an address out of attacker controlled input.
     if (/<[^<>]+@[^<>]+>/.test(decodedText)) {
-      const parsedSubAddresses = parseAddressList(decodedText, depth)
+      const parsedSubAddresses = parseAddressList(decodedText, depth + 1)
       if (parsedSubAddresses.length)
         return parsedSubAddresses
     }

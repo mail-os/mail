@@ -145,10 +145,15 @@ function splitEncodedWords(str: string): EncodedWordToken[] {
  * they are decoded. Base64 additionally needs the left chunk to end on a group boundary,
  * otherwise the concatenation shifts every byte that follows.
  */
+function normalizeWordCharset(charset: string): string {
+  const star = charset.indexOf('*')
+  return (star >= 0 ? charset.slice(0, star) : charset).toLowerCase()
+}
+
 function canJoinWords(left: WordToken, right: WordToken): boolean {
   const encoding = left.encoding.toUpperCase()
 
-  if (left.charset !== right.charset || encoding !== right.encoding.toUpperCase())
+  if (normalizeWordCharset(left.charset) !== normalizeWordCharset(right.charset) || encoding !== right.encoding.toUpperCase())
     return false
 
   if (encoding === 'B')
@@ -222,7 +227,9 @@ export function decodeWords(str: string | null | undefined): string {
  * Percent decodes an RFC 2231 parameter section using the charset it declares.
  */
 export function decodeURIComponentWithCharset(encodedStr: string, charset?: string | false): string {
+  const decoder = getDecoder(charset || 'utf-8')
   const writer = new ByteWriter(encodedStr.length)
+  let output = ''
 
   for (let i = 0; i < encodedStr.length; i++) {
     const code = encodedStr.charCodeAt(i)
@@ -237,13 +244,25 @@ export function decodeURIComponentWithCharset(encodedStr: string, charset?: stri
       }
     }
 
-    if (code > 126)
-      writer.write(textEncoder.encode(encodedStr.charAt(i)))
-    else
+    if (code > 126) {
+      if (writer.length > 0) {
+        output += decoder.decode(writer.bytes.subarray(0, writer.length))
+        writer.length = 0
+      }
+      const cp = encodedStr.codePointAt(i)!
+      output += String.fromCodePoint(cp)
+      if (cp > 0xFFFF)
+        i++
+    }
+    else {
       writer.writeByte(code)
+    }
   }
 
-  return getDecoder(charset || 'utf-8').decode(writer.bytes.subarray(0, writer.length))
+  if (writer.length > 0)
+    output += decoder.decode(writer.bytes.subarray(0, writer.length))
+
+  return output
 }
 
 export interface StructuredHeader {

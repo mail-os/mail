@@ -537,6 +537,7 @@ describe('decodeWords', () => {
   it('joins a character split across two words', () => {
     expect(decodeWords('=?utf-8?B?4pyT?= =?utf-8?B?4pyU?=')).toBe('✓✔')
     expect(decodeWords('=?utf-8?Q?=E2=9C?= =?utf-8?Q?=93?=')).toBe('✓')
+    expect(decodeWords('=?UTF-8?Q?=E2=9C?= =?utf-8?Q?=93?=')).toBe('✓')
   })
 
   it('keeps the text around a word', () => {
@@ -568,7 +569,27 @@ describe('decoders', () => {
     expect(text(decoder.finalize())).toBe('Hello \nworld!\n')
   })
 
+  it('handles quoted-printable soft line breaks with trailing whitespace', () => {
+    const decoder = new QPDecoder()
+    for (const line of ['Hello =   ', 'world'])
+      decoder.update(new TextEncoder().encode(line))
+
+    expect(text(decoder.finalize())).toBe('Hello world\n')
+  })
+
+  it('preserves astral unicode in RFC 2231 filenames', async () => {
+    const email = await parseEmail(crlf([
+      'Content-Type: text/plain; charset=utf-8',
+      'Content-Disposition: attachment; filename*=utf-8\'\'report-%F0%9F%93%84-📄.txt',
+      '',
+      'hello',
+    ]))
+
+    expect(email.attachments[0]?.filename).toBe('report-📄-📄.txt')
+  })
+
   it('turns html into readable text', () => {
+    expect(htmlToText('<p>One</p><HR><p>Two &amp; three</p>')).toContain('-------------')
     expect(htmlToText('<p>One</p><p>Two &amp; three</p>')).toContain('Two & three')
   })
 })

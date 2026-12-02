@@ -87,7 +87,7 @@ export function htmlToText(str: string): string {
 
     .replace(/<li\b[^>]*>[\n\u0001\s]*/gi, '* ')
 
-    .replace(/<hr\b[^>]*>/g, '\n-------------\n')
+    .replace(/<hr\b[^>]*>/gi, '\n-------------\n')
 
     .replace(/<[^>]*>/g, ' ')
 
