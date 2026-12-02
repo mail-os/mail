@@ -113,13 +113,14 @@ pub const Stream = struct {
             const end = @min(pos + max_chunk, data.len);
             var send_buf: [tls.output_buffer_len]u8 = undefined;
             const enc = try self.tls_conn.?.encrypt(data[pos..end], &send_buf);
+            if (enc.cleartext_pos == 0) return TlsError.Closed;
             var sent: usize = 0;
             while (sent < enc.ciphertext.len) {
                 const n = try self.conn.write(enc.ciphertext[sent..]);
                 if (n == 0) return TlsError.Closed;
                 sent += n;
             }
-            pos = end;
+            pos += enc.cleartext_pos;
         }
     }
 

@@ -136,6 +136,8 @@ pub const WebmailHttpConfig = struct {
     /// Add the Secure attribute to cookies (set false for local plain-HTTP dev).
     secure_cookies: bool = true,
     messages_per_page: usize = 50,
+    /// Max concurrent HTTP/HTTPS connections for public webmail.
+    max_connections: usize = 256,
     /// Max failed or pending logins per IP within login_rate_window_seconds.
     login_rate_max: u32 = 10,
     login_rate_window_seconds: u64 = 300,
@@ -249,15 +251,21 @@ pub const WebmailHttpServer = struct {
         };
         server.login_limiter.max_auth_attempts = config.login_rate_max;
         server.login_limiter.auth_window_seconds = @intCast(@min(config.login_rate_window_seconds, std.math.maxInt(i64)));
-        if (config.enable_tls and config.tls_cert_path != null and config.tls_key_path != null) {
+        errdefer {
+            server.login_limiter.deinit();
+            server.reset_limiter.deinit();
+        }
+        if (config.enable_tls) {
+            const cert_path = config.tls_cert_path orelse return error.InvalidWebmailConfiguration;
+            const key_path = config.tls_key_path orelse return error.InvalidWebmailConfiguration;
             server.cert_key_pair = tls.config.CertKeyPair.fromFilePathAbsolute(
                 allocator,
                 io_compat.getIo(),
-                config.tls_cert_path.?,
-                config.tls_key_path.?,
+                cert_path,
+                key_path,
             ) catch |err| {
                 logger.err("Failed to load TLS certificate for webmail: {}", .{err});
-                return server;
+                return err;
             };
             logger.info("Loaded TLS certificate for webmail", .{});
         }
@@ -325,7 +333,8 @@ pub const WebmailHttpServer = struct {
                 continue;
             };
 
-            if (is_private and self.active_connections.load(.monotonic) >= 4) {
+            const max_conns: usize = if (is_private) 4 else @max(self.config.max_connections, 1);
+            if (self.active_connections.load(.acquire) >= max_conns) {
                 connection.close();
                 continue;
             }
@@ -400,6 +409,8 @@ fn handleConnectionThread(ctx: ConnCtx) void {
     ctx.connection.setBlocking();
     const rcv_tv: std.posix.timeval = .{ .sec = if (ctx.server.config.provisioning != null) 5 else 120, .usec = 0 };
     std.posix.setsockopt(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+    const snd_tv: std.posix.timeval = .{ .sec = if (ctx.server.config.provisioning != null) 5 else 60, .usec = 0 };
+    std.posix.setsockopt(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
 
     var stream: webmail_tls.Stream = blk: {
         if (ctx.server.cert_key_pair) |*cert| {
@@ -429,22 +440,53 @@ const Request = struct {
     body: []const u8,
     /// Only a plaintext listener bound to loopback may trust gateway headers.
     trust_forwarded_headers: bool = false,
+    /// When public webmail runs on HTTPS, same-origin checks require https://.
+    require_https_origin: bool = false,
     holds_file_transfer: bool = false,
+
+    fn validHeaderName(key: []const u8) bool {
+        if (key.len == 0) return false;
+        for (key) |c| {
+            // RFC 9110 tchar subset: forbid whitespace and control chars before ':'.
+            if (c <= 0x20 or c >= 0x7f) return false;
+        }
+        return true;
+    }
 
     fn header(self: Request, name: []const u8) ?[]const u8 {
         var line_start: usize = 0;
         while (line_start < self.headers.len) {
             const nl = std.mem.indexOfScalarPos(u8, self.headers, line_start, '\n') orelse self.headers.len;
-            const line = std.mem.trim(u8, self.headers[line_start..nl], "\r ");
+            const line = std.mem.trimEnd(u8, self.headers[line_start..nl], "\r");
             if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
-                const key = std.mem.trim(u8, line[0..colon], " \t");
-                if (std.ascii.eqlIgnoreCase(key, name)) {
+                const key = line[0..colon];
+                if (validHeaderName(key) and std.ascii.eqlIgnoreCase(key, name)) {
                     return std.mem.trim(u8, line[colon + 1 ..], " \t");
                 }
             }
             line_start = nl + 1;
         }
         return null;
+    }
+
+    /// Return the last matching header value. For gateway-appended headers
+    /// (`X-Real-IP`, `X-Forwarded-Host`), reading the last value prevents a
+    /// client-supplied header from taking precedence over the proxy's value.
+    fn lastHeader(self: Request, name: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        var line_start: usize = 0;
+        while (line_start < self.headers.len) {
+            const nl = std.mem.indexOfScalarPos(u8, self.headers, line_start, '\n') orelse self.headers.len;
+            const line = std.mem.trimEnd(u8, self.headers[line_start..nl], "\r");
+            if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                const key = line[0..colon];
+                if (validHeaderName(key) and std.ascii.eqlIgnoreCase(key, name)) {
+                    found = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                }
+            }
+            line_start = nl + 1;
+        }
+        return found;
     }
 
     fn queryParam(self: Request, allocator: std.mem.Allocator, name: []const u8) ?[]const u8 {
@@ -515,7 +557,15 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
     const peer = conn.peerIp();
     const loopback_peer = std.mem.eql(u8, peer, "127.0.0.1") or std.mem.eql(u8, peer, "::1");
     const trusted = !server.config.enable_tls and loopback_bind and loopback_peer;
-    var request = Request{ .method = method, .path = path, .query = query, .headers = headers_block, .body = "", .trust_forwarded_headers = trusted };
+    var request = Request{
+        .method = method,
+        .path = path,
+        .query = query,
+        .headers = headers_block,
+        .body = "",
+        .trust_forwarded_headers = trusted,
+        .require_https_origin = publicHttps(server),
+    };
     if (request.header("Transfer-Encoding") != null) return error.MalformedRequest;
     var body_limit: usize = if (server.config.provisioning != null) 4096 else max_request_bytes;
     if (std.mem.eql(u8, path, "/webmail/api/combined/accounts")) body_limit = @min(body_limit, 8192);
@@ -545,7 +595,7 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
 
     // Body, per Content-Length.
     var body: []const u8 = "";
-    if (findContentLength(headers_block)) |clen| {
+    if (try findContentLength(headers_block)) |clen| {
         if (clen > body_limit) return error.RequestTooLarge;
         const have = buf.items.len - header_len;
         while (buf.items.len - header_len < clen) {
@@ -565,21 +615,29 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
     return request;
 }
 
-fn findContentLength(headers_block: []const u8) ?usize {
+fn findContentLength(headers_block: []const u8) error{MalformedRequest}!?usize {
+    var result: ?usize = null;
     var line_start: usize = 0;
     while (line_start < headers_block.len) {
         const nl = std.mem.indexOfScalarPos(u8, headers_block, line_start, '\n') orelse headers_block.len;
-        const line = std.mem.trim(u8, headers_block[line_start..nl], "\r ");
-        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
-            const key = std.mem.trim(u8, line[0..colon], " \t");
-            if (std.ascii.eqlIgnoreCase(key, "Content-Length")) {
-                const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-                return std.fmt.parseInt(usize, val, 10) catch null;
+        const line = std.mem.trimEnd(u8, headers_block[line_start..nl], "\r");
+        if (line.len > 0) {
+            if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                const raw_key = line[0..colon];
+                const trimmed_key = std.mem.trim(u8, raw_key, " \t");
+                if (std.ascii.eqlIgnoreCase(trimmed_key, "Content-Length")) {
+                    // Reject whitespace before ':' (RFC 9112 §5.1) and duplicate Content-Length headers.
+                    if (raw_key.len != trimmed_key.len or result != null) return error.MalformedRequest;
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (val.len == 0) return error.MalformedRequest;
+                    for (val) |c| if (!std.ascii.isDigit(c)) return error.MalformedRequest;
+                    result = std.fmt.parseInt(usize, val, 10) catch return error.MalformedRequest;
+                }
             }
         }
         line_start = nl + 1;
     }
-    return null;
+    return result;
 }
 
 // ── Routing ──────────────────────────────────────────────────────────────────
@@ -603,6 +661,7 @@ fn handleConnection(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena
     const peer = conn.peerIp();
     const loopback_peer = std.mem.eql(u8, peer, "127.0.0.1") or std.mem.eql(u8, peer, "::1");
     req.trust_forwarded_headers = !server.config.enable_tls and loopback_bind and loopback_peer;
+    req.require_https_origin = publicHttps(server);
     if (server.config.provisioning) |provision| {
         return handleProvisioning(server, conn, arena, req, provision);
     }
@@ -1331,20 +1390,45 @@ fn handleMfaSettings(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a: s
     try sendJson(conn, a, 200, response, null);
 }
 
+const LoginPayload = struct {
+    username: ?[]const u8 = null,
+    password: ?[]const u8 = null,
+    factor: ?[]const u8 = null,
+    newPassword: ?[]const u8 = null,
+};
+
+fn isSafeLoginUsername(username: []const u8) bool {
+    if (username.len == 0 or username.len > 320) return false;
+    for (username) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
 fn handleLogin(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std.mem.Allocator, req: Request) !void {
     if (!isSameOrigin(req)) return sendError(conn, arena, 403, "forbidden", "Cross-origin request rejected");
-    const ip = if (req.trust_forwarded_headers) req.header("X-Real-IP") orelse conn.peerIp() else conn.peerIp();
+    const ip = clientIp(req, conn);
 
-    const username = (try jsonStringFieldAlloc(arena, req.body, "username")) orelse {
+    const payload = std.json.parseFromSliceLeaky(LoginPayload, arena, req.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return sendError(conn, arena, 400, "bad_request", "Invalid login payload");
+
+    const username_raw = payload.username orelse {
         return sendError(conn, arena, 400, "bad_request", "Missing username");
     };
-    const password = (try jsonStringFieldAlloc(arena, req.body, "password")) orelse {
+    const username = std.mem.trim(u8, username_raw, " \t");
+    if (!isSafeLoginUsername(username)) {
+        return sendError(conn, arena, 400, "bad_request", "Invalid username");
+    }
+    const password = payload.password orelse {
         return sendError(conn, arena, 400, "bad_request", "Missing password");
     };
 
     defer std.crypto.secureZero(u8, @constCast(password));
-    const factor = try jsonStringFieldAlloc(arena, req.body, "factor");
-    const next = try jsonStringFieldAlloc(arena, req.body, "newPassword");
+    const factor = payload.factor;
+    const next = payload.newPassword;
+    defer if (next) |new_password| std.crypto.secureZero(u8, @constCast(new_password));
     if (factor != null and !publicHttps(server)) return mfaError(conn, arena, error.MfaUnavailable);
     if (next != null and !publicHttps(server)) return sendError(conn, arena, 403, "https_required", "Use HTTPS to set your password");
 
@@ -1353,7 +1437,6 @@ fn handleLogin(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std
     const attempt = (server.login_limiter.beginAuthAttempt(ip) catch null) orelse
         return sendError(conn, arena, 429, "rate_limited", "Too many login attempts; try again later");
     if (next) |new_password| {
-        defer std.crypto.secureZero(u8, @constCast(new_password));
         if (new_password.len < 12 or new_password.len > 1024 or std.mem.eql(u8, password, new_password))
             return sendError(conn, arena, 400, "invalid_new_password", "Choose a different password between 12 and 1024 characters");
         const changed = server.auth.replaceInitialPassword(ip, username, password, new_password) catch |err| {
@@ -1424,48 +1507,89 @@ fn handleLogout(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: st
         }
     }
     const clear = try server.sessions.buildClearCookie();
+    defer server.allocator.free(clear);
     try sendJson(conn, arena, 200, "{\"ok\":true}", clear);
 }
 
-/// Same-origin check for state-changing requests. If neither Origin nor Referer
-/// is present (e.g. a non-browser client), allow. If present, the authority must
-/// match the Host header. Conservative: an Origin/Referer we can't parse fails.
+fn parseOriginAuthority(url: []const u8, require_https: bool, allow_path: bool) ?[]const u8 {
+    const sep = std.mem.indexOf(u8, url, "://") orelse return null;
+    const scheme = url[0..sep];
+    if (require_https) {
+        if (!std.ascii.eqlIgnoreCase(scheme, "https")) return null;
+    } else {
+        if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return null;
+    }
+    var rest = url[sep + 3 ..];
+    if (allow_path) {
+        if (std.mem.indexOfAny(u8, rest, "/?#")) |i| rest = rest[0..i];
+    } else {
+        if (std.mem.indexOfAny(u8, rest, "/?#") != null) return null;
+    }
+    if (rest.len == 0) return null;
+    // Reject userinfo (`user@host`) and whitespace/control chars in authority.
+    for (rest) |c| {
+        if (c == '@' or c <= 0x20 or c >= 0x7f) return null;
+    }
+    return rest;
+}
+
+/// Same-origin check for state-changing requests.
+/// Enforces Sec-Fetch-Site when sent by browsers, and validates explicit
+/// scheme + authority on Origin/Referer against the request host (requiring
+/// https:// whenever publicHttps is active). If neither Origin nor Referer is
+/// present (e.g. a non-browser client), allows unless Sec-Fetch-Site says cross-site.
 fn isSameOrigin(req: Request) bool {
+    if (req.header("Sec-Fetch-Site")) |sfs| {
+        if (!std.ascii.eqlIgnoreCase(sfs, "same-origin") and !std.ascii.eqlIgnoreCase(sfs, "none")) {
+            return false;
+        }
+    }
     // A gateway rewrites Host to its upstream. Compare the original authority
     // only when the listener and connection are both trusted loopback peers.
-    const host = (if (req.trust_forwarded_headers) req.header("X-Forwarded-Host") orelse req.header("Host") else req.header("Host")) orelse return false;
+    const host = requestHost(req) orelse return false;
     if (req.header("Origin")) |origin| {
-        return std.mem.eql(u8, authorityOf(origin), host);
+        const auth = parseOriginAuthority(origin, req.require_https_origin, false) orelse return false;
+        return std.ascii.eqlIgnoreCase(auth, host);
     }
     if (req.header("Referer")) |referer| {
-        return std.mem.eql(u8, authorityOf(referer), host);
+        const auth = parseOriginAuthority(referer, req.require_https_origin, true) orelse return false;
+        return std.ascii.eqlIgnoreCase(auth, host);
     }
     return true; // neither header present
 }
 
 /// Strip scheme and path from a URL, leaving host[:port]. "http://a:8/x" -> "a:8".
 fn authorityOf(url: []const u8) []const u8 {
-    var rest = url;
-    if (std.mem.indexOf(u8, rest, "://")) |i| rest = rest[i + 3 ..];
-    if (std.mem.indexOfScalar(u8, rest, '/')) |i| rest = rest[0..i];
-    return rest;
+    return parseOriginAuthority(url, false, true) orelse "";
 }
+
+const PasswordChangePayload = struct {
+    currentPassword: ?[]const u8 = null,
+    newPassword: ?[]const u8 = null,
+};
 
 /// Change the shared IMAP/SMTP/webmail password, then revoke browser sessions.
 fn handlePasswordChange(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std.mem.Allocator, req: Request) !void {
     if (!isSameOrigin(req)) return sendError(conn, arena, 403, "forbidden", "Cross-origin request rejected");
     var sess = (try requireSession(server, conn, arena, req)) orelse return;
     defer sess.deinit(server.allocator);
-    const current = (try jsonStringFieldAlloc(arena, req.body, "currentPassword")) orelse return sendError(conn, arena, 400, "bad_request", "Missing current password");
-    const next = (try jsonStringFieldAlloc(arena, req.body, "newPassword")) orelse return sendError(conn, arena, 400, "bad_request", "Missing new password");
+    const payload = std.json.parseFromSliceLeaky(PasswordChangePayload, arena, req.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return sendError(conn, arena, 400, "bad_request", "Invalid password change payload");
+    const current = payload.currentPassword orelse return sendError(conn, arena, 400, "bad_request", "Missing current password");
+    defer std.crypto.secureZero(u8, @constCast(current));
+    const next = payload.newPassword orelse return sendError(conn, arena, 400, "bad_request", "Missing new password");
+    defer std.crypto.secureZero(u8, @constCast(next));
     if (next.len < 12 or next.len > 1024) return sendError(conn, arena, 400, "bad_request", "Use a password between 12 and 1024 characters");
     const key = try std.fmt.allocPrint(arena, "password:{s}", .{sess.username});
     if (!try server.login_limiter.checkAndIncrementUser(key)) return sendError(conn, arena, 429, "rate_limited", "Too many attempts. Please wait five minutes");
     if (!try server.auth.verifyCredentials(sess.username, current)) return sendError(conn, arena, 400, "invalid_credentials", "Current password is incorrect");
     try server.auth.changePassword(sess.username, next);
-    const ip = if (req.trust_forwarded_headers) req.header("X-Real-IP") orelse conn.peerIp() else conn.peerIp();
+    const ip = clientIp(req, conn);
     logger.info("Webmail password changed for {s} from {s}", .{ sess.username, ip });
     const clear = try server.sessions.buildClearCookie();
+    defer server.allocator.free(clear);
     try sendJson(conn, arena, 200, "{\"ok\":true}", clear);
 }
 
@@ -1496,12 +1620,23 @@ fn handleMe(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std.me
 // ── Password reset and recovery address ─────────────────────────────────────
 
 fn clientIp(req: Request, conn: *webmail_tls.Stream) []const u8 {
-    return if (req.trust_forwarded_headers) req.header("X-Real-IP") orelse conn.peerIp() else conn.peerIp();
+    return if (req.trust_forwarded_headers) req.lastHeader("X-Real-IP") orelse conn.peerIp() else conn.peerIp();
 }
 
 /// The authority the browser used, as isSameOrigin reads it.
 fn requestHost(req: Request) ?[]const u8 {
-    return if (req.trust_forwarded_headers) req.header("X-Forwarded-Host") orelse req.header("Host") else req.header("Host");
+    if (req.trust_forwarded_headers) {
+        if (req.lastHeader("X-Forwarded-Host")) |fwd| {
+            // If a reverse proxy appended to an existing comma-separated chain,
+            // take the last (nearest-proxy) entry.
+            if (std.mem.lastIndexOfScalar(u8, fwd, ',')) |comma| {
+                const last = std.mem.trim(u8, fwd[comma + 1 ..], " \t");
+                if (last.len > 0) return last;
+            }
+            if (fwd.len > 0) return fwd;
+        }
+    }
+    return req.header("Host");
 }
 
 /// Links point at https whenever the browser is on https: direct TLS here, or
@@ -1582,7 +1717,11 @@ fn handleForgot(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: st
         logger.warn("Webmail password reset requests rate-limited for {s}", .{ip});
         return sendError(conn, arena, 429, "rate_limited", "Too many requests. Please wait a few minutes.");
     }
-    const raw = (try jsonStringFieldAlloc(arena, req.body, "address")) orelse return sendError(conn, arena, 400, "bad_request", "Enter your mailbox address");
+    const payload = std.json.parseFromSliceLeaky(struct { address: ?[]const u8 = null }, arena, req.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return sendError(conn, arena, 400, "bad_request", "Enter your mailbox address");
+    const raw = payload.address orelse return sendError(conn, arena, 400, "bad_request", "Enter your mailbox address");
     const address = std.mem.trim(u8, raw, " \t\r\n");
     if (address.len == 0 or address.len > 320) return sendError(conn, arena, 400, "bad_request", "Enter your mailbox address");
     for (address) |c| if (c <= 0x20 or c == 0x7f) return sendError(conn, arena, 400, "bad_request", "Enter your mailbox address");
@@ -1637,7 +1776,11 @@ const invalid_token_message = "This reset link is invalid, already used or expir
 fn handleResetVerify(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std.mem.Allocator, req: Request) !void {
     if (!isSameOrigin(req)) return sendError(conn, arena, 403, "forbidden", "Cross-origin request rejected");
     if (!try resetTokenAllowed(server, arena, req, conn)) return sendError(conn, arena, 429, "rate_limited", "Too many attempts. Please wait a few minutes.");
-    const token = (try jsonStringFieldAlloc(arena, req.body, "token")) orelse return sendError(conn, arena, 400, "invalid_token", invalid_token_message);
+    const payload = std.json.parseFromSliceLeaky(struct { token: ?[]const u8 = null }, arena, req.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return sendError(conn, arena, 400, "invalid_token", invalid_token_message);
+    const token = payload.token orelse return sendError(conn, arena, 400, "invalid_token", invalid_token_message);
     const account = (recovery.lookup(arena, server.db, token, time_compat.timestamp()) catch {
         return sendError(conn, arena, 500, "server_error", "Could not check this link");
     }) orelse return sendError(conn, arena, 400, "invalid_token", invalid_token_message);
@@ -1655,8 +1798,16 @@ fn handleResetVerify(server: *WebmailHttpServer, conn: *webmail_tls.Stream, aren
 fn handleResetComplete(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std.mem.Allocator, req: Request) !void {
     if (!isSameOrigin(req)) return sendError(conn, arena, 403, "forbidden", "Cross-origin request rejected");
     if (!try resetTokenAllowed(server, arena, req, conn)) return sendError(conn, arena, 429, "rate_limited", "Too many attempts. Please wait a few minutes.");
-    const token = (try jsonStringFieldAlloc(arena, req.body, "token")) orelse return sendError(conn, arena, 400, "invalid_token", invalid_token_message);
-    const password = (try jsonStringFieldAlloc(arena, req.body, "password")) orelse return sendError(conn, arena, 400, "bad_request", "Missing new password");
+    const payload = std.json.parseFromSliceLeaky(struct {
+        token: ?[]const u8 = null,
+        password: ?[]const u8 = null,
+    }, arena, req.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return sendError(conn, arena, 400, "bad_request", "Invalid reset payload");
+    const token = payload.token orelse return sendError(conn, arena, 400, "invalid_token", invalid_token_message);
+    const password = payload.password orelse return sendError(conn, arena, 400, "bad_request", "Missing new password");
+    defer std.crypto.secureZero(u8, @constCast(password));
     if (password.len < recovery.min_password_len or password.len > recovery.max_password_len)
         return sendError(conn, arena, 400, "bad_request", "Use a password between 12 and 1024 characters");
     const done = (recovery.complete(arena, server.db, server.auth, token, password, time_compat.timestamp()) catch |err| {
@@ -1681,7 +1832,9 @@ fn handleResetComplete(server: *WebmailHttpServer, conn: *webmail_tls.Stream, ar
     try w.writeAll("{\"ok\":true,\"account\":");
     try writeJsonString(w, done.username);
     try w.writeAll("}");
-    try sendJson(conn, arena, 200, body.items, try server.sessions.buildClearCookie());
+    const clear = try server.sessions.buildClearCookie();
+    defer server.allocator.free(clear);
+    try sendJson(conn, arena, 200, body.items, clear);
 }
 
 fn writeRecovery(w: anytype, current: ?recovery.Recovery) !void {
@@ -2958,7 +3111,11 @@ fn handleUploadDelete(server: *WebmailHttpServer, conn: *webmail_tls.Stream, are
 fn handleDraftGet(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std.mem.Allocator, req: Request) !void {
     var sess = (try requireSession(server, conn, arena, req)) orelse return;
     defer sess.deinit(server.allocator);
-    const uid = @as(i64, @intCast(parseUintParam(req, arena, "uid", 0)));
+    const uid: i64 = if (req.queryParam(arena, "uid")) |raw| blk: {
+        const parsed_uid = std.fmt.parseInt(i64, raw, 10) catch return sendError(conn, arena, 400, "bad_request", "Invalid draft uid");
+        if (parsed_uid < 0) return sendError(conn, arena, 400, "bad_request", "Invalid draft uid");
+        break :blk parsed_uid;
+    } else 0;
     const row = server.service.loadDraft(arena, sess.username, req.queryParam(arena, "folder") orelse "Drafts", uid) catch |err| return mapServiceError(conn, arena, err);
     const parsed = try std.json.parseFromSlice(service_mod.Draft, arena, row.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
@@ -5710,6 +5867,57 @@ test "CSRF uses gateway authority only on trusted loopback requests" {
     try t.expect(isSameOrigin(req));
     req.headers = "Host: localhost:8099\r\nX-Forwarded-Host: mail.stacksjs.com\r\nOrigin: https://example.invalid\r\n";
     try t.expect(!isSameOrigin(req));
+    // HTTPS enforcement blocks http:// scheme downgrade even for matching host.
+    const downgrade = Request{
+        .method = "POST",
+        .path = "/webmail/api/compose",
+        .query = "",
+        .headers = "Host: mail.stacksjs.com\r\nOrigin: http://mail.stacksjs.com\r\n",
+        .body = "",
+        .require_https_origin = true,
+    };
+    try t.expect(!isSameOrigin(downgrade));
+    // Sec-Fetch-Site: cross-site is rejected even without Origin/Referer.
+    const cross_sfs = Request{
+        .method = "POST",
+        .path = "/webmail/api/compose",
+        .query = "",
+        .headers = "Host: mail.stacksjs.com\r\nSec-Fetch-Site: cross-site\r\n",
+        .body = "",
+    };
+    try t.expect(!isSameOrigin(cross_sfs));
+    // Origin: null, userinfo confusion, and duplicate X-Forwarded-Host spoofing are rejected.
+    const null_origin = Request{ .method = "POST", .path = "/x", .query = "", .headers = "Host: h\r\nOrigin: null\r\n", .body = "" };
+    try t.expect(!isSameOrigin(null_origin));
+    const userinfo = Request{ .method = "POST", .path = "/x", .query = "", .headers = "Host: h\r\nOrigin: https://evil@h\r\n", .body = "" };
+    try t.expect(!isSameOrigin(userinfo));
+    const dup_fwd = Request{
+        .method = "POST",
+        .path = "/x",
+        .query = "",
+        .headers = "Host: localhost:8099\r\nX-Forwarded-Host: evil.example\r\nX-Forwarded-Host: mail.stacksjs.com\r\nOrigin: https://evil.example\r\n",
+        .body = "",
+        .trust_forwarded_headers = true,
+    };
+    try t.expect(!isSameOrigin(dup_fwd));
+}
+
+test "findContentLength rejects duplicate, malformed, and whitespace-before-colon headers" {
+    const t = std.testing;
+    try t.expectEqual(@as(?usize, 42), try findContentLength("Host: x\r\nContent-Length: 42\r\n"));
+    try t.expectEqual(@as(?usize, null), try findContentLength("Host: x\r\n"));
+    try t.expectError(error.MalformedRequest, findContentLength("Content-Length: 5\r\nContent-Length: 5\r\n"));
+    try t.expectError(error.MalformedRequest, findContentLength("Content-Length: abc\r\n"));
+    try t.expectError(error.MalformedRequest, findContentLength("Content-Length : 5\r\n"));
+}
+
+test "WebmailHttpServer.init fails closed when TLS is enabled without cert/key" {
+    const a = std.testing.allocator;
+    var db = try database.Database.init(a, ":memory:");
+    defer db.deinit();
+    var backend = auth_mod.AuthBackend.init(a, &db);
+    defer backend.deinit();
+    try std.testing.expectError(error.InvalidWebmailConfiguration, WebmailHttpServer.init(a, .{ .enable_tls = true }, &db, &backend));
 }
 
 test "writeJsonString escapes control chars and quotes" {

@@ -268,7 +268,8 @@ pub fn buildMime(allocator: std.mem.Allocator, msg: Message, ts: i64, msgid: []c
         var offset: usize = 0;
         while (offset < msg.subject.len) {
             var end = @min(offset + 42, msg.subject.len);
-            while (end < msg.subject.len and (msg.subject[end] & 0xc0) == 0x80) end -= 1;
+            while (end > offset and end < msg.subject.len and (msg.subject[end] & 0xc0) == 0x80) end -= 1;
+            if (end == offset) end = @min(offset + 42, msg.subject.len);
             const chunk = msg.subject[offset..end];
             const encoded = try allocator.alloc(u8, enc.calcSize(chunk.len));
             _ = enc.encode(encoded, chunk);
@@ -678,4 +679,20 @@ test "compose deduplicates envelope recipients and reports partial delivery" {
     const sent_files = try fs_compat.listEmlFiles(a, sent);
     const private_copy = try fs_compat.readFileAlloc(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ sent, sent_files[0] }));
     try t.expect(std.mem.indexOf(u8, private_copy, "\r\nBcc:") != null);
+}
+
+test "buildMime folds malformed UTF-8 continuation bytes without hanging or underflowing" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad_subject: [64]u8 = @splat(0x80);
+    const msg = Message{
+        .from = "alice@a.test",
+        .to = &.{"bob@b.test"},
+        .subject = &bad_subject,
+        .text_body = "hi",
+    };
+    const raw = try buildMime(a, msg, 1, "<m@a.test>");
+    try t.expect(std.mem.indexOf(u8, raw, "Subject: =?UTF-8?B?") != null);
 }

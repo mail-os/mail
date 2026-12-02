@@ -168,9 +168,12 @@ pub fn isValidFolderName(name: []const u8) bool {
         const ok = std.ascii.isAlphanumeric(c) or c == ' ' or c == '_' or c == '-';
         if (!ok) return false;
     }
-    // Reject anything that could traverse or reference hidden/special dirs.
+    // Reject anything that could traverse or reference hidden/special/Maildir dirs.
     if (std.mem.indexOf(u8, name, "..") != null) return false;
     if (name[0] == '.') return false;
+    if (std.ascii.eqlIgnoreCase(name, "new") or
+        std.ascii.eqlIgnoreCase(name, "cur") or
+        std.ascii.eqlIgnoreCase(name, "tmp")) return false;
     return true;
 }
 
@@ -1692,6 +1695,11 @@ test "isValidFolderName accepts standard and simple, rejects traversal" {
     try t.expect(!isValidFolderName(".hidden"));
     try t.expect(!isValidFolderName("a/b"));
     try t.expect(!isValidFolderName(""));
+    try t.expect(!isValidFolderName("new"));
+    try t.expect(!isValidFolderName("cur"));
+    try t.expect(!isValidFolderName("tmp"));
+    try t.expect(!isValidFolderName("NEW"));
+    try t.expect(!isValidFolderName("Cur"));
 }
 
 test "parseHeaders extracts and unfolds" {
