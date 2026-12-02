@@ -158,9 +158,10 @@ pub fn indexRawMessage(allocator: std.mem.Allocator, username: []const u8, mailb
 
     const base = baseName(filename);
 
+    const HeaderBodySplit = struct { hdr_end: usize, body_start: usize };
     const crlf = std.mem.indexOf(u8, content, "\r\n\r\n");
     const lf = std.mem.indexOf(u8, content, "\n\n");
-    const split = if (crlf) |c|
+    const split: HeaderBodySplit = if (crlf) |c|
         (if (lf) |l| (if (l < c) .{ .hdr_end = l, .body_start = l + 2 } else .{ .hdr_end = c, .body_start = c + 4 }) else .{ .hdr_end = c, .body_start = c + 4 })
     else if (lf) |l|
         .{ .hdr_end = l, .body_start = l + 2 }
