@@ -225,6 +225,9 @@ fn getFolder(ctx: *Context, soap: []const u8) !Response {
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(ctx.allocator);
     const a = ctx.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
 
     try buf.appendSlice(a, "<m:GetFolderResponse><m:ResponseMessages>");
     var count: usize = 0;
@@ -236,9 +239,11 @@ fn getFolder(ctx: *Context, soap: []const u8) !Response {
         const vend = std.mem.indexOfScalarPos(u8, soap, vstart, '"') orelse break;
         const id = soap[vstart..vend];
         const info = distFolderInfo(id);
+        const safe_id = xmlEscape(aa, id);
+        const safe_name = xmlEscape(aa, info.name);
         try buf.print(a,
             \\<m:GetFolderResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Folders><t:{s}><t:FolderId Id="{s}" ChangeKey="ck0"/><t:DisplayName>{s}</t:DisplayName><t:TotalCount>0</t:TotalCount><t:ChildFolderCount>0</t:ChildFolderCount><t:UnreadCount>0</t:UnreadCount></t:{s}></m:Folders></m:GetFolderResponseMessage>
-        , .{ info.tag, id, info.name, info.tag });
+        , .{ info.tag, safe_id, safe_name, info.tag });
         count += 1;
         idx = vend + 1;
     }
@@ -630,7 +635,7 @@ fn writeContactEl(buf: *std.ArrayList(u8), aa: std.mem.Allocator, a: std.mem.All
 fn appendCalendarItem(buf: *std.ArrayList(u8), aa: std.mem.Allocator, ctx: *Context, full_id: []const u8, rest: []const u8) !void {
     const store = ctx.store orelse return error.NotFound;
     const ev_id = std.fmt.parseInt(u64, rest, 10) catch return error.BadId;
-    const ev = store.getEvent(ev_id) orelse return error.NotFound;
+    const ev = (store.snapshotOwnedEvent(aa, ctx.username, ev_id) catch return error.NotFound) orelse return error.NotFound;
     const a = ctx.allocator;
     try buf.appendSlice(a, "<m:GetItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Items>");
     try writeCalendarItemEl(buf, aa, a, full_id, ev);
@@ -641,12 +646,10 @@ fn appendCalendarItem(buf: *std.ArrayList(u8), aa: std.mem.Allocator, ctx: *Cont
 fn appendContactItem(buf: *std.ArrayList(u8), aa: std.mem.Allocator, ctx: *Context, full_id: []const u8, rest: []const u8) !void {
     const store = ctx.store orelse return error.NotFound;
     const c_id = std.fmt.parseInt(u64, rest, 10) catch return error.BadId;
-    const c = store.getContact(c_id) orelse return error.NotFound;
+    const snap = (store.snapshotOwnedContact(aa, ctx.username, c_id) catch return error.NotFound) orelse return error.NotFound;
     const a = ctx.allocator;
-    const emails = store.getContactEmails(c.id);
-    const phones = store.getContactPhones(c.id);
     try buf.appendSlice(a, "<m:GetItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:Items>");
-    try writeContactEl(buf, aa, a, full_id, c, emails, phones);
+    try writeContactEl(buf, aa, a, full_id, snap.contact, snap.emails, snap.phones);
     try buf.appendSlice(a, "</m:Items></m:GetItemResponseMessage>");
 }
 
@@ -1667,16 +1670,21 @@ fn createItemOk(ctx: *Context, item_tag: []const u8, full_id: []const u8) !Respo
 /// CreateItem carrying a <t:CalendarItem> → store.createEvent.
 fn createCalendarItem(ctx: *Context, el: []const u8) !Response {
     const store = ctx.store orelse return createItemError(ctx);
-    const sa = store.allocator;
     const cal_id = resolveCalendarId(ctx) orelse return createItemError(ctx);
 
-    const subject = xmlUnescape(sa, elementText(el, "Subject") orelse "(no title)") catch return createItemError(ctx);
-    const body = xmlUnescape(sa, elementText(el, "Body") orelse "") catch "";
-    const location = xmlUnescape(sa, elementText(el, "Location") orelse "") catch "";
+    // CalDavStore.createEvent dupes every string internally, so allocate request
+    // scratch strings on a request-local arena to avoid permanent leaks.
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const subject = xmlUnescape(aa, elementText(el, "Subject") orelse "(no title)") catch return createItemError(ctx);
+    const body = xmlUnescape(aa, elementText(el, "Body") orelse "") catch "";
+    const location = xmlUnescape(aa, elementText(el, "Location") orelse "") catch "";
     const start = parseEwsDate(elementText(el, "Start") orelse "");
     const end_t = parseEwsDate(elementText(el, "End") orelse "");
     const all_day = std.mem.eql(u8, elementText(el, "IsAllDayEvent") orelse "false", "true");
-    const uid = std.fmt.allocPrint(sa, "ews-{d}-{d}@{s}", .{ time_compat.timestamp(), send_seq.fetchAdd(1, .monotonic), ctx.hostname }) catch return createItemError(ctx);
+    const uid = std.fmt.allocPrint(aa, "ews-{d}-{d}@{s}", .{ time_compat.timestamp(), send_seq.fetchAdd(1, .monotonic), ctx.hostname }) catch return createItemError(ctx);
 
     const ev_id = store.createEvent(cal_id, .{
         .uid = uid,
@@ -1690,25 +1698,22 @@ fn createCalendarItem(ctx: *Context, el: []const u8) !Response {
 
     logger.info("EWS CreateItem CalendarItem: id={d} cal={d} subj_len={d} start={d} end={d}", .{ ev_id, cal_id, subject.len, start, end_t });
 
-    const full_id = std.fmt.allocPrint(ctx.allocator, "calendar:{d}", .{ev_id}) catch return createItemError(ctx);
-    defer ctx.allocator.free(full_id);
+    const full_id = std.fmt.allocPrint(aa, "calendar:{d}", .{ev_id}) catch return createItemError(ctx);
     return createItemOk(ctx, "CalendarItem", full_id);
 }
 
 /// CreateItem carrying a <t:Contact> → store.createContact (+ emails/phones).
 fn createContactItem(ctx: *Context, el: []const u8) !Response {
     const store = ctx.store orelse return createItemError(ctx);
-    const sa = store.allocator;
     const ab_id = resolveAddressBookId(ctx) orelse return createItemError(ctx);
 
-    // Request-scoped scratch for the entry lists; the strings themselves live on
-    // `sa` so they outlive this request inside the store.
+    // CalDavStore.createContact dupes all fields and relations internally.
     var arena = std.heap.ArenaAllocator.init(ctx.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
 
     const display = elementText(el, "DisplayName") orelse elementText(el, "FileAs") orelse "Unnamed";
-    const full_name = xmlUnescape(sa, display) catch return createItemError(ctx);
+    const full_name = xmlUnescape(aa, display) catch return createItemError(ctx);
 
     var emails = std.ArrayList(caldav_store.CalDavStore.EmailData).empty;
     var phones = std.ArrayList(caldav_store.CalDavStore.PhoneData).empty;
@@ -1717,7 +1722,7 @@ fn createContactItem(ctx: *Context, el: []const u8) !Response {
         collectEntries(eb, &entries, aa) catch {};
         for (entries.items) |en| {
             if (en.value.len == 0) continue;
-            const dup = xmlUnescape(sa, en.value) catch continue;
+            const dup = xmlUnescape(aa, en.value) catch continue;
             emails.append(aa, .{ .email = dup, .email_type = .other, .is_primary = emails.items.len == 0 }) catch {};
         }
     }
@@ -1726,28 +1731,27 @@ fn createContactItem(ctx: *Context, el: []const u8) !Response {
         collectEntries(pb, &entries, aa) catch {};
         for (entries.items) |en| {
             if (en.value.len == 0) continue;
-            const dup = xmlUnescape(sa, en.value) catch continue;
+            const dup = xmlUnescape(aa, en.value) catch continue;
             phones.append(aa, .{ .number = dup, .phone_type = phoneTypeFromKey(en.key), .is_primary = phones.items.len == 0 }) catch {};
         }
     }
 
-    const uid = std.fmt.allocPrint(sa, "ews-{d}-{d}@{s}", .{ time_compat.timestamp(), send_seq.fetchAdd(1, .monotonic), ctx.hostname }) catch return createItemError(ctx);
+    const uid = std.fmt.allocPrint(aa, "ews-{d}-{d}@{s}", .{ time_compat.timestamp(), send_seq.fetchAdd(1, .monotonic), ctx.hostname }) catch return createItemError(ctx);
     const c_id = store.createContact(ab_id, .{
         .uid = uid,
         .full_name = full_name,
-        .given_name = dupOpt(sa, el, "GivenName"),
-        .family_name = dupOpt(sa, el, "Surname"),
-        .nickname = dupOpt(sa, el, "Nickname"),
-        .organization = dupOpt(sa, el, "CompanyName"),
-        .title = dupOpt(sa, el, "JobTitle"),
+        .given_name = dupOpt(aa, el, "GivenName"),
+        .family_name = dupOpt(aa, el, "Surname"),
+        .nickname = dupOpt(aa, el, "Nickname"),
+        .organization = dupOpt(aa, el, "CompanyName"),
+        .title = dupOpt(aa, el, "JobTitle"),
         .emails = emails.items,
         .phones = phones.items,
     }) catch return createItemError(ctx);
 
     logger.info("EWS CreateItem Contact: id={d} ab={d} name_len={d} emails={d} phones={d}", .{ c_id, ab_id, full_name.len, emails.items.len, phones.items.len });
 
-    const full_id = std.fmt.allocPrint(ctx.allocator, "contacts:{d}", .{c_id}) catch return createItemError(ctx);
-    defer ctx.allocator.free(full_id);
+    const full_id = std.fmt.allocPrint(aa, "contacts:{d}", .{c_id}) catch return createItemError(ctx);
     return createItemOk(ctx, "Contact", full_id);
 }
 
@@ -1776,14 +1780,12 @@ fn deleteOne(ctx: *Context, a: std.mem.Allocator, id: []const u8) bool {
         .calendar => {
             const store = ctx.store orelse return false;
             const ev_id = std.fmt.parseInt(u64, rest, 10) catch return false;
-            store.deleteEvent(ev_id) catch return false;
-            return true;
+            return store.deleteEventForUser(ctx.username, ev_id) catch false;
         },
         .contacts => {
             const store = ctx.store orelse return false;
             const c_id = std.fmt.parseInt(u64, rest, 10) catch return false;
-            store.deleteContact(c_id) catch return false;
-            return true;
+            return store.deleteContactForUser(ctx.username, c_id) catch false;
         },
         .mail => {
             const mailbox = folder.mailbox orelse return false;
@@ -1996,7 +1998,9 @@ fn findItem(ctx: *Context, soap: []const u8) !Response {
                         for (cts) |c| {
                             const fid = std.fmt.allocPrint(aa, "contacts:{d}", .{c.id}) catch continue;
                             const emails = store.getContactEmails(c.id);
+                            defer store.allocator.free(emails);
                             const phones = store.getContactPhones(c.id);
+                            defer store.allocator.free(phones);
                             writeContactEl(&items, aa, aa, fid, c, emails, phones) catch continue;
                             count += 1;
                         }

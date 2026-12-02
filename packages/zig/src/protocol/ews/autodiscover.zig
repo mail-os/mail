@@ -22,7 +22,10 @@ pub fn protocolParam(path: []const u8) []const u8 {
 /// Build the Autodiscover v2 JSON body. `url` is the absolute endpoint URL for
 /// the requested protocol (the EWS .asmx for Protocol=EWS).
 pub fn buildJson(allocator: std.mem.Allocator, protocol: []const u8, url: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{{\"Protocol\":\"{s}\",\"Url\":\"{s}\"}}", .{ protocol, url });
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .Protocol = protocol,
+        .Url = url,
+    }, .{});
 }
 
 /// Map a requested Autodiscover protocol to its endpoint URL on `host`.

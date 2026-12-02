@@ -571,6 +571,7 @@ pub const CalDavStore = struct {
         if (config.db_path) |path| {
             self.conn = try database.Connection.open(allocator, path);
             if (self.conn) |*conn| {
+                conn.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;") catch {};
                 try ensureSchema(conn);
                 try self.loadFromDb();
             }
@@ -2488,6 +2489,39 @@ pub const CalDavStore = struct {
         return self.events.get(id);
     }
 
+    /// Deep-copy an event onto `arena` only if it belongs to `username`.
+    /// Prevents cross-user IDOR and concurrent use-after-free after unlock.
+    pub fn snapshotOwnedEvent(self: *Self, arena: Allocator, username: []const u8, id: u64) !?Event {
+        const mailbox_id = try self.activeMailboxId(username);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const event = self.ownedEventLocked(username, mailbox_id, id) catch return null;
+        var copy = event;
+        copy.uid = try arena.dupe(u8, event.uid);
+        copy.summary = try arena.dupe(u8, event.summary);
+        copy.description = try dupeOptional(arena, event.description);
+        copy.location = try dupeOptional(arena, event.location);
+        copy.rrule = try dupeOptional(arena, event.rrule);
+        copy.organizer = try dupeOptional(arena, event.organizer);
+        copy.etag = try arena.dupe(u8, event.etag);
+        copy.ics_data = try arena.dupe(u8, event.ics_data);
+        copy.invitation_revisions = try dupeOptional(arena, event.invitation_revisions);
+        copy.invitation_projections = try dupeOptional(arena, event.invitation_projections);
+        return copy;
+    }
+
+    /// Delete an event only if it belongs to `username`. Returns true if deleted.
+    pub fn deleteEventForUser(self: *Self, username: []const u8, id: u64) !bool {
+        const mailbox_id = try self.activeMailboxId(username);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        _ = self.ownedEventLocked(username, mailbox_id, id) catch return false;
+        try self.deleteEventLocked(id);
+        return true;
+    }
+
     pub fn getEventByUid(self: *Self, calendar_id: u64, uid: []const u8) ?Event {
         var iter = self.events.valueIterator();
         while (iter.next()) |event| {
@@ -3025,11 +3059,73 @@ pub const CalDavStore = struct {
         self.phones.appendSliceAssumeCapacity(phones.items);
     }
 
+    pub const OwnedContactSnapshot = struct {
+        contact: Contact,
+        emails: []EmailAddress,
+        phones: []PhoneNumber,
+    };
+
     pub fn getContact(self: *Self, id: u64) ?Contact {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         return self.contacts.get(id);
+    }
+
+    /// Deep-copy a contact and its emails/phones onto `arena` only if owned by `username`.
+    /// Prevents cross-user IDOR, concurrent use-after-free, and leaked relation slices.
+    pub fn snapshotOwnedContact(self: *Self, arena: Allocator, username: []const u8, id: u64) !?OwnedContactSnapshot {
+        const mailbox_id = try self.activeMailboxId(username);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const contact = self.contacts.get(id) orelse return null;
+        const book = self.addressbooks.get(contact.addressbook_id) orelse return null;
+        if (self.findUserIdLocked(username, mailbox_id) != book.user_id) return null;
+
+        var copy = contact;
+        copy.uid = try arena.dupe(u8, contact.uid);
+        copy.full_name = try arena.dupe(u8, contact.full_name);
+        inline for (optional_contact_fields) |field| {
+            @field(copy, field) = try dupeOptional(arena, @field(contact, field));
+        }
+        copy.etag = try arena.dupe(u8, contact.etag);
+        copy.vcf_data = try arena.dupe(u8, contact.vcf_data);
+
+        var emails: std.ArrayList(EmailAddress) = .empty;
+        for (self.emails.items) |em| {
+            if (em.contact_id != id) continue;
+            var em_copy = em;
+            em_copy.email = try arena.dupe(u8, em.email);
+            try emails.append(arena, em_copy);
+        }
+
+        var phones: std.ArrayList(PhoneNumber) = .empty;
+        for (self.phones.items) |ph| {
+            if (ph.contact_id != id) continue;
+            var ph_copy = ph;
+            ph_copy.number = try arena.dupe(u8, ph.number);
+            try phones.append(arena, ph_copy);
+        }
+
+        return .{
+            .contact = copy,
+            .emails = emails.items,
+            .phones = phones.items,
+        };
+    }
+
+    /// Delete a contact only if it belongs to `username`. Returns true if deleted.
+    pub fn deleteContactForUser(self: *Self, username: []const u8, id: u64) !bool {
+        const mailbox_id = try self.activeMailboxId(username);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const contact = self.contacts.get(id) orelse return false;
+        const book = self.addressbooks.get(contact.addressbook_id) orelse return false;
+        if (self.findUserIdLocked(username, mailbox_id) != book.user_id) return false;
+        try self.deleteContactLocked(id);
+        return true;
     }
 
     pub fn getContactByUid(self: *Self, addressbook_id: u64, uid: []const u8) ?Contact {
