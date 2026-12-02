@@ -64,16 +64,29 @@ export class MailTransactionalClient {
     this.fetcher = options.fetch ?? fetch
   }
 
-  private headers(idempotencyKey?: string): Record<string, string> {
+  private headers(includeContentType: boolean, idempotencyKey?: string): Record<string, string> {
     const out: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
+      Accept: 'application/json',
     }
+    if (includeContentType)
+      out['Content-Type'] = 'application/json'
     if (this.apiKey)
       out.Authorization = `Bearer ${this.apiKey}`
     if (idempotencyKey)
       out['Idempotency-Key'] = idempotencyKey
     return out
+  }
+
+  private async parseJsonObject(response: Response): Promise<Record<string, unknown> | null> {
+    try {
+      const parsed: unknown = await response.json()
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed))
+        return parsed as Record<string, unknown>
+      return null
+    }
+    catch {
+      return null
+    }
   }
 
   async send(request: TransactionalSendRequest): Promise<TransactionalSendResponse> {
@@ -87,18 +100,24 @@ export class MailTransactionalClient {
       }
       const response = await this.fetcher(`${this.baseUrl}/api/v1/send`, {
         method: 'POST',
-        headers: this.headers(request.idempotencyKey),
+        headers: this.headers(true, request.idempotencyKey),
         body: JSON.stringify(payload),
         signal: controller.signal,
       })
-      const body = await response.json().catch(() => ({})) as Record<string, unknown>
+      const body = await this.parseJsonObject(response)
       if (!response.ok)
-        throw new Error(String(body.error ?? body.message ?? `Mail server rejected message (${response.status})`))
+        throw new Error(String(body?.error ?? body?.message ?? `Mail server rejected message (${response.status})`))
+      if (!body || typeof body.id !== 'string' || body.id.length === 0)
+        throw new Error(`Mail server returned an invalid transactional send response (${response.status})`)
       return {
-        id: String(body.id ?? ''),
+        id: body.id,
         accepted: Boolean(body.accepted ?? true),
-        queuedAt: Number(body.queuedAt ?? Date.now()),
-        recipients: Number(body.recipients ?? request.to.length),
+        queuedAt: typeof body.queuedAt === 'number' && Number.isFinite(body.queuedAt)
+          ? body.queuedAt
+          : Math.floor(Date.now() / 1000),
+        recipients: typeof body.recipients === 'number' && Number.isFinite(body.recipients)
+          ? body.recipients
+          : request.to.length,
       }
     }
     finally {
@@ -112,14 +131,16 @@ export class MailTransactionalClient {
     try {
       const response = await this.fetcher(`${this.baseUrl}/api/v1/messages/${encodeURIComponent(id)}`, {
         method: 'GET',
-        headers: this.headers(),
+        headers: this.headers(false),
         signal: controller.signal,
       })
       if (response.status === 404)
         return null
-      const body = await response.json().catch(() => ({})) as Record<string, unknown>
+      const body = await this.parseJsonObject(response)
       if (!response.ok)
-        throw new Error(String(body.error ?? `Failed to query message status (${response.status})`))
+        throw new Error(String(body?.error ?? body?.message ?? `Failed to query message status (${response.status})`))
+      if (!body)
+        throw new Error(`Mail server returned an invalid message status response (${response.status})`)
       return {
         id: String(body.id ?? id),
         from: String(body.from ?? ''),

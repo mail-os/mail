@@ -47,4 +47,40 @@ describe('MailAdminClient', () => {
     expect(await client.ensureDomain('CommsHQ.org')).toEqual({ domain: 'commshq.org', configured: true })
     expect(updated).toEqual({ extra_local_domains: ['stacksjs.com', 'commshq.org'] })
   })
+
+  test('supports UTF-8 credentials, punycode TLDs, and retries once on expired CSRF token', async () => {
+    let csrfCalls = 0
+    let postAttempts = 0
+    let seenAuth = ''
+    const client = new MailAdminClient({
+      baseUrl: 'https://mail.example.com',
+      username: 'admin',
+      password: 'pässwörd-🔑',
+      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(String(url)).pathname
+        const headers = new Headers(init?.headers)
+        seenAuth = headers.get('Authorization') ?? ''
+        if (path === '/api/csrf-token') {
+          csrfCalls += 1
+          return json({ token: `csrf-${csrfCalls}` })
+        }
+        if (path === '/api/users' && init?.method === 'POST') {
+          postAttempts += 1
+          if (postAttempts === 1) return json({ error: 'stale csrf' }, 403)
+          expect(headers.get('X-CSRF-Token')).toBe('csrf-2')
+          return json({ username: 'bob', email: 'bob@example.xn--p1ai' }, 201)
+        }
+        if (path === '/api/config' && (!init?.method || init.method === 'GET'))
+          return json({ config: { extra_local_domains: [] } })
+        return json({ ok: true })
+      }) as typeof fetch,
+    })
+
+    const created = await client.createMailbox({ username: 'bob', email: 'bob@example.xn--p1ai', password: 'correct horse battery' })
+    expect(created.username).toBe('bob')
+    expect(csrfCalls).toBe(2)
+    expect(postAttempts).toBe(2)
+    expect(seenAuth).toBe(`Basic ${Buffer.from('admin:pässwörd-🔑', 'utf8').toString('base64')}`)
+    expect(await client.ensureDomain('example.xn--p1ai')).toEqual({ domain: 'example.xn--p1ai', configured: true })
+  })
 })

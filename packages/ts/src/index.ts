@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { execSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 
 /**
  * Root of the sibling Zig mail package.
@@ -75,8 +75,9 @@ export function getBinaryPath(platform?: Platform, arch?: Arch): string | null {
   if (existsSync(packageBinary))
     return packageBinary
 
-  // Fall back to zig-out directory
+  // Fall back to zig-out directory (cross-builds install under zig-out/cross/<label>/)
   const zigOutPaths = [
+    join(ZIG_PROJECT_ROOT, 'zig-out', 'cross', label, `mail-${label}`),
     join(ZIG_PROJECT_ROOT, 'zig-out', 'bin', label, `mail-${label}`),
     join(ZIG_PROJECT_ROOT, 'zig-out', 'bin', `mail-${label}`),
   ]
@@ -119,7 +120,7 @@ export function buildForTarget(
 ): string | null {
   try {
     console.log(`Building mail for ${target}...`)
-    execSync(`zig build -Doptimize=${optimize} -Dtarget=${target}`, {
+    execFileSync('zig', ['build', `-Doptimize=${optimize}`, `-Dtarget=${target}`], {
       cwd: ZIG_PROJECT_ROOT,
       stdio: 'inherit',
     })
@@ -130,11 +131,12 @@ export function buildForTarget(
     const os = parts[1]
     const label = `${arch}-${os}`
 
-    // Check possible output locations
+    // Single-target `zig build -Dtarget=...` installs to zig-out/bin/mail first.
     const possiblePaths = [
+      join(ZIG_PROJECT_ROOT, 'zig-out', 'bin', 'mail'),
+      join(ZIG_PROJECT_ROOT, 'zig-out', 'cross', label, `mail-${label}`),
       join(ZIG_PROJECT_ROOT, 'zig-out', 'bin', label, `mail-${label}`),
       join(ZIG_PROJECT_ROOT, 'zig-out', 'bin', `mail-${label}`),
-      join(ZIG_PROJECT_ROOT, 'zig-out', 'bin', 'mail'),
     ]
 
     for (const path of possiblePaths) {
@@ -183,6 +185,7 @@ export interface MailAdminClientOptions {
   username?: string
   password?: string
   token?: string
+  timeoutMs?: number
   fetch?: typeof fetch
 }
 
@@ -231,6 +234,7 @@ export class MailAdminClient {
   private username?: string
   private password?: string
   private token?: string
+  private timeoutMs?: number
   private requestFetch: typeof fetch
   private csrfToken?: string
 
@@ -239,23 +243,39 @@ export class MailAdminClient {
     this.username = options.username
     this.password = options.password
     this.token = options.token
+    this.timeoutMs = options.timeoutMs
     this.requestFetch = options.fetch ?? fetch
   }
 
-  private headers(mutating = false): Headers {
-    const headers = new Headers({ Accept: 'application/json' })
+  private headers(mutating = false, extra?: HeadersInit): Headers {
+    const headers = new Headers(extra)
+    if (!headers.has('Accept')) headers.set('Accept', 'application/json')
     if (this.token) headers.set('Authorization', `Bearer ${this.token}`)
-    else if (this.username && this.password) headers.set('Authorization', `Basic ${btoa(`${this.username}:${this.password}`)}`)
-    if (mutating) headers.set('Content-Type', 'application/json')
+    else if (this.username && this.password) {
+      const encoded = Buffer.from(`${this.username}:${this.password}`, 'utf8').toString('base64')
+      headers.set('Authorization', `Basic ${encoded}`)
+    }
+    if (mutating && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
     if (mutating && this.csrfToken) headers.set('X-CSRF-Token', this.csrfToken)
     return headers
   }
 
-  private async csrf(): Promise<string> {
-    if (this.csrfToken) return this.csrfToken
-    const response = await this.requestFetch(`${this.baseUrl}/api/csrf-token`, { headers: this.headers() })
+  private signal(existing?: AbortSignal | null): AbortSignal | undefined {
+    if (existing) return existing
+    if (this.timeoutMs !== undefined && this.timeoutMs > 0) return AbortSignal.timeout(this.timeoutMs)
+    return undefined
+  }
+
+  private async csrf(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.csrfToken) return this.csrfToken
+    const response = await this.requestFetch(`${this.baseUrl}/api/csrf-token`, {
+      headers: this.headers(),
+      signal: this.signal(),
+    })
     const body = await this.readBody(response)
     if (!response.ok) throw new MailAdminError(response.status, 'Unable to acquire mail admin CSRF token', body)
+    if (typeof body !== 'object' || body === null || Array.isArray(body))
+      throw new MailAdminError(response.status, 'Mail admin returned an invalid CSRF token payload', body)
     const record = body as Record<string, unknown>
     const token = String(record.csrf_token ?? record.token ?? '')
     if (!token) throw new MailAdminError(response.status, 'Mail admin returned an empty CSRF token', body)
@@ -270,15 +290,21 @@ export class MailAdminClient {
     catch { return text }
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(path: string, init: RequestInit = {}, retriedCsrf = false): Promise<T> {
     const method = String(init.method ?? 'GET').toUpperCase()
     const mutating = !['GET', 'HEAD'].includes(method)
     if (mutating) await this.csrf()
     const response = await this.requestFetch(`${this.baseUrl}${path}`, {
       ...init,
-      headers: this.headers(mutating),
+      headers: this.headers(mutating, init.headers),
+      signal: this.signal(init.signal),
     })
     const body = await this.readBody(response)
+    if (mutating && response.status === 403 && !retriedCsrf) {
+      this.csrfToken = undefined
+      await this.csrf(true)
+      return this.request<T>(path, init, true)
+    }
     if (!response.ok) {
       const message = typeof body === 'object' && body !== null && 'message' in body
         ? String((body as Record<string, unknown>).message)
@@ -348,7 +374,7 @@ export class MailAdminClient {
 
   async ensureDomain(domain: string): Promise<{ domain: string, configured: boolean }> {
     const normalized = domain.trim().toLowerCase()
-    if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(normalized))
+    if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59}[a-z0-9])$/.test(normalized))
       throw new TypeError(`Invalid mail domain: ${domain}`)
     const config = await this.getConfig()
     const current = Array.isArray(config.extra_local_domains) ? config.extra_local_domains.map(String) : []

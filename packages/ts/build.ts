@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { execSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 
 // packages/ts and packages/zig are sibling packages in the mail workspace.
 const zigProjectRoot = resolve(import.meta.dir, '..', 'zig')
@@ -40,52 +40,52 @@ function build(options: BuildOptions = {}): void {
   }
 
   // Default: build for native platform
+  // eslint-disable-next-line no-console
   console.log('Building for native platform...')
-  execSync(`zig build -Doptimize=${optimize}`, {
+  execFileSync('zig', ['build', `-Doptimize=${optimize}`], {
     cwd: zigProjectRoot,
     stdio: 'inherit',
   })
 
   const nativeBinary = join(zigProjectRoot, 'zig-out', 'bin', 'mail')
-  if (existsSync(nativeBinary)) {
-    const platform = process.platform === 'darwin' ? 'macos' : 'linux'
-    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
-    const dest = join(binDir, `mail-${arch}-${platform}`)
-    execSync(`cp "${nativeBinary}" "${dest}"`)
-    execSync(`chmod +x "${dest}"`)
-    console.log(`Installed: ${dest}`)
+  if (!existsSync(nativeBinary)) {
+    throw new Error(`Built binary not found at ${nativeBinary}`)
   }
+  const platform = process.platform === 'darwin' ? 'macos' : 'linux'
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+  const dest = join(binDir, `mail-${arch}-${platform}`)
+  copyFileSync(nativeBinary, dest)
+  chmodSync(dest, 0o755)
+  // eslint-disable-next-line no-console
+  console.log(`Installed: ${dest}`)
 }
 
 function buildTarget(target: string, optimize: string, label: string): void {
-  try {
-    execSync(`zig build -Doptimize=${optimize} -Dtarget=${target}`, {
-      cwd: zigProjectRoot,
-      stdio: 'inherit',
-    })
+  execFileSync('zig', ['build', `-Doptimize=${optimize}`, `-Dtarget=${target}`], {
+    cwd: zigProjectRoot,
+    stdio: 'inherit',
+  })
 
-    // Find the output binary - Zig places cross-compiled binaries in target-specific dirs
-    const possiblePaths = [
-      join(zigProjectRoot, 'zig-out', 'bin', label, `mail-${label}`),
-      join(zigProjectRoot, 'zig-out', 'bin', `mail-${label}`),
-      join(zigProjectRoot, 'zig-out', 'bin', 'mail'),
-    ]
+  // Single-target `zig build -Dtarget=...` installs to zig-out/bin/mail first.
+  const possiblePaths = [
+    join(zigProjectRoot, 'zig-out', 'bin', 'mail'),
+    join(zigProjectRoot, 'zig-out', 'cross', label, `mail-${label}`),
+    join(zigProjectRoot, 'zig-out', 'bin', label, `mail-${label}`),
+    join(zigProjectRoot, 'zig-out', 'bin', `mail-${label}`),
+  ]
 
-    for (const src of possiblePaths) {
-      if (existsSync(src)) {
-        const dest = join(binDir, `mail-${label}`)
-        execSync(`cp "${src}" "${dest}"`)
-        execSync(`chmod +x "${dest}"`)
-        console.log(`Installed: ${dest}`)
-        return
-      }
+  for (const src of possiblePaths) {
+    if (existsSync(src)) {
+      const dest = join(binDir, `mail-${label}`)
+      copyFileSync(src, dest)
+      chmodSync(dest, 0o755)
+      // eslint-disable-next-line no-console
+      console.log(`Installed: ${dest}`)
+      return
     }
+  }
 
-    console.warn(`Warning: Could not find built binary for ${label}`)
-  }
-  catch (error: any) {
-    console.error(`Failed to build for ${label}: ${error.message}`)
-  }
+  throw new Error(`Could not find built binary for ${label} (searched ${possiblePaths.join(', ')})`)
 }
 
 // Parse CLI args

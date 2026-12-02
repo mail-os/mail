@@ -63,4 +63,31 @@ describe('MailTransactionalClient', () => {
     expect(status?.status).toBe('delivered')
     expect(status?.attempts).toBe(1)
   })
+
+  test('omits Content-Type on GET and rejects invalid JSON payloads on 2xx responses', async () => {
+    let getHeaders: Headers | null = null
+    const getClient = createMailTransactionalClient({
+      baseUrl: 'https://mail.stacksjs.com',
+      apiKey: 'secret-token',
+      fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+        getHeaders = new Headers(init?.headers)
+        return new Response('null', { status: 200, headers: { 'content-type': 'application/json' } })
+      }) as unknown as typeof fetch,
+    })
+
+    await expect(getClient.messageStatus('42')).rejects.toThrow('invalid message status response')
+    expect(getHeaders!.has('content-type')).toBeFalse()
+
+    const sendClient = createMailTransactionalClient({
+      baseUrl: 'https://mail.stacksjs.com',
+      fetch: (async () => new Response('<html>proxy</html>', { status: 200 })) as unknown as typeof fetch,
+    })
+
+    await expect(sendClient.send({
+      from: 'orders@tipami.org',
+      to: ['customer@example.com'],
+      subject: 'Hello',
+      text: 'World',
+    })).rejects.toThrow('invalid transactional send response')
+  })
 })
