@@ -124,8 +124,16 @@ jobs:
               > /etc/zav/clamd.conf
             chown root:zav /etc/zav/clamd.conf && chmod 0640 /etc/zav/clamd.conf
             if [ ! -s /var/lib/zav/current.zavdb ]; then
-              /usr/local/lib/zav/current/zav update --dir /var/lib/zav/feeds --db /var/lib/zav/current.zavdb || \
-                /usr/local/lib/zav/current/zav compile --out /var/lib/zav/current.zavdb
+              /usr/local/lib/zav/current/zav update --dir /var/lib/zav/feeds --db /var/lib/zav/current.zavdb || true
+              if [ ! -s /var/lib/zav/current.zavdb ]; then
+                existing_cvds=$(ls /var/lib/clamav/*.cvd /var/lib/clamav/*.cld 2>/dev/null || true)
+                if [ -n "$existing_cvds" ]; then
+                  /usr/local/lib/zav/current/zav compile --allow-unverified --out /var/lib/zav/current.zavdb $existing_cvds || \
+                    /usr/local/lib/zav/current/zav compile --out /var/lib/zav/current.zavdb
+                else
+                  /usr/local/lib/zav/current/zav compile --out /var/lib/zav/current.zavdb
+                fi
+              fi
               chown -R zav:zav /var/lib/zav
               chmod 0640 /var/lib/zav/current.zavdb
             fi
