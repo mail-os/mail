@@ -47,10 +47,9 @@
         },
         .zig_mime = .{
             // Shared streaming MIME walker, the same parser the scan engine uses.
-            // The registry tarball hashes identically to the git commit
-            // fb6fcb55d8c6ee87f6b620d31f6243d9b545033d (zig-mime v0.1.0).
-            .url = "https://registry.pantry.dev/zig/packages/zig-mime/0.1.0/tarball",
-            .hash = "zig_mime-0.1.0-Hf4nP-Y7AgC8Q-HbcHTUNNDK14bs0dXTxEkeKsRR-AY1",
+            // v0.1.2 guards zig-bench behind -Dbench so fresh mail builds do not fetch zig-bench.
+            .url = "git+https://github.com/zig-utils/zig-mime.git#v0.1.2",
+            .hash = "zig_mime-0.1.2-Hf4nPyQ-AgAf1OKHwzIgE4ofvn152FROc2fkoH4TzYw8",
         },
     },
     .paths = .{
