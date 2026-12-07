@@ -23,9 +23,9 @@ const mutex_compat = @import("../core/mutex_compat.zig");
 
 const log = std.log.scoped(.clamav);
 
-/// Where zavd listens by default. clamd installs use their own path (often
-/// `/run/clamav/clamd.ctl`), which goes in `Config.transport`.
-pub const default_socket_path = "/run/zavd/zavd.sock";
+/// Where Guardian's zavd listens by default (P12.01). clamd installs use their own path
+/// (often `/run/clamav/clamd.ctl`), which goes in `Config.transport`.
+pub const default_socket_path = "/run/zav/zavd.sock";
 pub const default_port: u16 = 3310;
 
 /// The largest message streamed by default. Keep it no larger than the daemon's

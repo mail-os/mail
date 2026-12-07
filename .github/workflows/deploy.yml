@@ -81,10 +81,161 @@ jobs:
           test "$(head -c4 /tmp/mail-new | od -An -tx1 | tr -d " ")" = "7f454c46" || { echo "not an ELF binary"; exit 1; }
           exec 9>/run/mail-health-check.lock
           flock 9
-          # Validate configured signers as the service account before stopping Mail.
+
+          # Ensure Guardian zavd (P12.01 / P12.07) is running on /run/zav/zavd.sock
+          # with a bounded 128M MemoryMax and shared group access for mail-server.
+          ZAV_SOCKET=/run/zav/zavd.sock
+          ZAV_UNIT=guardian-zavd.service
+          if systemctl is-active --quiet ts-cloud-zavd.service && [ -S "$ZAV_SOCKET" ]; then
+            ZAV_UNIT=ts-cloud-zavd.service
+          else
+            getent group zav >/dev/null 2>&1 || groupadd --system zav
+            id -u zav >/dev/null 2>&1 || useradd --system --gid zav --home-dir /var/lib/zav --no-create-home --shell /usr/sbin/nologin zav
+            ZAV_VERSION=0.5.1
+            case "$(uname -m)" in
+              x86_64|amd64) ZAV_SLUG=linux-x64 ;;
+              aarch64|arm64) ZAV_SLUG=linux-arm64 ;;
+              *) echo "Unsupported architecture for zavd: $(uname -m)" >&2; exit 1 ;;
+            esac
+            ZAV_REL="/usr/local/lib/zav/releases/${ZAV_VERSION}"
+            if [ ! -x "${ZAV_REL}/zavd" ] || [ ! -x "${ZAV_REL}/zav" ]; then
+              install -d -m 0755 "$ZAV_REL"
+              ZAV_TMP=$(mktemp -d)
+              curl -fsSL "https://github.com/zig-utils/zig-anti-virus/releases/download/v${ZAV_VERSION}/zav-${ZAV_SLUG}.tar.gz" | tar -xz -C "$ZAV_TMP"
+              install -m 0755 "$ZAV_TMP/zav" "${ZAV_REL}/zav"
+              install -m 0755 "$ZAV_TMP/zavd" "${ZAV_REL}/zavd"
+              rm -rf "$ZAV_TMP"
+            fi
+            ln -sfn "$ZAV_REL" /usr/local/lib/zav/current
+            ln -sfn /usr/local/lib/zav/current/zav /usr/local/bin/zav
+            ln -sfn /usr/local/lib/zav/current/zavd /usr/local/bin/zavd
+            install -d -m 0755 /etc/zav
+            install -d -m 0750 -o zav -g zav /var/lib/zav /var/lib/zav/feeds /var/lib/zav/spill
+            printf "%s\n" \
+              "LocalSocket /run/zav/zavd.sock" \
+              "LocalSocketMode 0660" \
+              "MaxThreads 4" \
+              "MaxConnectionQueueLength 2048" \
+              "StreamMaxLength 25M" \
+              "MaxScanSize 100M" \
+              "MaxFileSize 25M" \
+              "MaxRecursion 17" \
+              "MaxFiles 10000" \
+              > /etc/zav/clamd.conf
+            chown root:zav /etc/zav/clamd.conf && chmod 0640 /etc/zav/clamd.conf
+            if [ ! -s /var/lib/zav/current.zavdb ]; then
+              /usr/local/lib/zav/current/zav update --dir /var/lib/zav/feeds --db /var/lib/zav/current.zavdb || \
+                /usr/local/lib/zav/current/zav compile --out /var/lib/zav/current.zavdb
+              chown -R zav:zav /var/lib/zav
+              chmod 0640 /var/lib/zav/current.zavdb
+            fi
+            printf "%s\n" \
+              "[Unit]" \
+              "Description=Guardian Anti-Malware Daemon (zavd)" \
+              "After=network.target" \
+              "" \
+              "[Service]" \
+              "Type=simple" \
+              "User=zav" \
+              "Group=zav" \
+              "UMask=0007" \
+              "RuntimeDirectory=zav" \
+              "RuntimeDirectoryMode=0750" \
+              "StateDirectory=zav" \
+              "StateDirectoryMode=0750" \
+              "WorkingDirectory=/var/lib/zav/spill" \
+              "ExecStart=/usr/local/lib/zav/current/zavd --db /var/lib/zav/current.zavdb --clamd-conf /etc/zav/clamd.conf --allow-unsigned" \
+              "MemoryHigh=96M" \
+              "MemoryMax=128M" \
+              "MemorySwapMax=0" \
+              "NoNewPrivileges=yes" \
+              "PrivateTmp=yes" \
+              "ProtectSystem=strict" \
+              "ProtectHome=yes" \
+              "ReadWritePaths=/run/zav /var/lib/zav" \
+              "Restart=on-failure" \
+              "RestartSec=2" \
+              "" \
+              "[Install]" \
+              "WantedBy=multi-user.target" \
+              > /etc/systemd/system/guardian-zavd.service
+            printf "%s\n" \
+              "[Unit]" \
+              "Description=Guardian out-of-process signature update and zavd reload" \
+              "After=network-online.target guardian-zavd.service" \
+              "Wants=network-online.target" \
+              "" \
+              "[Service]" \
+              "Type=oneshot" \
+              "User=zav" \
+              "Group=zav" \
+              "MemoryHigh=256M" \
+              "MemoryMax=512M" \
+              "ExecStart=/usr/local/lib/zav/current/zav update --dir /var/lib/zav/feeds --db /var/lib/zav/current.zavdb --reload-socket /run/zav/zavd.sock" \
+              "NoNewPrivileges=yes" \
+              "PrivateTmp=yes" \
+              "ProtectSystem=strict" \
+              "ReadWritePaths=/var/lib/zav /run/zav" \
+              > /etc/systemd/system/guardian-zav-update.service
+            printf "%s\n" \
+              "[Unit]" \
+              "Description=Schedule Guardian signature updates" \
+              "" \
+              "[Timer]" \
+              "OnCalendar=hourly" \
+              "RandomizedDelaySec=5m" \
+              "Persistent=true" \
+              "" \
+              "[Install]" \
+              "WantedBy=timers.target" \
+              > /etc/systemd/system/guardian-zav-update.timer
+            systemctl daemon-reload
+            systemctl enable --quiet guardian-zavd.service guardian-zav-update.timer
+            systemctl restart guardian-zavd.service
+            systemctl start guardian-zav-update.timer
+          fi
+          usermod -aG zav mail-server || true
+          install -d -m 0755 /etc/systemd/system/mail.service.d
+          printf "%s\n" \
+            "[Unit]" \
+            "Wants=${ZAV_UNIT}" \
+            "After=${ZAV_UNIT}" \
+            "" \
+            "[Service]" \
+            "SupplementaryGroups=zav" \
+            > /etc/systemd/system/mail.service.d/guardian-zavd.conf
+          systemctl daemon-reload
+          ZAV_OK=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if [ -S "$ZAV_SOCKET" ] && systemd-run --quiet --wait --collect --pipe \
+              --property=User=mail-server --property=Group=mail-server --property=SupplementaryGroups=zav \
+              python3 -c "import socket,struct,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1]); s.sendall(b\"zPING\\x00\"); r=s.recv(32); sys.exit(0 if r.startswith(b\"PONG\") else 1)" "$ZAV_SOCKET"; then
+              ZAV_OK=1
+              break
+            fi
+            sleep 1
+          done
+          [ "$ZAV_OK" = 1 ] || { echo "guardian zavd socket probe failed as mail-server" >&2; systemctl status "$ZAV_UNIT" --no-pager || true; exit 1; }
+          echo "guardian zavd memory_current=$(systemctl show "$ZAV_UNIT" --property=MemoryCurrent --value) memory_max=$(systemctl show "$ZAV_UNIT" --property=MemoryMax --value)"
+
+          cp -a /etc/mail/mail.env /etc/mail/mail.env.bak
+          set_mail_env() {
+            key="$1"; val="$2"
+            if grep -q "^${key}=" /etc/mail/mail.env; then
+              awk -v k="$key" -v v="$val" '\''$0 ~ "^"k"=" { print k"="v; next } { print }'\'' /etc/mail/mail.env > /etc/mail/mail.env.tmp
+              mv /etc/mail/mail.env.tmp /etc/mail/mail.env
+            else
+              printf "%s=%s\n" "$key" "$val" >> /etc/mail/mail.env
+            fi
+          }
+          set_mail_env SMTP_CLAMAV_TRANSPORT "unix:${ZAV_SOCKET}"
+          set_mail_env SMTP_CLAMAV_FAIL_MODE closed
+          chmod 640 /etc/mail/mail.env
+
+          # Validate configured signers and scanner config as the service account before stopping Mail.
           chmod 755 /tmp/mail-new
           systemd-run --quiet --wait --collect --pipe \
-            --property=User=mail-server --property=Group=mail-server \
+            --property=User=mail-server --property=Group=mail-server --property=SupplementaryGroups=zav \
             --property=WorkingDirectory=/opt/mail --property=EnvironmentFile=/etc/mail/mail.env \
             /tmp/mail-new serve --validate-only --log-file /dev/null
           cp -a /opt/mail/mail-server /opt/mail/mail-server.bak
@@ -92,10 +243,11 @@ jobs:
             code=$?
             trap - EXIT
             if [ "$code" != 0 ]; then
-              echo "Activation failed; restoring the previous mail binary"
+              echo "Activation failed; restoring the previous mail binary and config"
               restore=$(mktemp /opt/mail/.mail-rollback.XXXXXX)
               cp -a /opt/mail/mail-server.bak "$restore"
               mv -f "$restore" /opt/mail/mail-server
+              cp -a /etc/mail/mail.env.bak /etc/mail/mail.env
               systemctl restart mail
             fi
             exit "$code"
