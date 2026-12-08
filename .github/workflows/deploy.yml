@@ -91,7 +91,7 @@ jobs:
           else
             getent group zav >/dev/null 2>&1 || groupadd --system zav
             id -u zav >/dev/null 2>&1 || useradd --system --gid zav --home-dir /var/lib/zav --no-create-home --shell /usr/sbin/nologin zav
-            ZAV_VERSION=0.5.1
+            ZAV_VERSION=0.5.3
             case "$(uname -m)" in
               x86_64|amd64) ZAV_SLUG=linux-x64 ;;
               aarch64|arm64) ZAV_SLUG=linux-arm64 ;;
@@ -123,9 +123,11 @@ jobs:
               "MaxFiles 10000" \
               > /etc/zav/clamd.conf
             chown root:zav /etc/zav/clamd.conf && chmod 0640 /etc/zav/clamd.conf
-            if [ ! -s /var/lib/zav/current.zavdb ]; then
+            ZAV_DB_SIZE=$(stat -c%s /var/lib/zav/current.zavdb 2>/dev/null || echo 0)
+            if [ ! -s /var/lib/zav/current.zavdb ] || [ "$ZAV_DB_SIZE" -lt 5242880 ]; then
               /usr/local/lib/zav/current/zav update --dir /var/lib/zav/feeds --db /var/lib/zav/current.zavdb || true
-              if [ ! -s /var/lib/zav/current.zavdb ]; then
+              ZAV_DB_SIZE=$(stat -c%s /var/lib/zav/current.zavdb 2>/dev/null || echo 0)
+            if [ ! -s /var/lib/zav/current.zavdb ] || [ "$ZAV_DB_SIZE" -lt 5242880 ]; then
                 existing_cvds=$(ls /var/lib/clamav/*.cvd /var/lib/clamav/*.cld 2>/dev/null || true)
                 if [ -n "$existing_cvds" ]; then
                   /usr/local/lib/zav/current/zav compile --allow-unverified --out /var/lib/zav/current.zavdb $existing_cvds || \
