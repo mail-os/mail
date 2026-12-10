@@ -51,9 +51,8 @@ calls this ts-cloud integration after deploying the mail executable.
 
 `bun run build` compiles into `packages/zig/src/api/webmail_dist` (generated and
 ignored). `bun test packages/webmail` checks compilation and source conventions.
-The workspace patches stx 0.2.645 to preserve JavaScript when inserting
-standalone scripts and expanding minified runtime import aliases. Run the
-build tests against an upgraded release before dropping the patch.
+The workspace patches STX 0.2.1025 to preserve `$` in minified runtime import
+aliases. Run the build tests against an upgraded release before dropping the patch.
 
 ## Browser acceptance
 

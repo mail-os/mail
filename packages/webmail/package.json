@@ -11,9 +11,9 @@
     "typecheck": "tsc --project tsconfig.json"
   },
   "dependencies": {
-    "@stacksjs/stx": "0.2.645",
-    "@stacksjs/ts-css": "0.3.17",
-    "bun-plugin-stx": "0.2.645",
+    "@stacksjs/stx": "0.2.1025",
+    "@stacksjs/ts-css": "0.3.31",
+    "bun-plugin-stx": "0.2.1025",
     "ical.js": "2.2.1",
     "moment-timezone": "0.6.6"
   }

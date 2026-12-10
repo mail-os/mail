@@ -27,15 +27,23 @@ const webmailAppHead = [
   '<meta name="theme-color" content="#191a1e" media="(prefers-color-scheme: dark)">',
 ].join('\n  ')
 
+const root = import.meta.dir
+
+function renderWebmailPage(page: typeof webmailPages[number]): Promise<string> {
+  return renderTemplate(join(root, `pages/${page}.stx`), {
+    injectCSS: true,
+    options: { componentsDir: join(root, 'components') },
+  })
+}
+
 export async function buildWebmail(): Promise<void> {
-  const root = import.meta.dir
   const dist = join(root, '../zig/src/api/webmail_dist')
   const styles = await readFile(join(root, 'public/styles.css'))
   const snapshotIconData = await readFile(join(root, 'public/mail-icon-192.png'), 'base64')
   const snapshotIcon = webmailIcon.replace('/mail-icon-192.png', `data:image/png;base64,${snapshotIconData}`)
   await mkdir(dist, { recursive: true })
   for (const page of webmailPages) {
-    const html = await renderTemplate(join(root, `pages/${page}.stx`), { injectCSS: true })
+    const html = await renderWebmailPage(page)
     if (!html.includes('data-stx') || html.includes('<script client>'))
       throw new Error(`STX did not compile ${page}`)
     if (html.includes('__stxModules[')) {

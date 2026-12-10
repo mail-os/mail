@@ -1,7 +1,10 @@
-import { renderString, renderTemplate, transformAutoImports } from '@stacksjs/stx'
-import { expect, test } from 'bun:test'
+import { renderString, transformAutoImports } from '@stacksjs/stx'
+import { beforeAll, expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { buildWebmail, stylesheetUrl, webmailAppAssets, webmailAppPages, webmailPages } from './build'
+
+const dist = join(import.meta.dir, '../zig/src/api/webmail_dist')
+beforeAll(buildWebmail)
 
 test('standalone stx script insertion preserves literal JavaScript replacement patterns', async () => {
   const text = '$&|$1|$$'
@@ -21,8 +24,7 @@ test('stx keeps dollar signs in minified runtime import aliases', () => {
 })
 
 test('the shared snapshot icon fits its data-only image policy', async () => {
-  await buildWebmail()
-  const snapshot = await Bun.file(join(import.meta.dir, '../zig/src/api/webmail_dist/snapshot.html')).text()
+  const snapshot = await Bun.file(join(dist, 'snapshot.html')).text()
   const icon = snapshot.match(/<link rel="icon" href="data:image\/png;base64,([^"]+)"/)?.[1]
   expect(snapshot).toContain("img-src data:;")
   expect(icon).toBeDefined()
@@ -35,9 +37,8 @@ test('deployments fingerprint styles so existing browsers fetch updated controls
   const second = new TextEncoder().encode('.wm-folders { display: grid; }')
   expect(stylesheetUrl(first)).toBe(stylesheetUrl(first))
   expect(stylesheetUrl(first)).not.toBe(stylesheetUrl(second))
-  await buildWebmail()
   for (const page of webmailPages) {
-    const html = await Bun.file(join(import.meta.dir, `../zig/src/api/webmail_dist/${page}.html`)).text()
+    const html = await Bun.file(join(dist, `${page}.html`)).text()
     expect(html).toMatch(/href="\/styles\.css\?v=[0-9a-f]{16}"/)
     const icons = html.match(/<link\b[^>]*\brel="icon"[^>]*>/g)
     expect(icons).toHaveLength(1)
@@ -52,7 +53,7 @@ test('deployments fingerprint styles so existing browsers fetch updated controls
   }
   for (const name of Object.keys(webmailAppAssets)) {
     const publicAsset = Bun.file(join(import.meta.dir, 'public', name))
-    const embeddedAsset = Bun.file(join(import.meta.dir, '../zig/src/api/webmail_dist', name))
+    const embeddedAsset = Bun.file(join(dist, name))
     expect(await embeddedAsset.bytes()).toEqual(await publicAsset.bytes())
   }
 })
@@ -64,7 +65,7 @@ for (const page of webmailPages) {
     const clientScript = source.match(/<script client>([\s\S]*?)<\/script>/)?.[1]
     expect(clientScript).toBeDefined()
     expect(clientScript).not.toMatch(/\b(?:document|window)\./)
-    const html = await renderTemplate(path, { injectCSS: true })
+    const html = await Bun.file(join(dist, `${page}.html`)).text()
     expect(html).toContain('data-stx')
     expect(html).toContain('data-stx-runtime')
     expect(html).not.toContain('<script client>')
@@ -74,6 +75,8 @@ for (const page of webmailPages) {
     expect(html).toContain('class="mail-icon"')
     if (page !== 'status')
       expect(html).toContain('class="mail-app-mark"')
+    if (source.includes('<PrimaryButton'))
+      expect(/<button\b[^>]*class="mail-primary-button\b/.test(html)).toBe(true)
     if (page === 'index') {
       expect(html).toContain('sandbox="allow-popups allow-popups-to-escape-sandbox"')
       expect(html).toContain('/webmail/auth/password')

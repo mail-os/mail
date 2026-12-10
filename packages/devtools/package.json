@@ -8,6 +8,6 @@
     "dashboard": "DASHBOARD=1 bun server.ts"
   },
   "dependencies": {
-    "bun-plugin-stx": "^0.2.6"
+    "bun-plugin-stx": "0.2.1025"
   }
 }

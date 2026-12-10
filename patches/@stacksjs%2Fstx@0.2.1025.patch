@@ -1,0 +1,13 @@
+diff --git a/dist/client-script.js b/dist/client-script.js
+index 898d2cb090025a1ab024d2a7a8411d1d0fa8f650..afcb37678a8ee4ed2c071c0e212e936b635941fc 100644
+--- a/dist/client-script.js
++++ b/dist/client-script.js
+@@ -328,7 +328,7 @@ function transformAutoImportsUncached(code) {
+         aliases.push(`${localName} = ${importedName}`);
+     }
+     const replacement = aliases.length > 0 ? `var ${aliases.join(", ")}; /* [auto-import processed] */` : "// [auto-import processed]";
+-    transformedCode = transformedCode.replace(match[0], replacement);
++    transformedCode = transformedCode.replace(match[0], () => replacement);
+   }
+   const sourceAnalysis = parameterAnalysis(transformedCode);
+   for (const symbol of STX_AUTO_IMPORTS) {
