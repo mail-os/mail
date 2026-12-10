@@ -19,6 +19,7 @@ import { useForwarding } from './use-forwarding'
 import { useRetention } from './use-retention'
 import { useExternalSenders } from './use-external-senders'
 import { useVacationSettings } from './use-vacation-settings'
+import { useMailRules } from './use-mail-rules'
 import type { ReviewAction, ReviewItem, ReviewView } from './use-sender-review'
 import { useSenderReview } from './use-sender-review'
 import { useMailNotifications } from './use-mail-notifications'
@@ -132,6 +133,7 @@ export function useWebmail(ports: WebmailPorts) {
     if (item.folder !== source.original_folder) return 'Delivered to ' + folderName(source.original_folder) + '. This copy is now in ' + folderName(item.folder) + '.'
     switch (source.reason) {
       case 'sender_rule': return 'Filed here by a rule for this sender.'
+      case 'mail_rule': return 'Filed here by one of your mail rules.'
       case 'mailing_list': return 'Filed in Newsletters because it came from a mailing list.'
       case 'receipt_subject': return 'Filed in Receipts because the subject looks like a receipt, invoice, or order confirmation.'
       case 'sender_review': return 'Released to Inbox from Sender Review.'
@@ -262,6 +264,7 @@ export function useWebmail(ports: WebmailPorts) {
     retentionSettings.clearRetention()
     externalSenderSettings.clearExternalAddresses()
     vacationSettings.clearVacationSettings()
+    inboxRules.reset()
     writing.clearWritingLibrary()
     senderIdentities.set(null)
     privateMail.privateCollections.set([])
@@ -380,6 +383,7 @@ export function useWebmail(ports: WebmailPorts) {
   const retentionSettings = useRetention(api)
   const externalSenderSettings = useExternalSenders(api, () => { void loadSenderIdentities() })
   const vacationSettings = useVacationSettings(api)
+  const inboxRules = useMailRules(api)
   const attachmentEditor = useAttachments(() => user()?.username, limits, cause => {
     if (cause instanceof MailApiError && (cause.status === 401 || ['account_changed', 'linked_account_unavailable'].includes(cause.code))) onAuthError(cause)
   }, id => api(`/webmail/api/uploads/${id}`, { method: 'DELETE' }), linkedAccount)
@@ -2082,10 +2086,11 @@ export function useWebmail(ports: WebmailPorts) {
     fileSharing.clearFileLinkComposer()
     fileSharing.closeFileLinkManager()
     replyBatch.closeReplyBatch()
+    inboxRules.reset()
     selectionEffect()
   }
   return { linkedView, user, folders, folder, messages, threads, expandedThreads, selected, loading, refreshing, listError, readerError, readerTarget, reading, readingLoading, mutating, error, notice, query, activeQuery, appliedSearchAll, filterLocation, filterSender, filterRecipient, filterFilename, libraryView, libraryFiles, indexProgress, filterAfter, filterBefore, filterStatus, filterFlagged, filterAttachments, filtersOpen, filterActive, conversations, page, total, matchingTotal, moveTo, showHtml, formattedReader, remoteImagesAllowed, checked, checkedKeys, selectedCount, isJunkFolder, readerJunkAction, selectionJunkAction, allChecked, someChecked, undoAction, undoRemaining, readingBatch, triageBusy, unreadAvailable, shortcutsOpen, triageShortcuts, pendingSend, sendRemaining, outbox, outboxCount, outboxCounts, outboxSection, outboxViews, outboxEmpty, outboxPageNumber, outboxNext, outboxLoading, outboxError, outboxView, cancelling, authExpired, currentFolderName, now, composing, title, sharedReply, senderId, senderIdentities, missingSender, senderStatus, chooseSender, externalSender, externalSendReview, cancelExternalReview, subject, body, showCc, showBcc, sending, sendUncertain, composeError, hasComposition, hasUnsavedChanges, saveStatus, savingDraft: draft.saving, draftError: draft.error, draftConflict: draft.conflict, sendDelay, sendDelayOptions, scheduleOpen, scheduleDate, scheduleZone, chooseSendTime, settings, currentPassword, newPassword, confirmPassword, passwordError, savingPassword, confirmation, confirming, limits, ...senderReview, ...notifications, ...privateMail, ...contactBook, showContacts, composeSavedCard, collectionView, collectionId, canOpenPrivate,
-    createEventLink, canRespondToInvitation, respondToInvitation, rsvpBusy, rsvpError,
+    inboxRules, createEventLink, canRespondToInvitation, respondToInvitation, rsvpBusy, rsvpError,
     ...snapshots, canShareSnapshot, shareMessageSnapshot, shareSelectedSnapshot,
     ...teamThreads, shareWithTeam, shareCollectionWithTeam,
     ...assistantGrants, shareWithAssistant,

@@ -19,6 +19,7 @@ import { linkDate as snapshotDate, linkLifetimes } from '../functions/mail-publi
 import { teamThreadAttachment } from '../functions/use-team-threads'
 import { installMailMenu, isCraftMail, mailDialogOpen } from '../functions/desktop-menu'
 import { useMailSplit } from '../functions/use-mail-split'
+import { ruleActions, ruleConditions } from '../functions/use-mail-rules'
 const health = useServiceHealth()
 useInterval(health.refresh, 30000, { whileVisible: true })
 useInterval(health.tick, 1000, { whileVisible: true })
@@ -30,6 +31,11 @@ const mailSearch = useRef('mailSearch')
 const foldersExpanded = state(false)
 const selectingMessages = state(false)
 const foldersToggle = useRef('foldersToggle')
+const rulesDialog = useRef('rulesDialog')
+const ruleNameField = useRef('ruleNameField')
+const newRuleButton = useRef('newRuleButton')
+const rulesOpen = state(false)
+let rulesTrigger: HTMLElement | null = null
 const snapshotDialog = useRef('snapshotDialog')
 const teamThreadDialog = useRef('teamThreadDialog')
 const teamThreadCloseButton = useRef('teamThreadCloseButton')
@@ -63,6 +69,46 @@ const mail = useWebmail({
   selectAll: useRef('selectAll'), messageList: useRef('messageList'), messageReader: useRef('messageReader'),
   shortcutsDialog: useRef('shortcutsDialog'), collectionsDialog: useRef('collectionsDialog'), contactsDialog: useRef('contactsDialog'), navigate, nextTick,
 })
+const rules = mail.inboxRules
+const { name: ruleName, sender: ruleSender, recipient: ruleRecipient, subject: ruleSubject,
+  destination: ruleDestination, markRead: ruleMarkRead, flag: ruleFlag } = rules
+async function openRules(trigger = null, presetSender = '') {
+  if (linkedView || authExpired() || rulesOpen()) return
+  rulesTrigger = trigger
+  rulesOpen.set(true)
+  nextTick(() => rulesDialog.current?.showModal())
+  await rules.load(presetSender)
+  if (presetSender) nextTick(() => ruleNameField.current?.focus())
+}
+function closeRules() {
+  if (rules.saving()) return
+  const trigger = rulesTrigger
+  rulesTrigger = null
+  rulesDialog.current?.close()
+  rulesOpen.set(false)
+  rules.reset()
+  nextTick(() => {
+    if (trigger?.getClientRects().length) trigger.focus()
+    else if (foldersToggle.current?.getClientRects().length) foldersToggle.current.focus()
+  })
+}
+function editRule(index) {
+  rules.edit(index)
+  nextTick(() => ruleNameField.current?.focus())
+}
+function cancelRuleEdit() {
+  rules.cancelEdit()
+  nextTick(() => newRuleButton.current?.focus())
+}
+async function saveRule() {
+  if (await rules.save()) nextTick(() => newRuleButton.current?.focus())
+}
+function handleRulesEscape() {
+  if (rules.saving()) return
+  if (rules.editing() !== null) cancelRuleEdit()
+  else if (rules.removing() !== null) rules.removing.set(null)
+  else closeRules()
+}
 const {
   linkedView,
   user, folders, folder, messages, threads, expandedThreads, selected, loading, refreshing, listError, readerError, readerTarget, reading, readingLoading,
@@ -299,6 +345,7 @@ onMount(() => {
     compose: inboxCommand(() => { if (!sending() && !sendUncertain()) startComposition() }),
     refresh: inboxCommand(() => { if (!loading() && !refreshing()) void refresh(true) }),
     search: inboxCommand(focusMailSearch),
+    rules: inboxCommand(openRules),
     settings: inboxCommand(() => { if (!linkedView) showSettings() }),
   }).catch(() => {})
   return boot()
@@ -328,7 +375,8 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
         </div>
         <div class="wm-nav-secondary">
           <div class="wm-nav-group">
-            <span class="wm-nav-label">Collections</span>
+            <span class="wm-nav-label">Organize</span>
+            <button :if="!linkedView" type="button" class="wm-folder" aria-haspopup="dialog" @click="openRules($event.currentTarget)"><span class="mail-icon" data-icon="filters" aria-hidden="true"></span><span class="wm-folder-name">Rules</span></button>
             <button :for="item in categoryFolders" :key="item.name" class="wm-folder" @click="selectFolder(item.name)" :disabled="mutating" :aria-current="!outboxView && !senderReviewOpen && !attentionView && item.name === folder ? 'page' : null">
               <span class="mail-icon" :data-icon="mailFolderIcon(item.name)" aria-hidden="true"></span><span class="wm-folder-name" :text="folderName(item.name)"></span><span :if="item.unread > 0" class="wm-folder-count" :text="item.unread"></span>
             </button>
@@ -342,10 +390,12 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
             <button type="button" class="wm-folder" @click="showCollectionManager()" aria-haspopup="dialog"><span class="mail-icon" data-icon="bookmark" aria-hidden="true"></span><span class="wm-folder-name">My collections</span></button>
             <button :for="item in privateCollections" :key="item.id" type="button" class="wm-folder" :aria-current="collectionId === item.id ? 'page' : null" @click="selectCollection(item)" :disabled="mutating"><span class="mail-icon" data-icon="folder" aria-hidden="true"></span><span class="wm-folder-name" :text="item.name"></span></button>
           </div>
-          <div :if="!linkedView" class="wm-nav-group">
-            <span class="wm-nav-label">Workflows</span>
-            <button :for="item in attentionViews" :key="item.name" class="wm-folder" :aria-current="attentionView === item.name ? 'page' : null" @click="selectAttention(item.name)" :disabled="mutating"><span class="mail-icon" :data-icon="mailFolderIcon(item.name)" aria-hidden="true"></span><span class="wm-folder-name" :text="item.label"></span><span :if="item.name === 'reminders' && dueReminders > 0" class="wm-folder-count" :text="dueReminders"></span></button>
-          </div>
+          <details :if="!linkedView" class="wm-nav-disclosure">
+            <summary class="wm-folder"><span class="mail-icon" data-icon="clock" aria-hidden="true"></span><span class="wm-folder-name">More views</span><span :if="dueReminders > 0" class="wm-folder-count" :text="dueReminders"></span><span class="mail-icon wm-disclosure-indicator" data-icon="right" aria-hidden="true"></span></summary>
+            <div class="wm-nav-group">
+              <button :for="item in attentionViews" :key="item.name" class="wm-folder" :aria-current="attentionView === item.name ? 'page' : null" @click="selectAttention(item.name)" :disabled="mutating"><span class="mail-icon" :data-icon="mailFolderIcon(item.name)" aria-hidden="true"></span><span class="wm-folder-name" :text="item.label"></span><span :if="item.name === 'reminders' && dueReminders > 0" class="wm-folder-count" :text="dueReminders"></span></button>
+            </div>
+          </details>
           <div :if="!linkedView && user?.can_manage_mailboxes" class="wm-nav-group">
             <span class="wm-nav-label">Server</span>
             <a class="wm-folder" href="/mailboxes"><span class="mail-icon" data-icon="shield" aria-hidden="true"></span><span class="wm-folder-name">Manage mailboxes</span></a>
@@ -803,6 +853,7 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
             <label for="categoryDestination">Future mail from <strong :text="selected?.placement?.verified_author"></strong></label>
             <div><select id="categoryDestination" x-model="categoryRule" :disabled="categoryRuleSaving || readingLoading"><option value="automatic">Use account sorting</option><option value="inbox">Inbox</option><option value="newsletters">Newsletters</option><option value="receipts">Receipts</option></select><button type="submit" class="wm-action" :disabled="categoryRuleSaving || readingLoading || categoryRule === selected?.placement?.rule">Save sender rule</button></div>
           </form>
+          <button type="button" class="wm-action wm-action--quiet" aria-haspopup="dialog" @click="openRules($event.currentTarget, selected?.placement?.verified_author)">Create rule from sender</button>
         </details>
         <details :if="!linkedView && selected?.reference && selected?.notifications && !senderReviewOpen && selected?.folder !== 'Drafts'" class="wm-notification-rules">
           <summary><span class="mail-icon" data-icon="bell" aria-hidden="true"></span>Notification rules<span class="mail-icon wm-disclosure-indicator" data-icon="right" aria-hidden="true"></span></summary>
@@ -960,6 +1011,75 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
       <label :if="!scheduleOpen" class="wm-send-delay"><span class="mail-icon" data-icon="clock" aria-hidden="true"></span>Undo Send<select aria-label="Undo Send delay" x-model.number="sendDelay" @change="saveSendPreference()" :disabled="sending || sendUncertain"><option :for="value in sendDelayOptions" :value="value" :text="value === 0 ? 'Off' : value + ' seconds'"></option></select></label>
     </footer>
   </form>
+</dialog>
+<dialog :if="rulesOpen" ref="rulesDialog" class="wm-modal wm-rules-dialog" aria-labelledby="mailRulesHeading" @cancel.prevent="handleRulesEscape()">
+  <section class="wm-rules-panel">
+    <header class="wm-account-header">
+      <h2 id="mailRulesHeading">Rules</h2>
+      <button type="button" class="wm-action" @click="closeRules()" :disabled="rules.saving()" autofocus>Close rules</button>
+    </header>
+    <div class="wm-rules-content" :aria-busy="rules.loading() || rules.saving()">
+      <p class="wm-rules-help">Rules run on new mail after spam checks and Sender Review. The first matching rule runs.</p>
+      <p :if="rules.loading()" role="status">Loading rules…</p>
+      <p :if="rules.error()" class="login-error" role="alert" :text="rules.error()"></p>
+      <p :if="rules.notice()" class="wm-rules-notice" role="status" :text="rules.notice()"></p>
+      <button :if="rules.conflict() || (!rules.saved() && rules.error())" type="button" class="wm-action" @click="rules.load()" :disabled="rules.loading() || rules.saving()">Reload rules</button>
+      <form :if="rules.saved() && rules.editing() !== null" id="mailRuleEditor" class="wm-rules-editor" @submit.prevent="saveRule()">
+        <fieldset :disabled="rules.saving()">
+          <legend :text="rules.editing() === -1 ? 'New rule' : 'Edit rule'"></legend>
+          <label for="mailRuleName">Rule name</label>
+          <input id="mailRuleName" ref="ruleNameField" type="text" x-model.trim="ruleName" maxlength="80" required>
+          <fieldset class="wm-rule-conditions">
+            <legend>When new mail matches</legend>
+            <p class="wm-rules-help">Fill in at least one condition. Every filled condition must match.</p>
+            <label for="mailRuleSender">Verified sender</label>
+            <input id="mailRuleSender" type="email" x-model.trim="ruleSender" maxlength="254" placeholder="sender@example.com">
+            <label for="mailRuleRecipient">Delivered to</label>
+            <input id="mailRuleRecipient" type="email" x-model.trim="ruleRecipient" maxlength="254" placeholder="mailbox@example.com">
+            <label for="mailRuleSubject">Subject contains</label>
+            <input id="mailRuleSubject" type="text" x-model.trim="ruleSubject" maxlength="256">
+          </fieldset>
+          <fieldset class="wm-rule-actions">
+            <legend>Then</legend>
+            <label for="mailRuleDestination">Move to</label>
+            <select id="mailRuleDestination" x-model="ruleDestination"><option value="keep">Keep in its folder</option><option value="archive">Archive</option><option value="newsletters">Newsletters</option><option value="receipts">Receipts</option></select>
+            <label class="wm-rule-check"><input type="checkbox" x-model="ruleMarkRead"> Mark as read</label>
+            <label class="wm-rule-check"><input type="checkbox" x-model="ruleFlag"> Flag</label>
+          </fieldset>
+        </fieldset>
+      </form>
+      <div :if="rules.saved() && rules.editing() === null" class="wm-rules-list">
+        <button ref="newRuleButton" type="button" class="wm-action wm-rules-primary" @click="editRule(-1)" :disabled="rules.conflict() || rules.saving() || rules.saved()?.rules.length >= rules.countLimit"><span class="mail-icon" data-icon="compose" aria-hidden="true"></span>New rule</button>
+        <p :if="rules.saved()?.rules.length === 0" class="wm-rules-help">No rules yet. Create one to handle recurring mail automatically.</p>
+        <p :if="rules.saved()?.rules.length >= rules.countLimit" class="wm-rules-help">Your mailbox has 32 rules. Delete one to add another.</p>
+        <ol :if="rules.saved()?.rules.length" role="list" aria-label="Rule order">
+          <li :for="(rule, index) in rules.saved()?.rules || []" :key="index">
+            <div class="wm-rule-summary">
+              <h3 :text="rule.name"></h3><span :if="!rule.enabled" class="wm-rules-help">Paused</span>
+              <p :text="ruleConditions(rule)"></p>
+              <p :text="ruleActions(rule)"></p>
+            </div>
+            <div class="wm-rule-buttons">
+              <button type="button" class="wm-action" @click="editRule(index)" :disabled="rules.saving() || rules.conflict()" :aria-label="'Edit ' + rule.name">Edit</button>
+              <button type="button" class="wm-action" @click="rules.setEnabled(index)" :disabled="rules.saving() || rules.conflict()" :aria-label="(rule.enabled ? 'Pause ' : 'Enable ') + rule.name" :text="rule.enabled ? 'Pause' : 'Enable'"></button>
+              <button type="button" class="wm-action mail-icon-button" @click="rules.move(index, -1)" :disabled="index === 0 || rules.saving() || rules.conflict()" :aria-label="'Move ' + rule.name + ' up'" title="Move rule up"><span class="mail-icon wm-rule-up" data-icon="down" aria-hidden="true"></span></button>
+              <button type="button" class="wm-action mail-icon-button" @click="rules.move(index, 1)" :disabled="index === rules.saved()?.rules.length - 1 || rules.saving() || rules.conflict()" :aria-label="'Move ' + rule.name + ' down'" title="Move rule down"><span class="mail-icon" data-icon="down" aria-hidden="true"></span></button>
+              <button type="button" class="wm-action" @click="rules.removing.set(index)" :disabled="rules.saving() || rules.conflict()" :aria-label="'Delete ' + rule.name">Delete</button>
+            </div>
+            <div :if="rules.removing() === index" class="wm-rule-buttons wm-rule-delete" role="group" :aria-label="'Delete ' + rule.name + '?'">
+              <span :text="'Delete “' + rule.name + '”?'"></span>
+              <button type="button" class="wm-action wm-action--danger" @click="rules.remove()" :disabled="rules.saving() || rules.conflict()">Delete rule</button>
+              <button type="button" class="wm-action" @click="rules.removing.set(null)" :disabled="rules.saving()">Keep rule</button>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </div>
+    <footer :if="rules.saved() && rules.editing() !== null" class="wm-rules-footer">
+      <button type="submit" form="mailRuleEditor" class="wm-action wm-rules-primary" :disabled="rules.saving() || rules.conflict()">Save rule</button>
+      <button type="button" class="wm-action" @click="cancelRuleEdit()" :disabled="rules.saving()">Cancel</button>
+    </footer>
+  </section>
 </dialog>
 <dialog :if="settings" ref="passwordDialog" class="wm-modal wm-password-dialog" aria-label="Account settings" @cancel.prevent="closeAccountSettings()"><div class="wm-account-panel">
 <header class="wm-account-header">

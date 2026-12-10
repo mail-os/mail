@@ -61,7 +61,7 @@ export interface AttentionStatus {
 export type CategoryRule = 'automatic' | 'inbox' | 'newsletters' | 'receipts'
 export interface MessagePlacement {
   original_folder: string
-  reason: '' | 'sender_rule' | 'mailing_list' | 'receipt_subject' | 'sender_review' | 'spam_filter' | 'junk_feedback' | 'not_junk_feedback'
+  reason: '' | 'sender_rule' | 'mailing_list' | 'receipt_subject' | 'sender_review' | 'spam_filter' | 'junk_feedback' | 'not_junk_feedback' | 'mail_rule'
   verified_author: string
   rule: CategoryRule
 }

@@ -8,6 +8,7 @@ export function installMailMenu(actions: {
   compose: () => void
   refresh: () => void
   search: () => void
+  rules: () => void
   settings: () => void
 }): Promise<boolean> {
   return menu.set({ menus: [
@@ -18,6 +19,7 @@ export function installMailMenu(actions: {
     { label: 'Mailbox', items: [
       { label: 'Get New Mail', shortcut: 'cmd+shift+n', onClick: actions.refresh },
       { label: 'Search Mail', shortcut: 'cmd+f', onClick: actions.search },
+      { label: 'Rules…', onClick: actions.rules },
     ] },
     standardMenus.window(),
   ] })

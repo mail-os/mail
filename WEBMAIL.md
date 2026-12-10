@@ -5,6 +5,28 @@ used by SMTP and IMAP. Users sign in with their full mailbox address and mail
 password. Deployments expose HTTPS through ts-cloud's native rpx integration;
 webmail provisioning, aliases, certificate issuance and renewal live in ts-cloud.
 
+## Rules
+
+Open **Rules** in the mailbox sidebar, or choose **Mailbox → Rules** in the
+macOS app. Choose **New rule**, enter a name and one or more conditions, then
+choose what to do. A rule can mark mail as read, flag it, archive it, or send it
+to Newsletters or Receipts. For example, set **Verified sender** to your
+billing address, set **Subject contains** to “invoice”, then choose **Archive**
+and **Mark as read**.
+
+All filled conditions must match. **Delivered to** matches the SMTP recipient
+and works with aliases. **Subject contains** searches the decoded subject
+without regard to ASCII letter case. You can start a rule from a verified
+sender under **Sender sorting** in the message reader.
+
+Mail checks enabled rules in order after spam checks and Sender Review. The
+first matching rule applies to new deliveries, including while the app is
+closed. Move a rule up or down to change its priority, or pause it to keep it
+for later. Flags and folders appear in webmail and IMAP.
+
+Open **More views** in the sidebar for Saved, Snoozed, Muted, and follow-up
+mail. On a phone, open **Mailboxes** to reach both Rules and More views.
+
 ## Install Mail
 
 Open Mail at your HTTPS address. In **Account → Install Mail**, find the

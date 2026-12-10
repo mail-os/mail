@@ -3,6 +3,7 @@ import { createHash, X509Certificate } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { chromium, firefox, webkit } from 'playwright'
+import { verifyInboxRules } from './webmail-rules-browser.mjs'
 
 const { MAIL_BROWSER_URL: url, MAIL_BROWSER_OWNER: owner, MAIL_BROWSER_SENDER: sender, MAIL_BROWSER_PASSWORD: password, MAIL_BROWSER_DAY: day, MAIL_BROWSER_CERT: certificate } = process.env
 const { MAIL_BROWSER_NEWCOMER: newcomer, MAIL_BROWSER_LONG_FOLDER: longFolder, MAIL_BROWSER_REVIEW_FOLDER: reviewFolder } = process.env
@@ -822,6 +823,7 @@ async function desktopJourney(page) {
   }
   await verifyAppearance(page, 'light')
   await page.locator('.wm-reader-empty').waitFor()
+  await verifyInboxRules(page)
   const divider = page.getByRole('separator', { name: 'Message list width' })
   const original = Number(await divider.getAttribute('aria-valuenow'))
   const list = page.locator('#mailListPane')
@@ -1028,6 +1030,7 @@ async function phoneJourney(page) {
   assert.equal(await toggle.getAttribute('aria-controls'), 'mailNavigation')
   assert(!await folders(page).isVisible(), 'Phone starts with the mailbox drawer closed')
   assert((await page.locator('.wm-folders').boundingBox()).height < 64, 'Closed drawer fits in a one-row header')
+  await verifyInboxRules(page, true)
   const searchRow = page.locator('.wm-search-row')
   verifyControlGaps(await verifyControlRow(searchRow, '.mail-search-field, .wm-search-filters', 44), 6)
   await screenshot(page, 'phone-inbox-dark')
