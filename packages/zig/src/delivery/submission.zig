@@ -379,6 +379,7 @@ fn acceptLocal(a: std.mem.Allocator, cfg: Delivery, db: *database.Database, from
             if (target.refusal == null and !target.interactive_remote and target.forward_allowed) try plan.forward(i, from, cfg.hostname, cfg.mail_config, identity, target.recipient);
         }
         try plan.vacationReplies(primary_count, from, cfg.hostname, cfg.mail_config, identity, now);
+        try plan.applyMailboxRules(identity, 0);
     }
     try db.acceptDelivery(.{
         .id = id,

@@ -19,6 +19,7 @@ const maildir_index = @import("../search/maildir_index.zig");
 const path = @import("../core/maildir_path.zig");
 const message_refs = @import("../storage/message_refs.zig");
 const mailbox_mime = @import("../api/webmail_maildir.zig");
+const mail_rules = @import("../message/mail_rules.zig");
 const sieve = @import("../features/sieve.zig");
 const submission_headers = @import("../message/submission.zig");
 const thread_ids = @import("../message/thread_ids.zig");
@@ -153,6 +154,33 @@ pub const Plan = struct {
 
     pub fn add(self: *Plan, target: Target) !void {
         try self.targets.append(self.allocator, target);
+    }
+
+    /// Run after admission, sender review, and decisions about forwarding and
+    /// vacation replies. A filing rule changes only the recipient's local copy.
+    pub fn applyMailboxRules(self: *Plan, sender: SenderIdentity, start: usize) !void {
+        var subject: ?[]const u8 = null;
+        for (self.targets.items[start..]) |*target| {
+            if (target.mailbox.len == 0 or target.refusal != null or target.review_copy or target.reply != null or
+                target.placement_reason == .not_junk_feedback or target.placement_reason == .spam_filter or
+                target.placement_reason == .junk_feedback) continue;
+            if (!std.mem.eql(u8, target.folder, "new") and !std.mem.eql(u8, target.folder, "Newsletters") and
+                !std.mem.eql(u8, target.folder, "Receipts")) continue;
+            const saved = try mail_rules.load(self.allocator, self.db, target.mailbox);
+            if (subject == null) {
+                for (saved.rules) |rule| {
+                    if (!rule.enabled or rule.subject.len == 0) continue;
+                    subject = try mailbox_mime.mimeHeader(self.allocator, self.raw, "Subject");
+                    break;
+                }
+            }
+            const rule = mail_rules.firstMatch(saved.rules, if (sender.verified) sender.author else "", target.recipient, subject orelse "") orelse continue;
+            target.initial_flags = rule.flags();
+            if (rule.destination.folder()) |folder| {
+                target.folder = folder;
+                target.placement_reason = .mail_rule;
+            }
+        }
     }
 
     /// Only direct, authenticated human messages can trigger vacation mail.
@@ -349,7 +377,8 @@ fn drain(allocator: Allocator, db: *Database, id: ?[]const u8, limit: usize) !vo
         }
         const filename = try std.fmt.allocPrint(a, "{d}.{s}.{d}.route.eml", .{ target.accepted_ms, target.id, target.ordinal });
         const attention = try attentionArrival(a, target.mime);
-        const notification_key = if (try db.browserNotificationsEnabled(target.mailbox))
+        const notification_key = if (std.mem.indexOfScalar(u8, target.initial_flags, 'S') == null and
+            try db.browserNotificationsEnabled(target.mailbox))
             try browserNotificationKey(a, target.mime, attention)
         else
             "";
@@ -428,9 +457,11 @@ pub fn browserNotificationKey(a: Allocator, raw: []const u8, attention: ?Databas
 fn fileTarget(a: Allocator, target: Database.PendingDelivery, filename: []const u8) ![]const u8 {
     try path.validate(target.mailbox);
     try path.validate(target.folder);
-    const dir = try std.fmt.allocPrint(a, "mail/{s}/{s}", .{ target.mailbox, target.folder });
+    const folder = if (target.initial_flags.len > 0 and std.mem.eql(u8, target.folder, "new")) "cur" else target.folder;
+    const dir = try std.fmt.allocPrint(a, "mail/{s}/{s}", .{ target.mailbox, folder });
     try fs.cwd().makePath(dir);
-    const file = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, filename });
+    const suffix = if (target.initial_flags.len > 0) try std.fmt.allocPrint(a, ":2,{s}", .{target.initial_flags}) else "";
+    const file = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, filename, suffix });
     durable.resumeWrite(a, file, target.mime) catch |err| {
         if (err == error.MaildirSyncFailed) fs.cwd().deleteFile(file) catch {};
         return err;

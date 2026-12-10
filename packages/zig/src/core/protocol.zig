@@ -2820,6 +2820,7 @@ pub const Session = struct {
             }
             const now = time_compat.timestamp();
             try plan.vacationReplies(primary_count, sender, self.config.hostname, &self.config, identity, now);
+            try plan.applyMailboxRules(identity, 0);
             const parent = blk: {
                 const proof = sent orelse break :blk null;
                 const user = self.authenticated_username orelse break :blk null;

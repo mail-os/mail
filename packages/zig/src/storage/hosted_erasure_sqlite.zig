@@ -52,6 +52,7 @@ const scopes = [_]Scope{
     .{ .table = "mail_notification_events" },
     .{ .table = "mail_category_settings" },
     .{ .table = "mail_category_rules" },
+    .{ .table = "mail_delivery_rules" },
     .{ .table = "mail_calendar_day_labels" },
     .{ .table = "mail_calendar_tasks" },
     .{ .table = "mail_calendar_tools" },

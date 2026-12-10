@@ -28,7 +28,7 @@ const by_user_id = [_][]const u8{
     "sender_review_invitations",   "sender_review_messages",    "eas_mailbox_state",            "ews_item_sync",
     "eas_mailbox_ping",            "eas_folder_stamp_aliases",  "mail_team_members",            "mail_client_passwords",
     "webmail_mfa_factors",         "webmail_mfa_enrollment",    "webmail_mfa_recovery_codes",   "webmail_mfa_session_tickets",
-    "provisioned_mailboxes",
+    "provisioned_mailboxes",       "mail_delivery_rules",
 };
 const by_username = [_][]const u8{
     "webmail_sessions", "mailbox_reset_tokens", "password_reset_tokens",    "eas_accepted_submissions",

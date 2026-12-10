@@ -783,6 +783,11 @@ pub const Database = struct {
             \\    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             \\    automatic INTEGER NOT NULL
             \\);
+            \\CREATE TABLE IF NOT EXISTS mail_delivery_rules (
+            \\    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            \\    revision INTEGER NOT NULL,
+            \\    rules_json TEXT NOT NULL
+            \\);
             \\CREATE TABLE IF NOT EXISTS mailbox_forwarding (
             \\    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             \\    address TEXT,
@@ -866,6 +871,7 @@ pub const Database = struct {
             \\    reply_author TEXT,
             \\    reply_from TEXT,
             \\    reply_mime BLOB,
+            \\    initial_flags TEXT NOT NULL DEFAULT '',
             \\    PRIMARY KEY(delivery_id,ordinal)
             \\);
             \\CREATE INDEX IF NOT EXISTS accepted_mail_retry ON accepted_mail_targets(retry_at,delivery_id) WHERE outcome='pending';
@@ -1062,6 +1068,7 @@ pub const Database = struct {
         self.exec("ALTER TABLE accepted_mail_targets ADD COLUMN reply_author TEXT") catch {};
         self.exec("ALTER TABLE accepted_mail_targets ADD COLUMN reply_from TEXT") catch {};
         self.exec("ALTER TABLE accepted_mail_targets ADD COLUMN reply_mime BLOB") catch {};
+        self.exec("ALTER TABLE accepted_mail_targets ADD COLUMN initial_flags TEXT NOT NULL DEFAULT ''") catch {};
         self.exec("ALTER TABLE mailbox_message_refs ADD COLUMN intake_folder TEXT NOT NULL DEFAULT ''") catch {};
         self.exec("ALTER TABLE mailbox_message_refs ADD COLUMN placement_reason TEXT NOT NULL DEFAULT ''") catch {};
         self.exec("ALTER TABLE mailbox_message_refs ADD COLUMN verified_author TEXT NOT NULL DEFAULT ''") catch {};
@@ -2350,6 +2357,7 @@ pub const Database = struct {
         forward_allowed: bool = true,
         review_copy: bool = false,
         placement_reason: ?categories.Reason = null,
+        initial_flags: []const u8 = "",
         refusal: ?[]const u8 = null,
         interactive_remote: bool = false,
     };
@@ -2644,7 +2652,7 @@ pub const Database = struct {
             try stmt.bind(3, envelope.from);
             _ = try stmt.step();
         }
-        const insert = try self.prepareLocked("INSERT INTO accepted_mail_targets(delivery_id,ordinal,recipient,mailbox,folder,outcome,queued_bytes,retry_at,mailbox_id,is_primary,forward_after,review_copy,placement_reason,verified_forward,reply_author,reply_from,reply_mime) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,COALESCE((SELECT id FROM users WHERE username=?4),0),?9,?10,?11,?12,?13,?14,?15,?16)");
+        const insert = try self.prepareLocked("INSERT INTO accepted_mail_targets(delivery_id,ordinal,recipient,mailbox,folder,outcome,queued_bytes,retry_at,mailbox_id,is_primary,forward_after,review_copy,placement_reason,verified_forward,reply_author,reply_from,reply_mime,initial_flags) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,COALESCE((SELECT id FROM users WHERE username=?4),0),?9,?10,?11,?12,?13,?14,?15,?16,?17)");
         defer insert.finalize();
         var has_local = false;
         var accepted_primary = false;
@@ -2685,6 +2693,7 @@ pub const Database = struct {
             try insert.bindOpt(14, if (target.reply) |reply| reply.author else null);
             try insert.bindOpt(15, if (target.reply) |reply| reply.from else null);
             if (target.reply != null and pending) try insert.bindBlob(16, target.reply.?.mime) else try insert.bindNull(16);
+            try insert.bind(17, target.initial_flags);
             _ = try insert.step();
             try insert.reset();
             if (released) |file| {
@@ -3377,7 +3386,7 @@ pub const Database = struct {
             \\FROM accepted_mail_targets t JOIN accepted_mail m ON m.id=t.delivery_id
             \\WHERE t.delivery_id=?1 AND t.ordinal=?2 AND t.mailbox_id<>0
             \\      AND ((t.folder='Sent' AND ?5=1)
-            \\           OR ((t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason IN ('junk_feedback','spam_filter'))
+            \\           OR ((t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason IN ('junk_feedback','spam_filter','mail_rule'))
             \\               AND (m.verified_author=1 OR t.placement_reason<>'' OR t.reply_author IS NOT NULL)))
             \\ON CONFLICT(user_id,folder,basename) DO UPDATE SET intake_folder=excluded.intake_folder,
             \\  placement_reason=excluded.placement_reason,verified_author=excluded.verified_author,calendar_history_checked=1
@@ -3485,7 +3494,7 @@ pub const Database = struct {
         const stmt = try self.prepareLocked(calendar_revision_insert ++ "t.mailbox_id" ++ calendar_revision_values ++
             \\FROM accepted_mail_targets t JOIN accepted_mail m ON m.id=t.delivery_id
             \\WHERE t.delivery_id=?1 AND t.ordinal=?2 AND t.mailbox_id<>0 AND t.is_primary=1
-            \\AND t.folder IN ('new','Newsletters','Receipts') AND m.verified_author=1
+            \\AND (t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason='mail_rule') AND m.verified_author=1
             \\AND t.placement_reason NOT IN ('spam_filter','junk_feedback')
         ++ calendar_revision_merge);
         defer stmt.finalize();
@@ -3620,7 +3629,7 @@ pub const Database = struct {
             \\INSERT OR IGNORE INTO accepted_mail_effects(delivery_id,ordinal,filename,size,notified)
             \\SELECT t.delivery_id,t.ordinal,?3,COALESCE(?6,length(m.mime)+t.verified_forward*?5),?4 OR NOT (t.is_primary AND t.folder='new')
             \\FROM accepted_mail_targets t JOIN accepted_mail m ON m.id=t.delivery_id
-            \\WHERE t.delivery_id=?1 AND t.ordinal=?2 AND t.folder IN ('new','Newsletters','Receipts') AND t.outcome='filed'
+            \\WHERE t.delivery_id=?1 AND t.ordinal=?2 AND (t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason='mail_rule') AND t.outcome='filed'
         );
         defer effect.finalize();
         try effect.bind(1, id);
@@ -3778,7 +3787,7 @@ pub const Database = struct {
             const learn = try self.prepareLocked(
                 \\UPDATE mail_notification_threads AS n SET wire_ids=json_insert(wire_ids,'$[#]',?3)
                 \\WHERE n.user_id=(SELECT mailbox_id FROM accepted_mail_targets
-                \\  WHERE delivery_id=?1 AND ordinal=?2 AND folder IN ('new','Newsletters','Receipts'))
+                \\  WHERE delivery_id=?1 AND ordinal=?2 AND (folder IN ('new','Newsletters','Receipts') OR placement_reason='mail_rule'))
                 \\  AND json_array_length(wire_ids)<192 AND ?3 NOT IN (SELECT value FROM json_each(wire_ids))
                 \\  AND EXISTS(SELECT 1 FROM json_each(wire_ids) a JOIN json_each(?4) b USING(value))
             );
@@ -3939,7 +3948,7 @@ pub const Database = struct {
         const event = try self.prepareLocked(
             \\SELECT t.mailbox_id,m.accepted_ms,m.author<>t.mailbox COLLATE NOCASE
             \\FROM accepted_mail_targets t JOIN accepted_mail m ON m.id=t.delivery_id
-            \\WHERE t.delivery_id=?1 AND t.ordinal=?2 AND t.mailbox_id<>0 AND t.folder IN ('new','Newsletters','Receipts')
+            \\WHERE t.delivery_id=?1 AND t.ordinal=?2 AND t.mailbox_id<>0 AND (t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason='mail_rule')
         );
         defer event.finalize();
         try event.bind(1, id);
@@ -4038,6 +4047,7 @@ pub const Database = struct {
         calendar_attendee: []const u8,
         team_reply_candidate: bool = false,
         team_sent_reply_candidate: bool = false,
+        initial_flags: []const u8,
     };
 
     pub fn pendingDelivery(self: *Database, a: std.mem.Allocator, id: ?[]const u8, now: i64) !?PendingDelivery {
@@ -4046,9 +4056,9 @@ pub const Database = struct {
         const selection =
             \\SELECT m.id,t.ordinal,t.mailbox,t.folder,COALESCE(t.reply_mime,m.mime),m.accepted_ms,
             \\       t.mailbox_id<>0 AND NOT EXISTS (SELECT 1 FROM users WHERE id=t.mailbox_id AND username=t.mailbox),t.attempts,t.review_copy,
-            \\       t.mailbox_id<>0 AND (t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason IN ('junk_feedback','spam_filter'))
+            \\       t.mailbox_id<>0 AND (t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason IN ('junk_feedback','spam_filter','mail_rule'))
             \\          AND (m.verified_author=1 OR t.placement_reason<>'' OR t.reply_author IS NOT NULL),t.verified_forward,
-            \\       IIF(t.is_primary=1 AND t.folder IN ('new','Newsletters','Receipts') AND m.verified_author=1
+            \\       IIF(t.is_primary=1 AND (t.folder IN ('new','Newsletters','Receipts') OR t.placement_reason='mail_rule') AND m.verified_author=1
             \\           AND t.placement_reason NOT IN ('spam_filter','junk_feedback'),m.author,''),
             \\       COALESCE((SELECT email FROM users WHERE id=t.mailbox_id),''),
             \\       t.is_primary=1 AND m.verified_author=1 AND t.folder IN ('new','Newsletters','Receipts')
@@ -4059,7 +4069,7 @@ pub const Database = struct {
             \\          JOIN mail_team_thread_shares s ON s.owner_id=proof.owner_id
             \\          JOIN mail_team_thread_follow f ON f.share_id=s.id
             \\          JOIN mail_team_thread_follow_sent opted ON opted.share_id=f.share_id
-            \\          WHERE proof.sent_id=m.id AND proof.owner_id=t.mailbox_id AND source.accepted_ms>f.since_ms)
+            \\          WHERE proof.sent_id=m.id AND proof.owner_id=t.mailbox_id AND source.accepted_ms>f.since_ms),t.initial_flags
             \\FROM accepted_mail_targets t JOIN accepted_mail m ON m.id=t.delivery_id
             \\WHERE t.outcome='pending' AND t.forward_after IS NULL AND t.retry_at<=?1
         ;
@@ -4086,6 +4096,7 @@ pub const Database = struct {
             .calendar_attendee = try a.dupe(u8, stmt.columnText(12)),
             .team_reply_candidate = stmt.columnInt64(13) != 0,
             .team_sent_reply_candidate = stmt.columnInt64(14) != 0,
+            .initial_flags = try a.dupe(u8, stmt.columnText(15)),
         };
     }
 

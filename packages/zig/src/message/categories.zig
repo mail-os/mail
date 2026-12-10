@@ -14,7 +14,7 @@ pub const Destination = enum {
     }
 };
 
-pub const Reason = enum { sender_rule, mailing_list, receipt_subject, sender_review, spam_filter, junk_feedback, not_junk_feedback };
+pub const Reason = enum { sender_rule, mailing_list, receipt_subject, sender_review, spam_filter, junk_feedback, not_junk_feedback, mail_rule };
 pub const Placement = struct { destination: Destination, reason: Reason };
 
 pub fn isCategory(folder: []const u8) bool {
