@@ -55,6 +55,7 @@ const service_mod = @import("webmail_service.zig");
 const sender_review = @import("webmail_sender_review.zig");
 const retention = @import("webmail_retention.zig");
 const store = @import("webmail_store.zig");
+const mail_rules = @import("../message/mail_rules.zig");
 const threads = @import("webmail_threads.zig");
 const categories = @import("../message/categories.zig");
 const local_routing = @import("../delivery/local_routing.zig");
@@ -725,6 +726,8 @@ fn handleConnection(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena
     if (std.mem.eql(u8, p, "/webmail/api/category-settings") and
         (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "PUT"))) return handleCategorySettings(server, conn, arena, req);
     if (std.mem.eql(u8, p, "/webmail/api/category-rule") and std.mem.eql(u8, req.method, "PUT")) return handleCategoryRule(server, conn, arena, req);
+    if (std.mem.eql(u8, p, "/webmail/api/rules") and
+        (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "PUT"))) return handleMailRules(server, conn, arena, req);
     if (std.mem.eql(u8, p, "/webmail/api/attention")) {
         if (std.mem.eql(u8, req.method, "GET")) return handleAttentionStatus(server, conn, arena, req);
         if (std.mem.eql(u8, req.method, "PUT")) return handleAttentionChange(server, conn, arena, req);
@@ -3917,6 +3920,27 @@ fn handleCategorySettings(server: *WebmailHttpServer, conn: *webmail_tls.Stream,
     }
     const policy = try server.db.categoryPolicy(sess.username, "");
     return sendJson(conn, arena, 200, try service_mod.json(arena, Settings{ .automatic = policy.automatic }), null);
+}
+
+fn handleMailRules(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a: std.mem.Allocator, req: Request) !void {
+    const read = std.mem.eql(u8, req.method, "GET");
+    if (!read and !isSameOrigin(req)) return sendError(conn, a, 403, "forbidden", "Cross-origin request rejected");
+    var session = (try requireSession(server, conn, a, req)) orelse return;
+    defer session.deinit(server.allocator);
+    const saved = if (read) try mail_rules.load(a, server.db, session.username) else blk: {
+        if (req.body.len > mail_rules.max_request_bytes)
+            return sendError(conn, a, 413, "rules_too_large", "The rules list is too large.");
+        const change = std.json.parseFromSliceLeaky(struct { revision: i64, rules: []mail_rules.Rule }, a, req.body, .{}) catch
+            return sendError(conn, a, 400, "invalid_rules", "Check the conditions and actions for each rule.");
+        server.db.lockMailboxes();
+        defer server.db.unlockMailboxes();
+        break :blk mail_rules.replace(a, server.db, session.username, .{ .revision = change.revision, .rules = change.rules }) catch |err| switch (err) {
+            error.InvalidMailRules => return sendError(conn, a, 400, "invalid_rules", "Use up to 32 named rules with at least one condition and one action each."),
+            error.MailRulesChanged => return sendError(conn, a, 412, "rules_changed", "Rules changed in another window. Reload the list before saving."),
+            else => return err,
+        };
+    };
+    return sendJson(conn, a, 200, try service_mod.json(a, saved), null);
 }
 
 fn handleCategoryRule(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: std.mem.Allocator, req: Request) !void {
