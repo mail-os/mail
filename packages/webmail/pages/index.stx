@@ -17,11 +17,16 @@ import { reminderDayLink, useCalendarReminders } from '../functions/use-calendar
 import { vacationStatus } from '../functions/use-vacation-settings'
 import { linkDate as snapshotDate, linkLifetimes } from '../functions/mail-public-links'
 import { teamThreadAttachment } from '../functions/use-team-threads'
+import { installMailMenu, isCraftMail, mailDialogOpen } from '../functions/desktop-menu'
+import { useMailSplit } from '../functions/use-mail-split'
 const health = useServiceHealth()
 useInterval(health.refresh, 30000, { whileVisible: true })
 useInterval(health.tick, 1000, { whileVisible: true })
 onMount(health.refresh)
 const ready = state(false)
+const craftMail = isCraftMail()
+const mailSplit = useMailSplit()
+const mailSearch = useRef('mailSearch')
 const foldersExpanded = state(false)
 const selectingMessages = state(false)
 const foldersToggle = useRef('foldersToggle')
@@ -269,6 +274,13 @@ const categoryFolders = derived(() => folders().filter(item => categoryNames.inc
 const { visibleReminders, reminderError, dismissingReminder, tickReminders, pollReminders, dismissReminder, destroyReminders } =
   useCalendarReminders(() => user()?.username, () => ready() && limits().calendarAvailable)
 async function boot() { ready.set(false); await mail.mount(); ready.set(true); void pollReminders() }
+function inboxCommand(action) {
+  return () => { if (ready() && user() && !authExpired() && !mailDialogOpen()) action() }
+}
+function focusMailSearch() {
+  if (!mailSearch.current?.getClientRects().length && reading()) closeReader()
+  nextTick(() => mailSearch.current?.focus())
+}
 useInterval(() => tick(), 1000, { whileVisible: true })
 useInterval(tickReminders, 1000, { whileVisible: true })
 useInterval(pollReminders, 30000, { whileVisible: true })
@@ -281,11 +293,20 @@ useEventListener('online', resume)
 useEventListener('focus', resume)
 useEventListener('focus', pollReminders)
 useEventListener('online', pollReminders)
-onMount(boot)
+onMount(() => {
+  mailSplit.restore()
+  if (craftMail) void installMailMenu({
+    compose: inboxCommand(() => { if (!sending() && !sendUncertain()) startComposition() }),
+    refresh: inboxCommand(() => { if (!loading() && !refreshing()) void refresh(true) }),
+    search: inboxCommand(focusMailSearch),
+    settings: inboxCommand(() => { if (!linkedView) showSettings() }),
+  }).catch(() => {})
+  return boot()
+})
 onUnmounted(() => { mail.destroy(); destroyReminders() })
 </script>
 <main :if="!ready || !user" class="wm-boot"><p role="status" :text="error || 'Opening your inbox…'"></p><button :if="error" @click="boot()">Retry connection</button></main>
-<div :if="ready && user" class="wm" :class="{ 'wm--reading': reading, 'wm--newsletter-expanded': readerExpanded, 'wm--reply-focused': followUpFocused, 'wm--reading-together': readingView }">
+<div :if="ready && user" class="wm" :class="{ 'wm--native': craftMail, 'wm--reading': reading, 'wm--newsletter-expanded': readerExpanded, 'wm--reply-focused': followUpFocused, 'wm--reading-together': readingView }">
   <aside class="wm-folders" aria-label="Mail navigation" :class="{ 'wm-folders--expanded': foldersExpanded }" @keydown.escape="closeFolders(true)">
     <div class="wm-brand"><span class="mail-app-mark" role="img" aria-label="Mail"><span class="mail-icon" data-icon="mail" aria-hidden="true"></span></span><span aria-hidden="true">Mail</span></div>
     <button ref="foldersToggle" type="button" class="wm-folders-toggle wm-action" :aria-expanded="foldersExpanded" aria-controls="mailNavigation" @click="foldersExpanded.set(!foldersExpanded())"><span class="mail-icon" data-icon="sidebar" aria-hidden="true"></span>Mailboxes<span class="mail-icon wm-mailboxes-indicator" data-icon="down" aria-hidden="true"></span></button>
@@ -348,8 +369,9 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
     <div :if="notice && (!readingView || pendingSend?.state === 'pending')" class="wm-notice" role="status"><span :text="notice"></span><button :if="!readingView && undoAction && undoRemaining > 0" class="wm-action" @click="undoLastAction()" :disabled="mutating || readingLoading || triageBusy" aria-label="Undo last action" aria-keyshortcuts="Shift+U">Undo <span aria-hidden="true" :text="'(' + undoRemaining + 's)' "></span></button><button :if="pendingSend?.state === 'pending' && sendRemaining > 0" class="wm-action" @click="cancelSend()" :disabled="cancelling" aria-label="Undo send">Undo Send <span aria-hidden="true" :text="'(' + sendRemaining + 's)' "></span></button></div>
     <div :if="dueReminders > 0 && attentionView !== 'reminders'" class="wm-notice" role="status"><span :text="dueReminders === 1 ? 'One no-reply reminder is due.' : dueReminders + ' no-reply reminders are due.'"></span><button type="button" class="wm-action" @click="selectAttention('reminders')">View reminders</button></div>
     <p :if="error && !outboxView" class="login-error wm-workspace-error" role="alert" :text="error"></p>
-    <div class="wm-columns" :class="{ 'wm-columns--invitations': senderReviewOpen && senderReviewView === 'invitations' }">
-    <section :if="!outboxView && !senderReviewOpen" class="wm-list" :class="{ 'wm-list--selecting': selectionMode }" :aria-label="libraryView ? 'Attachment library' : 'Messages'">
+    <div class="wm-columns" :class="{ 'wm-columns--resizable': !outboxView && !senderReviewOpen && !readerExpanded && !followUpFocused, 'wm-columns--invitations': senderReviewOpen && senderReviewView === 'invitations' }" :style="'--message-list-width:' + mailSplit.width() + '%'">
+    <section :if="!outboxView && !senderReviewOpen" id="mailListPane" class="wm-list" :class="{ 'wm-list--selecting': selectionMode }" :aria-label="libraryView ? 'Attachment library' : 'Messages'">
+      <div class="wm-pane-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Message list width" aria-controls="mailListPane" :aria-valuemin="mailSplit.minimum" :aria-valuemax="mailSplit.maximum" :aria-valuenow="mailSplit.width()" title="Drag to resize. Double-click to reset." @pointerdown="mailSplit.start($event)" @pointermove="mailSplit.move($event)" @lostpointercapture="mailSplit.stop($event)" @keydown="mailSplit.keydown($event)" @dblclick="mailSplit.reset()"></div>
       <header class="wm-list-head">
         <div class="wm-list-heading">
           <h1 class="wm-list-title" :text="currentFolderName"></h1>
@@ -364,7 +386,7 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
         <button :if="collectionView.shared" type="button" class="wm-action wm-action--quiet" aria-haspopup="dialog" @click="openTeamThreadDialog('collection-access', $event.currentTarget)">View access</button>
       </div>
       <form class="wm-search-form" role="search" @submit.prevent="search()">
-        <div class="wm-search-row"><div class="mail-search-field"><span class="mail-icon" data-icon="search" aria-hidden="true"></span><input type="search" class="wm-search" x-model="query" maxlength="256" :placeholder="libraryView ? 'Find a filename' : 'Search mail'" :aria-label="libraryView ? 'Search attachments' : 'Search messages'"><button type="submit" class="wm-search-submit" :disabled="loading" aria-label="Search" title="Search"><span class="mail-icon" data-icon="arrow-right" aria-hidden="true"></span></button></div><button class="wm-action mail-icon-button wm-search-filters" type="button" @click="filtersOpen.set(!filtersOpen())" :aria-expanded="filtersOpen" aria-controls="mailFilters" aria-label="Filters" title="Filters"><span class="mail-icon" data-icon="filters" aria-hidden="true"></span></button></div>
+        <div class="wm-search-row"><div class="mail-search-field"><span class="mail-icon" data-icon="search" aria-hidden="true"></span><input ref="mailSearch" type="search" class="wm-search" x-model="query" maxlength="256" :placeholder="libraryView ? 'Find a filename' : 'Search mail'" :aria-label="libraryView ? 'Search attachments' : 'Search messages'" :aria-keyshortcuts="craftMail ? 'Meta+F' : null"><button type="submit" class="wm-search-submit" :disabled="loading" aria-label="Search" title="Search"><span class="mail-icon" data-icon="arrow-right" aria-hidden="true"></span></button></div><button class="wm-action mail-icon-button wm-search-filters" type="button" @click="filtersOpen.set(!filtersOpen())" :aria-expanded="filtersOpen" aria-controls="mailFilters" aria-label="Filters" title="Filters"><span class="mail-icon" data-icon="filters" aria-hidden="true"></span></button></div>
         <div :if="filtersOpen" id="mailFilters" class="wm-filter-panel">
           <label>Sender<input type="text" x-model="filterSender" maxlength="256" placeholder="Name or email" aria-label="Filter by sender"></label>
           <label>Recipient<input type="text" x-model="filterRecipient" maxlength="256" placeholder="Name or email" aria-label="Filter by recipient"></label>
