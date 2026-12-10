@@ -30,6 +30,26 @@ the production stx build and proxies `/webmail/*` to `API_TARGET` (default
 `SMTP_ENABLE_WEBMAIL=true`, `SMTP_WEBMAIL_TLS=false`, and
 `SMTP_WEBMAIL_SECURE_COOKIES=false`.
 
+## macOS desktop
+
+Install Craft 0.0.589 or newer through Pantry and run from `packages/webmail`.
+
+```sh
+MAIL_WEBMAIL_URL=https://mail.example.com bun run desktop
+```
+
+The command builds and opens `dist/Mail OS.app` using Craft's WebKit runtime.
+It opens the webmail served by the configured mail server. The `MAIL_WEBMAIL_URL`
+default is `https://mail.stacksjs.com`. During development, run `bun run dev`
+and set the URL to `http://127.0.0.1:5173`. Set `CRAFT_BIN` to a local
+`craft-webview` executable when testing a Craft source build.
+
+Use the desktop command to open with persistent sessions and macOS sidebar
+material. The app remembers its window frame. In the inbox, use ⌘N to compose,
+⌘⇧N to check for mail, ⌘F to search, and ⌘, to open account settings. On wide
+windows, drag the message-list divider or focus it and use the arrow keys.
+Double-click it to reset the width.
+
 ## Production
 
 Run `scripts/deploy-native.sh root@HOST` from the workspace. It compiles stx

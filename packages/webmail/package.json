@@ -6,14 +6,17 @@
   "scripts": {
     "dev": "bun server.ts",
     "start": "bun server.ts",
+    "desktop": "bun desktop.ts",
     "pages": "bun serve pages/",
     "build": "bun build.ts",
     "typecheck": "tsc --project tsconfig.json"
   },
   "dependencies": {
+    "@stacksjs/desktop": "0.2.1025",
     "@stacksjs/stx": "0.2.1025",
     "@stacksjs/ts-css": "0.3.31",
     "bun-plugin-stx": "0.2.1025",
+    "craft-native": "0.0.589",
     "ical.js": "2.2.1",
     "moment-timezone": "0.6.6"
   }

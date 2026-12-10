@@ -36,9 +36,11 @@
       "name": "mail-webmail",
       "version": "0.3.26",
       "dependencies": {
+        "@stacksjs/desktop": "0.2.1025",
         "@stacksjs/stx": "0.2.1025",
         "@stacksjs/ts-css": "0.3.31",
         "bun-plugin-stx": "0.2.1025",
+        "craft-native": "0.0.589",
         "ical.js": "2.2.1",
         "moment-timezone": "0.6.6",
       },
