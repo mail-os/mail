@@ -23,9 +23,6 @@
     "packages/devtools": {
       "name": "mail-devtools",
       "version": "0.3.26",
-      "dependencies": {
-        "bun-plugin-stx": "0.2.1025",
-      },
     },
     "packages/ts": {
       "name": "@stacksjs/mail",
