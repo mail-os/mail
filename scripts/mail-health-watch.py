@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import shutil
+import smtplib
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import EmailMessage
 
 
 PATTERNS = {
@@ -189,6 +191,39 @@ def send_alert(webhook, content):
             if error.code == 429:
                 raise AlertRateLimited(discord_retry_delay(error)) from None
             raise
+
+
+def send_email_alert(to, sender, subject, content, host='127.0.0.1', port=25):
+    """Mail an alert through this host's own SMTP listener.
+
+    It reaches a mailbox this server hosts even when the internet route is
+    down, and it fails, so the event stays queued, when the listener itself
+    is what broke; Discord still carries that one.
+    """
+    message = EmailMessage()
+    message['From'] = sender
+    message['To'] = to
+    message['Subject'] = subject[:200]
+    message.set_content(content)
+    with smtplib.SMTP(host, port, timeout=15) as smtp:
+        smtp.send_message(message)
+
+
+def alert_transports(args):
+    """The configured alert destinations, in delivery order: mail, then Discord.
+
+    Mail goes first so a Discord rate limit cannot hold it back. Each event
+    records which ones have it, so a retry never repeats a delivery.
+    """
+    transports = []
+    recipient = env_setting(args.env_file, 'ALERTS_EMAIL')
+    if recipient:
+        sender = env_setting(args.env_file, 'ALERTS_EMAIL_FROM') or f'mail-health@{args.host}'
+        transports.append(('email', lambda subject, content: send_email_alert(recipient, sender, subject, content)))
+    webhook = env_setting(args.env_file, 'DISCORD_WEBHOOK_URL')
+    if webhook:
+        transports.append(('discord', lambda subject, content: send_alert(webhook, content)))
+    return transports
 
 
 # What a deploy cannot vouch for. Journal patterns record what clients and
@@ -489,16 +524,25 @@ def run(args):
     # Commit the notification before attempting delivery, so a crash cannot lose it.
     atomic_json(args.state_path, state, 0o600)
     notification_ok = False
-    webhook = ''
+    transports = []
     retry_at = state.get('alert_retry_at')
     try:
-        webhook = env_setting(args.env_file, 'DISCORD_WEBHOOK_URL')
-        if webhook and (retry_at is None or time.time() >= retry_at):
+        transports = alert_transports(args)
+        if transports and (retry_at is None or time.time() >= retry_at):
             retry_at = None
             state.pop('alert_retry_at', None)
             for event in list(state['pending'])[:4]:
                 stamp = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(event['at']))
-                send_alert(webhook, f"{args.host}: {event['summary']} ({stamp}). Open /status in webmail for checks and incident history.")
+                content = f"{args.host}: {event['summary']} ({stamp}). Open /status in webmail for checks and incident history."
+                subject = f"[Mail] {'RESOLVED' if event.get('status') == 'healthy' else 'ALERT'} {args.host}: {event['summary']}"
+                sent = set(event.get('sent', []))
+                for name, deliver in transports:
+                    if name in sent:
+                        continue
+                    deliver(subject, content)
+                    sent.add(name)
+                    event['sent'] = sorted(sent)
+                    atomic_json(args.state_path, state, 0o600)
                 state['pending'].remove(event)
                 state['last_alert_at'] = now
                 atomic_json(args.state_path, state, 0o600)
@@ -514,7 +558,7 @@ def run(args):
         # Never log the exception: transport exceptions can contain the webhook URL.
         print('Admin notification delivery failed; queued alerts will retry', flush=True)
     transport = {'name': 'Admin alert transport', 'ok': notification_ok, 'pending': len(state['pending'])}
-    if webhook and retry_at is not None:
+    if transports and retry_at is not None:
         transport['retry_at'] = retry_at
     checks.append(transport)
     status = {'schema': 1, 'checked_at': now, 'stale_after': 180,

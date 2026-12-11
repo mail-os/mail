@@ -319,6 +319,32 @@ class HealthTests(unittest.TestCase):
                 self.assertEqual(args.state_path.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(args.status_path.stat().st_mode & 0o777, 0o640)
 
+    def test_alerts_are_mailed_and_posted_and_a_retry_resends_only_what_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            env = root / 'env'
+            env.write_text('DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/private-secret\nALERTS_EMAIL=alerts@example.com\n')
+            args = types.SimpleNamespace(state_path=root/'private/state.json', status_path=root/'public/status.json',
+                                         env_file=env, storage_path=root, probe='probe.py', host='mail.example.com',
+                                         database_path=None, mailbox_path=None)
+            (root/'mail').mkdir()
+            (root/'smtp.db').touch()
+            probe = subprocess.CompletedProcess([], 0, json.dumps({'ok': False, 'checks': [{'name': 'SMTP', 'ok': False}]}).encode())
+            with patch.object(watch.subprocess, 'run', return_value=probe), patch.object(watch, 'journal_checks', return_value=[]), patch.object(watch, 'delivery_checks', return_value=[]), patch.object(watch.shutil, 'disk_usage', return_value=types.SimpleNamespace(total=10000000000, free=5000000000)):
+                with patch.object(watch, 'send_email_alert') as mailed, patch.object(watch, 'send_alert', side_effect=RuntimeError('discord down')):
+                    watch.run(args)
+                self.assertEqual(mailed.call_count, 1)
+                to, sender, subject, content = mailed.call_args.args
+                self.assertEqual((to, sender), ('alerts@example.com', 'mail-health@mail.example.com'))
+                self.assertTrue(subject.startswith('[Mail] ALERT mail.example.com: '))
+                pending = watch.load_state(args.state_path)['pending']
+                self.assertEqual([e.get('sent') for e in pending], [['email']])
+                with patch.object(watch, 'send_email_alert') as mailed, patch.object(watch, 'send_alert') as posted:
+                    watch.run(args)
+                self.assertEqual(mailed.call_count, 0)
+                self.assertEqual(posted.call_count, 1)
+                self.assertEqual(watch.load_state(args.state_path)['pending'], [])
+
     def test_discord_retry_delay_supports_header_and_fractional_json(self):
         for header, body, expected in [
             ('90', b'{"retry_after": 64.57}', 90),
