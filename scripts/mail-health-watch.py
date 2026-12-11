@@ -14,6 +14,7 @@ import re
 import shutil
 import smtplib
 import sqlite3
+import ssl
 import subprocess
 import sys
 import time
@@ -193,12 +194,14 @@ def send_alert(webhook, content):
             raise
 
 
-def send_email_alert(to, sender, subject, content, host='127.0.0.1', port=25):
-    """Mail an alert through this host's own SMTP listener.
+def send_email_alert(to, sender, subject, content, host, port=25):
+    """Mail an alert through this host's own SMTP listener, by its public name.
 
-    It reaches a mailbox this server hosts even when the internet route is
-    down, and it fails, so the event stays queued, when the listener itself
-    is what broke; Discord still carries that one.
+    The listener requires STARTTLS and its certificate names the host, so the
+    connection goes to that name and verifies it. The mailbox is hosted here,
+    so the message does not leave the machine's own listener. A refusal (the
+    listener down, a greylist window) raises and the event stays queued for
+    the next run; Discord still carries it meanwhile.
     """
     message = EmailMessage()
     message['From'] = sender
@@ -206,6 +209,7 @@ def send_email_alert(to, sender, subject, content, host='127.0.0.1', port=25):
     message['Subject'] = subject[:200]
     message.set_content(content)
     with smtplib.SMTP(host, port, timeout=15) as smtp:
+        smtp.starttls(context=ssl.create_default_context())
         smtp.send_message(message)
 
 
@@ -219,7 +223,7 @@ def alert_transports(args):
     recipient = env_setting(args.env_file, 'ALERTS_EMAIL')
     if recipient:
         sender = env_setting(args.env_file, 'ALERTS_EMAIL_FROM') or f'mail-health@{args.host}'
-        transports.append(('email', lambda subject, content: send_email_alert(recipient, sender, subject, content)))
+        transports.append(('email', lambda subject, content: send_email_alert(recipient, sender, subject, content, args.host)))
     webhook = env_setting(args.env_file, 'DISCORD_WEBHOOK_URL')
     if webhook:
         transports.append(('discord', lambda subject, content: send_alert(webhook, content)))

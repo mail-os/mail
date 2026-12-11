@@ -334,8 +334,8 @@ class HealthTests(unittest.TestCase):
                 with patch.object(watch, 'send_email_alert') as mailed, patch.object(watch, 'send_alert', side_effect=RuntimeError('discord down')):
                     watch.run(args)
                 self.assertEqual(mailed.call_count, 1)
-                to, sender, subject, content = mailed.call_args.args
-                self.assertEqual((to, sender), ('alerts@example.com', 'mail-health@mail.example.com'))
+                to, sender, subject, content, host = mailed.call_args.args
+                self.assertEqual((to, sender, host), ('alerts@example.com', 'mail-health@mail.example.com', 'mail.example.com'))
                 self.assertTrue(subject.startswith('[Mail] ALERT mail.example.com: '))
                 pending = watch.load_state(args.state_path)['pending']
                 self.assertEqual([e.get('sent') for e in pending], [['email']])
