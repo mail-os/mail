@@ -22,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 
 
 PATTERNS = {
@@ -203,12 +204,17 @@ def send_email_alert(to, sender, subject, content, host, port=25):
     listener down, a greylist window) raises and the event stays queued for
     the next run; Discord still carries it meanwhile.
     """
+    # A complete, authenticated-looking message: the spam filter junks one
+    # with no Date or Message-ID, a bare HELO, or a sender domain whose SPF
+    # does not name this host.
     message = EmailMessage()
     message['From'] = sender
     message['To'] = to
     message['Subject'] = subject[:200]
+    message['Date'] = formatdate(usegmt=True)
+    message['Message-ID'] = make_msgid(domain=sender.rpartition('@')[2] or host)
     message.set_content(content)
-    with smtplib.SMTP(host, port, timeout=15) as smtp:
+    with smtplib.SMTP(host, port, local_hostname=host, timeout=15) as smtp:
         smtp.starttls(context=ssl.create_default_context())
         smtp.send_message(message)
 
@@ -222,7 +228,9 @@ def alert_transports(args):
     transports = []
     recipient = env_setting(args.env_file, 'ALERTS_EMAIL')
     if recipient:
-        sender = env_setting(args.env_file, 'ALERTS_EMAIL_FROM') or f'mail-health@{args.host}'
+        # The inbox's own domain: this server hosts it, so its SPF names this
+        # host and the alert passes DMARC instead of landing in Junk.
+        sender = env_setting(args.env_file, 'ALERTS_EMAIL_FROM') or f"mail-health@{recipient.rpartition('@')[2]}"
         transports.append(('email', lambda subject, content: send_email_alert(recipient, sender, subject, content, args.host)))
     webhook = env_setting(args.env_file, 'DISCORD_WEBHOOK_URL')
     if webhook:

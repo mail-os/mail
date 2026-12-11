@@ -335,7 +335,7 @@ class HealthTests(unittest.TestCase):
                     watch.run(args)
                 self.assertEqual(mailed.call_count, 1)
                 to, sender, subject, content, host = mailed.call_args.args
-                self.assertEqual((to, sender, host), ('alerts@example.com', 'mail-health@mail.example.com', 'mail.example.com'))
+                self.assertEqual((to, sender, host), ('alerts@example.com', 'mail-health@example.com', 'mail.example.com'))
                 self.assertTrue(subject.startswith('[Mail] ALERT mail.example.com: '))
                 pending = watch.load_state(args.state_path)['pending']
                 self.assertEqual([e.get('sent') for e in pending], [['email']])
