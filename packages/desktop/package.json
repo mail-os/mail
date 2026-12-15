@@ -1,0 +1,22 @@
+{
+  "name": "mail-desktop",
+  "type": "module",
+  "version": "0.3.26",
+  "private": true,
+  "description": "Native macOS desktop mail app for Mail OS built with Stacks, STX, and Craft",
+  "author": "glennmichael123",
+  "license": "MIT",
+  "scripts": {
+    "desktop:build": "bun scripts/build-desktop-home.ts",
+    "desktop:dev": "bun scripts/build-desktop-home.ts --distribution development --launch",
+    "dev:agent": "bun app/Desktop/NativeAgent.ts",
+    "test": "bun test tests",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@stacksjs/desktop-build": "0.75.832",
+    "@stacksjs/stx": "0.2.1025",
+    "@stacksjs/types": "0.75.832",
+    "craft-native": "^0.0.594"
+  }
+}

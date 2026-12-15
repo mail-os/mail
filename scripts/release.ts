@@ -30,6 +30,7 @@ export const VERSIONED_MANIFESTS = [
   'package.json',
   'packages/zig/build.zig.zon',
   'packages/cloud/package.json',
+  'packages/desktop/package.json',
   'packages/devtools/package.json',
   'packages/ts/package.json',
   'packages/webmail/package.json',
