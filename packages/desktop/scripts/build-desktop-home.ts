@@ -42,7 +42,9 @@ import {
 } from '@stacksjs/desktop-build'
 import {
   buildOptimizedIcns,
+  bundleForBunThinLauncher,
   bundleForHomeApp,
+  compileThinMacosLauncher,
   compressHomeAppBundleZstd,
   HOME_APP_VERSION,
   resolveHomeAppRuntime,
@@ -223,12 +225,24 @@ async function main(): Promise<void> {
     console.log(`[mail-desktop] Reusing cached Craft AppKit host (${formatMB(statSync(hostBinary).size)})`)
   }
 
-  // 3. Resolve slim home-app runtime
-  const homeAppBinary = await resolveHomeAppRuntime('darwin-arm64', { root })
-  // eslint-disable-next-line no-console
-  console.log(`[mail-desktop] Using Home runtime v${HOME_APP_VERSION}: ${basename(homeAppBinary)}`)
+  // 3. Resolve slim home-app runtime, or fall back to ~35 KB native Mach-O thin launcher in development
+  let launcherRuntime: 'home-app' | 'thin-bun' = 'home-app'
+  let launcherBinary: string
+  try {
+    launcherBinary = await resolveHomeAppRuntime('darwin-arm64', { root })
+    // eslint-disable-next-line no-console
+    console.log(`[mail-desktop] Using Home runtime v${HOME_APP_VERSION}: ${basename(launcherBinary)}`)
+  }
+  catch (err) {
+    if (distribution === 'developer-id' && process.env.MAIL_DESKTOP_ALLOW_THIN_LAUNCHER !== '1')
+      throw err
+    launcherRuntime = 'thin-bun'
+    launcherBinary = compileThinMacosLauncher(join(work, 'mail-os-launcher'), join(work, 'launcher-src'), config.minimumSystemVersion)
+    // eslint-disable-next-line no-console
+    console.log(`[mail-desktop] home-app unavailable locally; compiled ~${formatKB(statSync(launcherBinary).size)} native Mach-O thin launcher.`)
+  }
 
-  // 4. Bundle NativeAgent.ts for home-app
+  // 4. Bundle NativeAgent.ts for the selected launcher runtime
   const launcherModule = Bun.resolveSync('@stacksjs/desktop-build/agent-launcher', root)
   const nativeAgentEntry = resolve(root, config.agent?.entry || 'app/Desktop/NativeAgent.ts')
   const agentHomeEntry = join(work, 'agent-home-entry.ts')
@@ -252,10 +266,19 @@ async function main(): Promise<void> {
   ].join('\n'))
 
   const virtualExe = join(output, `${config.appName}.app`, 'Contents', 'MacOS', config.executable)
-  const bundleJs = await bundleForHomeApp(agentHomeEntry, virtualExe, { root, minify: true })
-  const bundleZst = compressHomeAppBundleZstd(bundleJs)
-  // eslint-disable-next-line no-console
-  console.log(`[mail-desktop] Bundled NativeAgent: ${formatKB(Buffer.byteLength(bundleJs))} JS -> ${formatKB(bundleZst.byteLength)} zstd`)
+  let bundleZst: Uint8Array | null = null
+  let thinAgentJs: string | null = null
+  if (launcherRuntime === 'home-app') {
+    const bundleJs = await bundleForHomeApp(agentHomeEntry, virtualExe, { root, minify: true })
+    bundleZst = compressHomeAppBundleZstd(bundleJs)
+    // eslint-disable-next-line no-console
+    console.log(`[mail-desktop] Bundled NativeAgent: ${formatKB(Buffer.byteLength(bundleJs))} JS -> ${formatKB(bundleZst.byteLength)} zstd`)
+  }
+  else {
+    thinAgentJs = await bundleForBunThinLauncher(agentHomeEntry)
+    // eslint-disable-next-line no-console
+    console.log(`[mail-desktop] Bundled NativeAgent for thin launcher: ${formatKB(Buffer.byteLength(thinAgentJs))} JS`)
+  }
 
   // 5. Build Retina AppIcon.icns
   let optimizedIconPath: string | undefined
@@ -306,16 +329,23 @@ async function main(): Promise<void> {
     signingIdentity: identity,
     unsandboxed: !sandboxed,
     agent: {
-      launcher: homeAppBinary,
+      launcher: launcherBinary,
       manifest,
     },
     rehearsal,
   })
 
-  // 8. Stage zstd-compressed agent bundle
-  const bundleOut = join(assembled.appPath, 'Contents/Resources/launcher.bundle.js.zst')
-  writeFileSync(bundleOut, bundleZst)
-  chmodSync(bundleOut, 0o644)
+  // 8. Stage agent bundle (zstd for home-app or ESM agent.js for thin launcher)
+  if (bundleZst) {
+    const bundleOut = join(assembled.appPath, 'Contents/Resources/launcher.bundle.js.zst')
+    writeFileSync(bundleOut, bundleZst)
+    chmodSync(bundleOut, 0o644)
+  }
+  else if (thinAgentJs) {
+    const agentOut = join(assembled.appPath, 'Contents/Resources/agent.js')
+    writeFileSync(agentOut, thinAgentJs)
+    chmodSync(agentOut, 0o644)
+  }
 
   // 9. Re-sign outer app bundle
   const signArgs = [
@@ -347,8 +377,8 @@ async function main(): Promise<void> {
     bundleId: config.bundleId,
     version: config.version,
     buildNumber: config.buildNumber,
-    runtime: 'home-app',
-    homeAppVersion: HOME_APP_VERSION,
+    runtime: launcherRuntime,
+    ...(launcherRuntime === 'home-app' ? { homeAppVersion: HOME_APP_VERSION } : {}),
     webkit: false,
     signedWith: identity === '-' ? 'ad hoc' : identity,
     distribution,
