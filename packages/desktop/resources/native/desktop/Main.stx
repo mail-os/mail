@@ -1358,7 +1358,13 @@ onMount(() => {
           :style="activeSection() === 'inbox' && activeFolder() === folder.name ? 'background-color: #ffffff24' : 'background-color: transparent'"
           @click="openFolder(folder.name)"
         >
-          <Icon :symbol="folderSymbol(folder.name)" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Icon :if="folderSymbol(folder.name) === 'archivebox.fill'" symbol="archivebox.fill" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Icon :if="folderSymbol(folder.name) === 'exclamationmark.octagon.fill'" symbol="exclamationmark.octagon.fill" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Icon :if="folderSymbol(folder.name) === 'trash.fill'" symbol="trash.fill" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Icon :if="folderSymbol(folder.name) === 'tray.fill'" symbol="tray.fill" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Icon :if="folderSymbol(folder.name) === 'paperplane.fill'" symbol="paperplane.fill" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Icon :if="folderSymbol(folder.name) === 'doc.text.fill'" symbol="doc.text.fill" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Icon :if="folderSymbol(folder.name) === 'folder.fill'" symbol="folder.fill" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
           <Text class="flex-1 text-[12px]" style="color: #ffffffd8" :numberOfLines="1" :text="folder.name" />
           <Text :if="folder.unread > 0" class="font-semibold text-[10px]" style="color: #ffffffc8" :text="formatCount(folder.unread)" />
         </Pressable>
@@ -1964,7 +1970,8 @@ onMount(() => {
                 <Icon symbol="archivebox" class="h-[11px] w-[11px]" style="color: label" />
               </Pressable>
               <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction(selectedMessage()?.flags?.flagged ? 'unflag' : 'flag', selectedMessage())">
-                <Icon :symbol="selectedMessage()?.flags?.flagged ? 'star.fill' : 'star'" class="h-[11px] w-[11px]" :style="selectedMessage()?.flags?.flagged ? 'color: #f59e0b' : 'color: label'" />
+                <Icon :if="selectedMessage()?.flags?.flagged" symbol="star.fill" class="h-[11px] w-[11px]" style="color: #f59e0b" />
+                <Icon :if="!selectedMessage()?.flags?.flagged" symbol="star" class="h-[11px] w-[11px]" style="color: label" />
               </Pressable>
               <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage(), { follow_up: true }, 'Added to Follow Up.')">
                 <Icon symbol="bell.badge" class="h-[11px] w-[11px]" style="color: #fb923c" />

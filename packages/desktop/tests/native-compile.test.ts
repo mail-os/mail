@@ -7,7 +7,7 @@ const pkgRoot = resolve(import.meta.dir, '..')
 
 describe('native STX desktop screens', () => {
   test('compiles Main and Settings native screens with zero errors', async () => {
-    const { compileNativeBundle } = await import('@stacksjs/stx/native')
+    const { compileNativeBundle, compileScreenFile } = await import('@stacksjs/stx/native')
     const work = mkdtempSync(join(tmpdir(), 'mail-desktop-stx-'))
     try {
       const outFile = join(work, 'native-screen.js')
@@ -31,6 +31,13 @@ describe('native STX desktop screens', () => {
       expect(output).toContain('inbox-split')
       expect(output).toContain('mail-composer')
       expect(output).toContain('Mail OS Settings')
+
+      for (const screen of ['Main.stx', 'Settings.stx']) {
+        const ir = await compileScreenFile(join(pkgRoot, 'resources/native/desktop', screen), {
+          componentsDir: join(pkgRoot, 'resources/components'),
+        })
+        expect(JSON.stringify(ir.document)).not.toContain('questionmark.square.dashed')
+      }
     }
     finally {
       rmSync(work, { recursive: true, force: true })
