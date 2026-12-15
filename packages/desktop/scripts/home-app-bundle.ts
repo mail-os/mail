@@ -362,6 +362,17 @@ export function compileThinMacosLauncher(outBinary: string, scratch: string, min
   return outBinary
 }
 
+export function ensurePackagedApiUrl(craftAppJsonPath: string, port?: number): boolean {
+  if (!port || !fs.existsSync(craftAppJsonPath))
+    return false
+  const craftApp = JSON.parse(fs.readFileSync(craftAppJsonPath, 'utf8')) as Record<string, unknown>
+  if (craftApp.apiUrl)
+    return false
+  craftApp.apiUrl = `http://127.0.0.1:${port}`
+  fs.writeFileSync(craftAppJsonPath, `${JSON.stringify(craftApp, null, 2)}\n`)
+  return true
+}
+
 export async function bundleForBunThinLauncher(entrypoint: string): Promise<string> {
   const built = await Bun.build({
     entrypoints: [entrypoint],

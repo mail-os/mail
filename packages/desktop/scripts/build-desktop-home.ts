@@ -46,6 +46,7 @@ import {
   bundleForHomeApp,
   compileThinMacosLauncher,
   compressHomeAppBundleZstd,
+  ensurePackagedApiUrl,
   HOME_APP_VERSION,
   resolveHomeAppRuntime,
 } from './home-app-bundle'
@@ -346,6 +347,10 @@ async function main(): Promise<void> {
     writeFileSync(agentOut, thinAgentJs)
     chmodSync(agentOut, 0o644)
   }
+
+  // Ensure packaged craft-app.json includes the local HTTP agent apiUrl
+  // (packaged Release builds ignore CLI --api-url overrides).
+  ensurePackagedApiUrl(join(assembled.appPath, 'Contents/Resources/craft-app.json'), effectiveConfig.agent.port)
 
   // 9. Re-sign outer app bundle
   const signArgs = [
