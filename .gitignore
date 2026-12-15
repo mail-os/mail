@@ -50,6 +50,10 @@ zig-pkg/
 /packages/webmail/.stx
 /packages/webmail/node_modules
 /packages/webmail/dist
+/packages/desktop/.stx
+/packages/desktop/node_modules
+/packages/desktop/dist
+/packages/desktop/storage
 /packages/zig/src/api/webmail_dist
 pantry
 
