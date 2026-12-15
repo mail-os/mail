@@ -15,7 +15,7 @@
   },
   "dependencies": {
     "@stacksjs/desktop-build": "0.75.832",
-    "@stacksjs/stx": "0.2.1025",
+    "@stacksjs/stx": "0.2.1034",
     "@stacksjs/types": "0.75.832",
     "craft-native": "^0.0.594"
   }
