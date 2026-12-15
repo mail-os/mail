@@ -401,6 +401,16 @@ export async function fetchUpcomingCalendarEvents(fetcher?: typeof fetch): Promi
   }
 }
 
+export async function openMailAttachment(
+  input: { uid: number, folder: string, index: number, filename: string, reference?: string | null },
+  fetcher?: typeof fetch,
+): Promise<{ ok: boolean, path: string, filename: string, size: number }> {
+  return requestJson('/__desktop/attachments/open', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  }, fetcher)
+}
+
 export function parseRecipientList(input: string): string[] {
   const raw = String(input || '')
     .split(/[,;\n]+/)
