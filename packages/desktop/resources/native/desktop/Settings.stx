@@ -1,0 +1,471 @@
+<script client>
+import type { MailAccount, MailDesktopSettings } from '../mail-types'
+import {
+  DEFAULT_MAIL_URL,
+  fetchAccountsSnapshot,
+  MailClientError,
+  readEventText,
+  removeMailAccount,
+  selectMailAccount,
+  signInAccount,
+  updateDesktopSettings,
+  updateMailProfile,
+  verifyMailAccount,
+} from '../mail-client'
+import type { DesktopUpdateStatus } from '../desktop-sync'
+import {
+  checkDesktopUpdate,
+  getAppVersionLabel,
+  getDesktopUpdateStatus,
+  getInitialWindowParam,
+  getLaunchAtLogin,
+  installDesktopUpdate,
+  notifyOtherWindows,
+  onDesktopMessage,
+  onDesktopUpdateChange,
+  openExternalUrl,
+  relaunchDesktopForUpdate,
+  setLaunchAtLogin,
+  setRefreshIntervalSec,
+} from '../desktop-sync'
+
+const initialPaneParam = getInitialWindowParam('pane') || 'accounts'
+const currentPane = state(initialPaneParam)
+
+const accounts = state<MailAccount[]>([])
+const activeAccountId = state('')
+const settings = state<MailDesktopSettings>({
+  refreshIntervalSec: 30,
+  markReadOnOpen: true,
+  undoSendSeconds: 5,
+  defaultSignature: '',
+  compactDensity: false,
+})
+
+const activeAccount = derived<MailAccount | null>(() => {
+  const list = accounts()
+  const id = activeAccountId()
+  return list.find(a => a.id === id) ?? list[0] ?? null
+})
+
+// Profile editing & verification
+const profileNameInput = state('')
+const profileSigInput = state('')
+const statusNotice = state('')
+const verifyBusy = state(false)
+const verifySummary = state('')
+
+// Add account form
+const formServerUrl = state(DEFAULT_MAIL_URL)
+const formName = state('')
+const formEmail = state('')
+const formPassword = state('')
+const formFactor = state('')
+const formNewPassword = state('')
+const formNeedsFactor = state(false)
+const formNeedsPasswordChange = state(false)
+const formBusy = state(false)
+const formNotice = state('')
+
+// General / Updates
+const defaultSigInput = state('')
+const launchAtLogin = state(false)
+const appVersion = getAppVersionLabel()
+const updateStatus = state<DesktopUpdateStatus | null>(null)
+
+const updateBadge = derived<string>(() => {
+  const s = updateStatus()
+  if (!s || !s.selfUpdating)
+    return ''
+  return s.state === 'available' || s.state === 'installed' ? '1' : ''
+})
+
+async function reloadSnapshot(): Promise<void> {
+  try {
+    const snap = await fetchAccountsSnapshot()
+    accounts.set(snap.accounts)
+    activeAccountId.set(snap.activeAccountId)
+    settings.set(snap.settings)
+    defaultSigInput.set(snap.settings.defaultSignature || '')
+    const cur = snap.accounts.find(a => a.id === snap.activeAccountId) ?? snap.accounts[0] ?? null
+    profileNameInput.set(cur?.name || '')
+    profileSigInput.set(cur?.signature || '')
+  }
+  catch (err) {
+    statusNotice.set(err instanceof Error ? err.message : 'Could not load accounts.')
+  }
+}
+
+async function handleVerifyActive(): Promise<void> {
+  const acc = activeAccount()
+  if (!acc || verifyBusy())
+    return
+  verifyBusy.set(true)
+  verifySummary.set('')
+  try {
+    const res = await verifyMailAccount(acc.id)
+    if (res.ok && res.authenticated)
+      verifySummary.set(`Connected (${res.latencyMs ?? 0} ms)`)
+    else
+      verifySummary.set(res.message || 'Session expired. Sign in again.')
+  }
+  catch (err) {
+    verifySummary.set(err instanceof Error ? err.message : 'Connection failed.')
+  }
+  finally {
+    verifyBusy.set(false)
+  }
+}
+
+async function handleSaveActiveProfile(): Promise<void> {
+  const acc = activeAccount()
+  if (!acc)
+    return
+  try {
+    const snap = await updateMailProfile({
+      id: acc.id,
+      name: profileNameInput(),
+      signature: profileSigInput(),
+    })
+    accounts.set(snap.accounts)
+    statusNotice.set('Saved account profile.')
+    notifyOtherWindows({ type: 'mailos:accounts-changed' })
+  }
+  catch (err) {
+    statusNotice.set(err instanceof Error ? err.message : 'Could not save profile.')
+  }
+}
+
+async function handleSwitchAccount(id: string): Promise<void> {
+  try {
+    const snap = await selectMailAccount(id)
+    accounts.set(snap.accounts)
+    activeAccountId.set(snap.activeAccountId)
+    const cur = snap.accounts.find(a => a.id === snap.activeAccountId)
+    profileNameInput.set(cur?.name || '')
+    profileSigInput.set(cur?.signature || '')
+    statusNotice.set(`Switched to ${cur?.email || 'account'}.`)
+    notifyOtherWindows({ type: 'mailos:accounts-changed' })
+  }
+  catch (err) {
+    statusNotice.set(err instanceof Error ? err.message : 'Could not switch account.')
+  }
+}
+
+async function handleRemoveAccount(id: string): Promise<void> {
+  try {
+    const snap = await removeMailAccount(id)
+    accounts.set(snap.accounts)
+    activeAccountId.set(snap.activeAccountId)
+    statusNotice.set('Account removed.')
+    notifyOtherWindows({ type: 'mailos:accounts-changed' })
+  }
+  catch (err) {
+    statusNotice.set(err instanceof Error ? err.message : 'Could not remove account.')
+  }
+}
+
+async function handleAddAccountSignIn(): Promise<void> {
+  if (formBusy())
+    return
+  formNotice.set('')
+  if (!formEmail().trim() || !formPassword()) {
+    formNotice.set('Enter your email address and password.')
+    return
+  }
+  formBusy.set(true)
+  try {
+    const res = await signInAccount({
+      serverUrl: formServerUrl(),
+      username: formEmail().trim(),
+      password: formPassword(),
+      name: formName().trim() || undefined,
+      ...(formNeedsFactor() && formFactor().trim() ? { factor: formFactor().trim() } : {}),
+      ...(formNeedsPasswordChange() && formNewPassword() ? { newPassword: formNewPassword() } : {}),
+    })
+    if (res.passwordChanged) {
+      formNeedsPasswordChange.set(false)
+      formPassword.set('')
+      formNewPassword.set('')
+      formNotice.set('Password updated. Sign in with your new password.')
+      return
+    }
+    accounts.set(res.accounts)
+    activeAccountId.set(res.activeAccountId)
+    formPassword.set('')
+    formFactor.set('')
+    formNeedsFactor.set(false)
+    formNeedsPasswordChange.set(false)
+    formNotice.set(`Connected ${res.account?.email || formEmail()}.`)
+    notifyOtherWindows({ type: 'mailos:accounts-changed' })
+    currentPane.set('accounts')
+  }
+  catch (err) {
+    if (err instanceof MailClientError && err.code === 'factor_required') {
+      formNeedsFactor.set(true)
+      formNotice.set('Enter your 2FA authenticator or recovery code.')
+    }
+    else if (err instanceof MailClientError && err.code === 'password_change_required') {
+      formNeedsPasswordChange.set(true)
+      formNotice.set('A new password is required by this server.')
+    }
+    else {
+      formNotice.set(err instanceof Error ? err.message : 'Sign in failed.')
+    }
+  }
+  finally {
+    formBusy.set(false)
+  }
+}
+
+async function patchSettings(patch: Partial<MailDesktopSettings>): Promise<void> {
+  try {
+    const snap = await updateDesktopSettings(patch)
+    settings.set(snap.settings)
+    if (typeof patch.refreshIntervalSec === 'number')
+      setRefreshIntervalSec(patch.refreshIntervalSec)
+    notifyOtherWindows({ type: 'mailos:settings-changed' })
+  }
+  catch (err) {
+    statusNotice.set(err instanceof Error ? err.message : 'Could not save setting.')
+  }
+}
+
+async function toggleLaunchAtLogin(): Promise<void> {
+  const next = await setLaunchAtLogin(!launchAtLogin())
+  launchAtLogin.set(next)
+}
+
+onMount(() => {
+  void reloadSnapshot()
+  void getLaunchAtLogin().then(v => launchAtLogin.set(v))
+  void getDesktopUpdateStatus().then(st => updateStatus.set(st))
+  const stopUpdates = onDesktopUpdateChange(st => updateStatus.set(st))
+  const stopMessages = onDesktopMessage((msg: Record<string, any>) => {
+    if (msg.type === 'mailos:settings-pane' && typeof msg.pane === 'string')
+      currentPane.set(msg.pane)
+    else if (msg.type === 'mailos:accounts-changed')
+      void reloadSnapshot()
+  })
+  return () => {
+    stopUpdates()
+    stopMessages()
+  }
+})
+</script>
+
+<SettingsWindow title="Mail OS Settings" :pane="currentPane()" initialPane="accounts" storageKey="mailos-settings">
+  <template #sidebar>
+    <SettingsSidebarGroup>
+      <SettingsSidebarItem id="accounts" label="Accounts" symbol="envelope.fill" tone="blue" keywords="accounts mailbox switch profile signature" />
+      <SettingsSidebarItem id="add" label="Add Account" symbol="plus.circle.fill" tone="green" keywords="sign in connect server mfa password" />
+      <SettingsSidebarItem id="compose" label="Composing & Sync" symbol="paperplane.fill" tone="purple" keywords="refresh interval undo send signature read" />
+    </SettingsSidebarGroup>
+    <SettingsSidebarGroup>
+      <SettingsSidebarItem id="general" label="General" symbol="gearshape.fill" tone="grey" :badge="updateBadge()" keywords="login startup about update version" />
+    </SettingsSidebarGroup>
+  </template>
+
+  <!-- PANE 1: ACCOUNTS -->
+  <SettingsPane id="accounts" title="Accounts" :active="true" keywords="accounts mailbox profile">
+    <SettingsPaneHeader
+      symbol="envelope.fill"
+      tone="blue"
+      title="Mail Accounts"
+      description="Manage your connected Mail OS mailboxes, per-account signatures, and active session health."
+    />
+
+    <SettingsGroup header="Active Mailbox" :footer="verifySummary() || statusNotice()">
+      <SettingsRow
+        :label="activeAccount() ? activeAccount()!.name : 'No account connected'"
+        :description="activeAccount() ? (activeAccount()!.email + ' · ' + activeAccount()!.serverUrl) : 'Add an account in the Add Account pane to begin.'"
+        symbol="checkmark.circle.fill"
+        tone="blue"
+        setting="active-mailbox"
+      >
+        <View class="flex-row gap-[6px] items-center">
+          <Pressable :if="activeAccount()" class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleVerifyActive()">
+            <Text class="font-medium text-[12px]" style="color: label" :text="verifyBusy() ? 'Checking…' : 'Verify'" />
+          </Pressable>
+          <Pressable class="items-center justify-center px-[10px] h-[26px] rounded-[6px]" style="background-color: #2563eb" @click="currentPane.set('add')">
+            <Text class="font-medium text-[12px]" style="color: #ffffff" :text="'Add Account'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+
+      <SettingsRow :if="activeAccount()" label="Display Name" description="Shown in the sidebar account switcher." setting="account-name">
+        <View class="flex-row gap-[6px] items-center">
+          <TextInput class="px-[8px] h-[26px] w-[180px] text-[12px] border rounded-[6px]" style="border-color: separator" :value="profileNameInput()" @input="profileNameInput.set(readEventText($event))" />
+          <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleSaveActiveProfile()">
+            <Text class="font-medium text-[12px]" style="color: label" :text="'Save'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+
+      <SettingsRow :if="activeAccount()" label="Account Signature" description="Appended automatically when sending from this mailbox." setting="account-signature" multiline>
+        <View class="flex-row gap-[6px] items-center">
+          <TextInput class="px-[8px] h-[26px] w-[180px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="Best, Glenn" :value="profileSigInput()" @input="profileSigInput.set(readEventText($event))" />
+          <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleSaveActiveProfile()">
+            <Text class="font-medium text-[12px]" style="color: label" :text="'Save'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+    </SettingsGroup>
+
+    <SettingsGroup header="Connected Accounts">
+      <SettingsRow :if="accounts().length === 0" label="No accounts yet" description="Click Add Account to sign in to mail.stacksjs.com or your own Mail OS server." setting="no-accounts" />
+      <SettingsRow
+        :for="acc in accounts()"
+        :key="acc.id"
+        :label="acc.name"
+        :description="acc.email + ' · ' + acc.serverUrl.replace(/^https?:\/\//, '')"
+        :setting="'acc-' + acc.id"
+      >
+        <View class="flex-row gap-[8px] items-center">
+          <Pressable :if="activeAccount()?.id !== acc.id" class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleSwitchAccount(acc.id)">
+            <Text class="font-medium text-[12px]" style="color: label" :text="'Use'" />
+          </Pressable>
+          <View :if="activeAccount()?.id === acc.id" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #2563eb22">
+            <Text class="font-semibold text-[11px]" style="color: #3b82f6" :text="'Active'" />
+          </View>
+          <Pressable class="items-center justify-center px-[8px] h-[26px] rounded-[6px]" @click="handleRemoveAccount(acc.id)">
+            <Text class="text-[12px]" style="color: #ef4444" :text="'Remove'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+    </SettingsGroup>
+  </SettingsPane>
+
+  <!-- PANE 2: ADD ACCOUNT -->
+  <SettingsPane id="add" title="Add Account" keywords="sign in connect server">
+    <SettingsPaneHeader
+      symbol="plus.circle.fill"
+      tone="green"
+      title="Connect Mail OS Account"
+      description="Sign in with your Mail OS email and password. Session cookies stay local on this Mac."
+    />
+
+    <SettingsGroup header="Mailbox Credentials" :footer="formNotice()">
+      <SettingsRow label="Server URL" description="HTTPS origin of your Mail OS server (or localhost HTTP for dev)." setting="add-server">
+        <TextInput class="px-[8px] h-[28px] w-[220px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="https://mail.stacksjs.com" :value="formServerUrl()" @input="formServerUrl.set(readEventText($event))" />
+      </SettingsRow>
+      <SettingsRow label="Display Label" description="Optional friendly name (e.g. Work, Personal)." setting="add-label">
+        <TextInput class="px-[8px] h-[28px] w-[220px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="Work Mail" :value="formName()" @input="formName.set(readEventText($event))" />
+      </SettingsRow>
+      <SettingsRow label="Email Address" description="Your canonical Mail OS mailbox username." setting="add-email">
+        <TextInput class="px-[8px] h-[28px] w-[220px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="you@stacksjs.com" :value="formEmail()" @input="formEmail.set(readEventText($event))" />
+      </SettingsRow>
+      <SettingsRow label="Password" description="Same password used for Webmail / IMAP." setting="add-password">
+        <TextInput class="px-[8px] h-[28px] w-[220px] text-[12px] border rounded-[6px]" style="border-color: separator" :secure="true" placeholder="••••••••" :value="formPassword()" @input="formPassword.set(readEventText($event))" />
+      </SettingsRow>
+      <SettingsRow :if="formNeedsFactor()" label="2FA Code" description="Authenticator or recovery code." setting="add-factor">
+        <TextInput class="px-[8px] h-[28px] w-[220px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="123456" :value="formFactor()" @input="formFactor.set(readEventText($event))" />
+      </SettingsRow>
+      <SettingsRow :if="formNeedsPasswordChange()" label="New Password" description="Set a new password required by this mailbox." setting="add-new-password">
+        <TextInput class="px-[8px] h-[28px] w-[220px] text-[12px] border rounded-[6px]" style="border-color: separator" :secure="true" placeholder="New password" :value="formNewPassword()" @input="formNewPassword.set(readEventText($event))" />
+      </SettingsRow>
+      <SettingsRow label="Authenticate" description="Verifies credentials and saves the mailbox session." setting="add-submit">
+        <Pressable class="items-center justify-center px-[14px] h-[28px] rounded-[7px]" style="background-color: #2563eb" @click="handleAddAccountSignIn()">
+          <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="formBusy() ? 'Signing In…' : 'Sign In & Connect'" />
+        </Pressable>
+      </SettingsRow>
+    </SettingsGroup>
+  </SettingsPane>
+
+  <!-- PANE 3: COMPOSING & SYNC -->
+  <SettingsPane id="compose" title="Composing & Sync" keywords="refresh undo send mark read">
+    <SettingsPaneHeader
+      symbol="paperplane.fill"
+      tone="purple"
+      title="Composing & Sync"
+      description="Tune background mail polling, undo-send delay, reading behavior, and default signatures."
+    />
+
+    <SettingsGroup header="Background Sync">
+      <SettingsRow label="Check for New Mail" description="How often Mail OS checks the active mailbox." setting="sync-interval">
+        <View class="flex-row gap-[4px]">
+          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 15 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 15 })">
+            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 15 ? 'color: #ffffff' : 'color: label'" :text="'15s'" />
+          </Pressable>
+          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 30 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 30 })">
+            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 30 ? 'color: #ffffff' : 'color: label'" :text="'30s'" />
+          </Pressable>
+          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 60 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 60 })">
+            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 60 ? 'color: #ffffff' : 'color: label'" :text="'60s'" />
+          </Pressable>
+          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 0 })">
+            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 0 ? 'color: #ffffff' : 'color: label'" :text="'Manual'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+      <SettingsRow label="Mark as Read on Open" description="Automatically mark unread messages as read when opened." setting="mark-read">
+        <Pressable class="px-[10px] h-[24px] items-center justify-center rounded-full" :style="settings().markReadOnOpen ? 'background-color: #10b981' : 'background-color: #80808030'" @click="patchSettings({ markReadOnOpen: !settings().markReadOnOpen })">
+          <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="settings().markReadOnOpen ? 'On' : 'Off'" />
+        </Pressable>
+      </SettingsRow>
+    </SettingsGroup>
+
+    <SettingsGroup header="Composing">
+      <SettingsRow label="Undo Send Delay" description="Hold outgoing messages in Outbox briefly so you can cancel." setting="undo-send">
+        <View class="flex-row gap-[4px]">
+          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().undoSendSeconds === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 0 })">
+            <Text class="text-[11px]" :style="settings().undoSendSeconds === 0 ? 'color: #ffffff' : 'color: label'" :text="'Off'" />
+          </Pressable>
+          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().undoSendSeconds === 5 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 5 })">
+            <Text class="text-[11px]" :style="settings().undoSendSeconds === 5 ? 'color: #ffffff' : 'color: label'" :text="'5s'" />
+          </Pressable>
+          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().undoSendSeconds === 10 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 10 })">
+            <Text class="text-[11px]" :style="settings().undoSendSeconds === 10 ? 'color: #ffffff' : 'color: label'" :text="'10s'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+      <SettingsRow label="Default Signature" description="Fallback signature when an account has no custom signature." setting="default-sig">
+        <View class="flex-row gap-[6px] items-center">
+          <TextInput class="px-[8px] h-[26px] w-[180px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="Sent from Mail OS" :value="defaultSigInput()" @input="defaultSigInput.set(readEventText($event))" />
+          <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="patchSettings({ defaultSignature: defaultSigInput() })">
+            <Text class="font-medium text-[12px]" style="color: label" :text="'Save'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+    </SettingsGroup>
+  </SettingsPane>
+
+  <!-- PANE 4: GENERAL & UPDATES -->
+  <SettingsPane id="general" title="General" keywords="login startup updates version">
+    <SettingsPaneHeader
+      symbol="gearshape.fill"
+      tone="grey"
+      title="General"
+      description="macOS integration, startup behavior, and Mail OS desktop updates."
+    />
+
+    <SettingsGroup header="System">
+      <SettingsRow label="Launch at Login" description="Start Mail OS automatically when you log in to macOS." setting="launch-at-login">
+        <Pressable class="px-[10px] h-[24px] items-center justify-center rounded-full" :style="launchAtLogin() ? 'background-color: #10b981' : 'background-color: #80808030'" @click="toggleLaunchAtLogin()">
+          <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="launchAtLogin() ? 'Enabled' : 'Disabled'" />
+        </Pressable>
+      </SettingsRow>
+      <SettingsRow label="Webmail Fallback" description="Open the active Mail OS server in your default browser." setting="open-webmail">
+        <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="openExternalUrl(activeAccount()?.serverUrl || DEFAULT_MAIL_URL)">
+          <Text class="font-medium text-[12px]" style="color: label" :text="'Open Webmail'" />
+        </Pressable>
+      </SettingsRow>
+    </SettingsGroup>
+
+    <SettingsGroup header="About Mail OS">
+      <SettingsRow label="Version" :description="'Mail OS Desktop ' + appVersion + ' · Stacks + Craft Pure Native AppKit'" setting="app-version">
+        <View class="flex-row gap-[6px]">
+          <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="void checkDesktopUpdate().then(st => updateStatus.set(st))">
+            <Text class="font-medium text-[12px]" style="color: label" :text="'Check Updates'" />
+          </Pressable>
+          <Pressable :if="updateStatus()?.state === 'available'" class="items-center justify-center px-[10px] h-[26px] rounded-[6px]" style="background-color: #2563eb" @click="void installDesktopUpdate().then(st => updateStatus.set(st))">
+            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Install'" />
+          </Pressable>
+          <Pressable :if="updateStatus()?.state === 'installed'" class="items-center justify-center px-[10px] h-[26px] rounded-[6px]" style="background-color: #10b981" @click="relaunchDesktopForUpdate()">
+            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Relaunch'" />
+          </Pressable>
+        </View>
+      </SettingsRow>
+    </SettingsGroup>
+  </SettingsPane>
+</SettingsWindow>

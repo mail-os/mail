@@ -1,0 +1,2435 @@
+<script client>
+import type {
+  MailAccount,
+  MailAddressBookCard,
+  MailCalendarEvent,
+  MailComposeDraft,
+  MailContact,
+  MailDesktopSettings,
+  MailFolder,
+  MailInboxRule,
+  MailMessageDetail,
+  MailMessageSummary,
+  MailOutboxSummary,
+  MailRuleDestination,
+  MailSenderReviewItem,
+  MailSenderReviewStatus,
+} from '../mail-types'
+import {
+  buildReplyDraft,
+  cancelOutboxMessage,
+  computeInboxHealthScore,
+  createAddressBookContact,
+  createEmptyDraft,
+  decideSenderReview,
+  DEFAULT_MAIL_URL,
+  extractReadableBody,
+  fetchAccountsSnapshot,
+  fetchAddressBook,
+  fetchContacts,
+  fetchFolders,
+  fetchInboxRules,
+  fetchMessageDetail,
+  fetchMessages,
+  fetchOutbox,
+  fetchSenderReview,
+  fetchSenderReviewStatus,
+  fetchUpcomingCalendarEvents,
+  filterAndSortMessages,
+  formatBytes,
+  formatCount,
+  formatRelativeDate,
+  MailClientError,
+  parseSenderDisplay,
+  performBulkAction,
+  readEventText,
+  saveInboxRules,
+  saveMailDraft,
+  selectMailAccount,
+  sendMailMessage,
+  signInAccount,
+  undoBulkAction,
+  updateMessageAttention,
+} from '../mail-client'
+import {
+  copyToClipboard,
+  getDesktopUpdateStatus,
+  getRefreshIntervalSec,
+  notifyOtherWindows,
+  onDesktopCommand,
+  onDesktopMessage,
+  onDesktopUpdateChange,
+  openExternalUrl,
+  openNativeSettingsWindow,
+  setNativeAppMenus,
+} from '../desktop-sync'
+
+type Section = 'overview' | 'inbox' | 'attention' | 'sent' | 'screener' | 'contacts'
+type MessageFilter = 'all' | 'unread' | 'flagged' | 'attachments'
+type SortMode = 'newest' | 'oldest' | 'unreadFirst'
+type AttentionTab = 'flagged' | 'follow_up' | 'snoozed' | 'saved'
+type SentTab = 'sent' | 'drafts' | 'outbox'
+
+interface SectionTheme {
+  canvasFrom: string
+  canvasVia: string
+  canvasTo: string
+  accent: string
+  badgeText: string
+}
+
+const SECTION_THEMES: Record<Section, SectionTheme> = {
+  overview: {
+    canvasFrom: '#0B0D14',
+    canvasVia: '#111E3A',
+    canvasTo: '#1E3A70',
+    accent: '#60A5FA',
+    badgeText: '#1E3A70',
+  },
+  inbox: {
+    canvasFrom: '#0B0D14',
+    canvasVia: '#102242',
+    canvasTo: '#1D4ED8',
+    accent: '#3B82F6',
+    badgeText: '#1D4ED8',
+  },
+  attention: {
+    canvasFrom: '#0B0D14',
+    canvasVia: '#331F0E',
+    canvasTo: '#783C12',
+    accent: '#F59E0B',
+    badgeText: '#783C12',
+  },
+  sent: {
+    canvasFrom: '#0B0D14',
+    canvasVia: '#0D2B2A',
+    canvasTo: '#115E59',
+    accent: '#14B8A6',
+    badgeText: '#115E59',
+  },
+  screener: {
+    canvasFrom: '#0B0D14',
+    canvasVia: '#221438',
+    canvasTo: '#5B21B6',
+    accent: '#A78BFA',
+    badgeText: '#5B21B6',
+  },
+  contacts: {
+    canvasFrom: '#0B0D14',
+    canvasVia: '#162033',
+    canvasTo: '#334155',
+    accent: '#38BDF8',
+    badgeText: '#1E293B',
+  },
+}
+
+// Navigation & shell state
+const activeSection = state<Section>('overview')
+const activeTheme = derived<SectionTheme>(() => SECTION_THEMES[activeSection()])
+const rootCanvasStyle = derived<string>(() => {
+  const t = activeTheme()
+  return `gradient-direction: to-br; gradient-from: ${t.canvasFrom}; gradient-via: ${t.canvasVia}; gradient-to: ${t.canvasTo}`
+})
+
+// Accounts & Settings
+const accounts = state<MailAccount[]>([])
+const activeAccountId = state<string>('')
+const desktopSettings = state<MailDesktopSettings>({
+  refreshIntervalSec: 30,
+  markReadOnOpen: true,
+  undoSendSeconds: 5,
+  defaultSignature: '',
+  compactDensity: false,
+})
+const activeAccount = derived<MailAccount | null>(() => {
+  const list = accounts()
+  const id = activeAccountId()
+  return list.find(a => a.id === id) ?? list[0] ?? null
+})
+const switcherOpen = state(false)
+const accountSearch = state('')
+const hasPendingUpdate = state(false)
+
+// Sign-in form (Overview unconnected hero)
+const loginServerUrl = state(DEFAULT_MAIL_URL)
+const loginEmail = state('')
+const loginPassword = state('')
+const loginFactor = state('')
+const loginNewPassword = state('')
+const loginNeedsFactor = state(false)
+const loginNeedsPasswordChange = state(false)
+const loginBusy = state(false)
+const loginError = state('')
+
+// Sync & feedback
+const loading = state(false)
+const errorText = state('')
+const fetchedAt = state('')
+const actionFeedback = state('')
+const undoState = state<{ id: string, label: string } | null>(null)
+const clearUndoTimer = useTimeout(() => undoState.set(null), 10000)
+clearUndoTimer.stop()
+const clearFeedbackTimer = useTimeout(() => actionFeedback.set(''), 3200)
+clearFeedbackTimer.stop()
+
+// Folders & Inbox state
+const folders = state<MailFolder[]>([])
+const activeFolder = state('INBOX')
+const messages = state<MailMessageSummary[]>([])
+const inboxTotal = state(0)
+const searchQuery = state('')
+const messageFilter = state<MessageFilter>('all')
+const sortMode = state<SortMode>('newest')
+const markAllConfirm = state(false)
+
+// Reader & Composer state
+const selectedMessage = state<MailMessageSummary | null>(null)
+const selectedDetail = state<MailMessageDetail | null>(null)
+const detailLoading = state(false)
+const actionBusy = state(false)
+const quickReplyText = state('')
+const composeOpen = state(false)
+const composeDraft = state<MailComposeDraft>(createEmptyDraft())
+const showCcBcc = state(false)
+const composeBusy = state(false)
+const composeError = state('')
+const contactSuggestions = state<MailContact[]>([])
+
+// Attention tab state
+const attentionTab = state<AttentionTab>('flagged')
+const attentionMessages = state<MailMessageSummary[]>([])
+const attentionCounts = state({ flagged: 0, followUp: 0, snoozed: 0, saved: 0 })
+
+// Sent / Drafts / Outbox state
+const sentTab = state<SentTab>('sent')
+const sentMessages = state<MailMessageSummary[]>([])
+const draftMessages = state<MailMessageSummary[]>([])
+const outboxItems = state<MailOutboxSummary[]>([])
+const outboxCounts = state({ upcoming: 0, review: 0, history: 0 })
+
+// Screener & Rules state
+const screenerStatus = state<MailSenderReviewStatus | null>(null)
+const screenerItems = state<MailSenderReviewItem[]>([])
+const inboxRules = state<MailInboxRule[]>([])
+const rulesRevision = state(0)
+const newRuleOpen = state(false)
+const newRuleName = state('')
+const newRuleSender = state('')
+const newRuleSubject = state('')
+const newRuleDest = state<MailRuleDestination>('archive')
+const newRuleMarkRead = state(false)
+const newRuleFlag = state(false)
+
+// Contacts & Calendar state
+const addressCards = state<MailAddressBookCard[]>([])
+const contactSearch = state('')
+const newContactOpen = state(false)
+const newContactName = state('')
+const newContactEmail = state('')
+const newContactNote = state('')
+const upcomingEvents = state<MailCalendarEvent[]>([])
+
+// Derived view models
+const filteredAccounts = derived<MailAccount[]>(() => {
+  const q = accountSearch().trim().toLowerCase()
+  const list = accounts()
+  if (!q)
+    return list
+  return list.filter(a => `${a.name} ${a.email} ${a.serverUrl}`.toLowerCase().includes(q))
+})
+
+const inboxUnreadCount = derived<number>(() => {
+  const inbox = folders().find(f => f.name.toUpperCase() === 'INBOX')
+  return inbox ? inbox.unread : 0
+})
+
+const draftsCount = derived<number>(() => {
+  const drafts = folders().find(f => f.name.toLowerCase() === 'drafts')
+  return drafts ? drafts.total : draftMessages().length
+})
+
+const sentCount = derived<number>(() => {
+  const sent = folders().find(f => f.name.toLowerCase() === 'sent')
+  return sent ? sent.total : sentMessages().length
+})
+
+const pendingScreenerCount = derived<number>(() => screenerStatus()?.pending ?? screenerItems().length)
+
+const totalAttentionCount = derived<number>(() => {
+  const c = attentionCounts()
+  return c.flagged + c.followUp + c.snoozed
+})
+
+const quickFolders = derived<MailFolder[]>(() => {
+  const skip = new Set(['INBOX', 'SENT', 'DRAFTS'])
+  return folders().filter(f => !skip.has(f.name.toUpperCase())).slice(0, 6)
+})
+
+const inboxHealth = derived(() => computeInboxHealthScore({
+  unread: inboxUnreadCount(),
+  pendingScreener: pendingScreenerCount(),
+  flagged: attentionCounts().flagged,
+}))
+
+const overviewHighlights = derived<MailMessageSummary[]>(() => {
+  const list = messages()
+  const unreadFirst = list.filter(m => !m.flags?.seen || m.flags?.flagged)
+  return (unreadFirst.length > 0 ? unreadFirst : list).slice(0, 6)
+})
+
+const filteredMessages = derived<MailMessageSummary[]>(() =>
+  filterAndSortMessages(messages(), {
+    query: searchQuery(),
+    filter: messageFilter(),
+    sort: sortMode(),
+  }),
+)
+
+const filteredContacts = derived<MailAddressBookCard[]>(() => {
+  const q = contactSearch().trim().toLowerCase()
+  const list = addressCards()
+  if (!q)
+    return list
+  return list.filter(c => `${c.name} ${c.emails.join(' ')} ${c.note}`.toLowerCase().includes(q))
+})
+
+const selectedReadableBody = derived<string>(() => {
+  const d = selectedDetail()
+  if (!d)
+    return ''
+  return extractReadableBody(d)
+})
+
+const selectedSenderInfo = derived(() => parseSenderDisplay(selectedDetail()?.from || selectedMessage()?.from || ''))
+
+const accountHostLabel = derived<string>(() => {
+  const acc = activeAccount()
+  if (!acc)
+    return 'Not connected'
+  return acc.serverUrl.replace(/^https?:\/\//, '')
+})
+
+const sortLabel = derived<string>(() => {
+  const s = sortMode()
+  if (s === 'oldest')
+    return 'Oldest'
+  if (s === 'unreadFirst')
+    return 'Unread First'
+  return 'Newest'
+})
+
+const sectionTitle = derived<string>(() => {
+  const s = activeSection()
+  if (s === 'inbox')
+    return activeFolder()
+  if (s === 'attention')
+    return 'Attention'
+  if (s === 'sent')
+    return 'Sent & Drafts'
+  if (s === 'screener')
+    return 'Screener & Rules'
+  if (s === 'contacts')
+    return 'Contacts'
+  return 'Overview'
+})
+
+function setFeedback(text: string): void {
+  actionFeedback.set(text)
+  clearFeedbackTimer.start()
+}
+
+function setUndo(id: string | null | undefined, label: string): void {
+  if (!id)
+    return
+  undoState.set({ id, label })
+  clearUndoTimer.start()
+}
+
+function syncTimeLabel(): string {
+  return new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+}
+
+function openSettings(pane = 'accounts'): void {
+  openNativeSettingsWindow(pane)
+}
+
+function toggleSwitcher(): void {
+  if (accounts().length === 0) {
+    openSettings('add')
+    return
+  }
+  const next = !switcherOpen()
+  switcherOpen.set(next)
+  if (!next)
+    accountSearch.set('')
+}
+
+function cycleSortMode(): void {
+  const cur = sortMode()
+  if (cur === 'newest')
+    sortMode.set('unreadFirst')
+  else if (cur === 'unreadFirst')
+    sortMode.set('oldest')
+  else
+    sortMode.set('newest')
+}
+
+function folderSymbol(name: string): string {
+  const upper = name.toUpperCase()
+  if (upper === 'INBOX')
+    return 'tray.fill'
+  if (upper === 'SENT')
+    return 'paperplane.fill'
+  if (upper === 'DRAFTS')
+    return 'doc.text.fill'
+  if (upper === 'ARCHIVE')
+    return 'archivebox.fill'
+  if (upper === 'JUNK' || upper === 'SPAM')
+    return 'exclamationmark.octagon.fill'
+  if (upper === 'TRASH')
+    return 'trash.fill'
+  return 'folder.fill'
+}
+
+async function loadAccountSnapshot(): Promise<void> {
+  try {
+    const snap = await fetchAccountsSnapshot()
+    accounts.set(snap.accounts)
+    activeAccountId.set(snap.activeAccountId)
+    desktopSettings.set(snap.settings)
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Local desktop agent is unavailable.')
+  }
+}
+
+async function refreshAll(): Promise<void> {
+  if (!activeAccount())
+    return
+  loading.set(true)
+  errorText.set('')
+  try {
+    const [folderList, msgPage, revStatus, outboxRes, calEvents] = await Promise.all([
+      fetchFolders(),
+      fetchMessages({ folder: activeFolder(), q: searchQuery(), perPage: 60 }),
+      fetchSenderReviewStatus().catch(() => null),
+      fetchOutbox('upcoming').catch(() => null),
+      fetchUpcomingCalendarEvents().catch(() => []),
+    ])
+    folders.set(Array.isArray(folderList) ? folderList : [])
+    messages.set(Array.isArray(msgPage.items) ? msgPage.items : [])
+    inboxTotal.set(msgPage.total || msgPage.items?.length || 0)
+    if (revStatus)
+      screenerStatus.set(revStatus)
+    if (outboxRes) {
+      outboxItems.set(outboxRes.items || [])
+      outboxCounts.set(outboxRes.counts || { upcoming: 0, review: 0, history: 0 })
+    }
+    upcomingEvents.set(calEvents)
+    const flaggedInList = (msgPage.items || []).filter(m => m.flags?.flagged).length
+    attentionCounts.set({
+      ...attentionCounts(),
+      flagged: flaggedInList,
+    })
+    fetchedAt.set(syncTimeLabel())
+  }
+  catch (err) {
+    if (err instanceof MailClientError && err.status === 401)
+      errorText.set('Session expired. Open Settings to sign in again.')
+    else
+      errorText.set(err instanceof Error ? err.message : 'Failed to sync mailbox.')
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function openFolder(folderName: string): Promise<void> {
+  switcherOpen.set(false)
+  activeFolder.set(folderName)
+  activeSection.set('inbox')
+  selectedMessage.set(null)
+  selectedDetail.set(null)
+  await refreshAll()
+}
+
+async function openMessage(msg: MailMessageSummary, switchToInbox = true): Promise<void> {
+  if (switchToInbox)
+    activeSection.set('inbox')
+  composeOpen.set(false)
+  selectedMessage.set(msg)
+  selectedDetail.set(null)
+  quickReplyText.set('')
+  detailLoading.set(true)
+  try {
+    const detail = await fetchMessageDetail(msg)
+    selectedDetail.set(detail)
+    if (!msg.flags?.seen && desktopSettings().markReadOnOpen) {
+      void performBulkAction('read', [msg]).then(() => {
+        messages.set(messages().map(item => item.uid === msg.uid && item.folder === msg.folder
+          ? { ...item, flags: { ...item.flags, seen: true } }
+          : item))
+        void fetchFolders().then(list => folders.set(list)).catch(() => {})
+      }).catch(() => {})
+    }
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not load message.')
+  }
+  finally {
+    detailLoading.set(false)
+  }
+}
+
+async function runMessageAction(
+  action: 'read' | 'unread' | 'flag' | 'unflag' | 'trash' | 'move' | 'junk',
+  target?: MailMessageSummary | null,
+  destination?: string,
+): Promise<void> {
+  const msg = target ?? selectedMessage()
+  if (!msg || actionBusy())
+    return
+  actionBusy.set(true)
+  try {
+    const res = await performBulkAction(action, [msg], destination)
+    if (action === 'trash' || action === 'move' || action === 'junk') {
+      messages.set(messages().filter(m => !(m.uid === msg.uid && m.folder === msg.folder)))
+      if (selectedMessage()?.uid === msg.uid) {
+        selectedMessage.set(null)
+        selectedDetail.set(null)
+      }
+      const label = action === 'trash' ? 'Moved to Trash' : (action === 'junk' ? 'Marked as Junk' : `Moved to ${destination || 'Archive'}`)
+      setFeedback(label)
+      setUndo(res.undoId, label)
+    }
+    else {
+      const patchFlags = (m: MailMessageSummary): MailMessageSummary => {
+        if (m.uid !== msg.uid || m.folder !== msg.folder)
+          return m
+        const nextFlags = { ...m.flags }
+        if (action === 'read')
+          nextFlags.seen = true
+        if (action === 'unread')
+          nextFlags.seen = false
+        if (action === 'flag')
+          nextFlags.flagged = true
+        if (action === 'unflag')
+          nextFlags.flagged = false
+        return { ...m, flags: nextFlags }
+      }
+      messages.set(messages().map(patchFlags))
+      if (selectedMessage()?.uid === msg.uid)
+        selectedMessage.set(patchFlags(selectedMessage()!))
+      if (selectedDetail()?.uid === msg.uid)
+        selectedDetail.set({ ...selectedDetail()!, flags: patchFlags(selectedDetail()!).flags })
+      setFeedback(action === 'flag' ? 'Flagged message.' : action === 'unflag' ? 'Removed flag.' : action === 'unread' ? 'Marked unread.' : 'Marked read.')
+    }
+    void fetchFolders().then(list => folders.set(list)).catch(() => {})
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Action failed.')
+  }
+  finally {
+    actionBusy.set(false)
+  }
+}
+
+async function triggerUndo(): Promise<void> {
+  const u = undoState()
+  if (!u)
+    return
+  undoState.set(null)
+  try {
+    await undoBulkAction(u.id)
+    setFeedback('Action undone.')
+    await refreshAll()
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Undo expired.')
+  }
+}
+
+async function markAllVisibleRead(): Promise<void> {
+  const unreadTargets = filteredMessages().filter(m => !m.flags?.seen)
+  if (unreadTargets.length === 0 || actionBusy())
+    return
+  if (!markAllConfirm()) {
+    markAllConfirm.set(true)
+    return
+  }
+  markAllConfirm.set(false)
+  actionBusy.set(true)
+  try {
+    await performBulkAction('read', unreadTargets.slice(0, 50))
+    const uidSet = new Set(unreadTargets.slice(0, 50).map(m => m.uid))
+    messages.set(messages().map(m => uidSet.has(m.uid) ? { ...m, flags: { ...m.flags, seen: true } } : m))
+    setFeedback(`Marked ${unreadTargets.length} message${unreadTargets.length === 1 ? '' : 's'} as read.`)
+    void fetchFolders().then(list => folders.set(list)).catch(() => {})
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Bulk mark read failed.')
+  }
+  finally {
+    actionBusy.set(false)
+  }
+}
+
+async function setAttentionFlag(
+  msg: MailMessageSummary,
+  patch: { follow_up?: boolean, saved?: boolean, snooze_until?: number | null },
+  label: string,
+): Promise<void> {
+  try {
+    await updateMessageAttention(msg, patch)
+    setFeedback(label)
+    if (activeSection() === 'attention')
+      await loadAttentionTab(attentionTab())
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not update attention status.')
+  }
+}
+
+// Composer helpers
+function openNewCompose(prefillTo = '', prefillSubject = ''): void {
+  const draft = createEmptyDraft()
+  draft.to = prefillTo
+  draft.subject = prefillSubject
+  composeDraft.set(draft)
+  composeError.set('')
+  showCcBcc.set(false)
+  contactSuggestions.set([])
+  composeOpen.set(true)
+  activeSection.set('inbox')
+}
+
+function openReplyCompose(mode: 'reply' | 'replyAll' | 'forward'): void {
+  const detail = selectedDetail()
+  if (!detail)
+    return
+  const draft = buildReplyDraft(detail, mode, activeAccount()?.email || '')
+  composeDraft.set(draft)
+  showCcBcc.set(Boolean(draft.cc || draft.bcc))
+  composeError.set('')
+  composeOpen.set(true)
+  activeSection.set('inbox')
+}
+
+function updateDraftField(field: 'to' | 'cc' | 'bcc' | 'subject' | 'body', value: string): void {
+  composeDraft.set({ ...composeDraft(), [field]: value })
+  if (field === 'to') {
+    const token = value.split(/[,;\n]/).pop()?.trim() || ''
+    if (token.length >= 2) {
+      void fetchContacts(token).then(list => contactSuggestions.set(list.slice(0, 4))).catch(() => {})
+    }
+    else {
+      contactSuggestions.set([])
+    }
+  }
+}
+
+function pickSuggestedContact(contact: MailContact): void {
+  const cur = composeDraft().to
+  const parts = cur.split(',')
+  parts.pop()
+  parts.push(contact.address)
+  const nextTo = parts.map(p => p.trim()).filter(Boolean).join(', ')
+  composeDraft.set({ ...composeDraft(), to: nextTo })
+  contactSuggestions.set([])
+}
+
+async function handleSaveDraft(): Promise<void> {
+  if (composeBusy())
+    return
+  composeBusy.set(true)
+  composeError.set('')
+  try {
+    const ack = await saveMailDraft(composeDraft())
+    composeDraft.set({
+      ...composeDraft(),
+      draftUid: ack.uid,
+      draftId: ack.draftId,
+      draftRevision: ack.revision,
+    })
+    setFeedback('Saved to Drafts.')
+    void fetchFolders().then(list => folders.set(list)).catch(() => {})
+  }
+  catch (err) {
+    composeError.set(err instanceof Error ? err.message : 'Failed to save draft.')
+  }
+  finally {
+    composeBusy.set(false)
+  }
+}
+
+async function handleSendCompose(): Promise<void> {
+  if (composeBusy())
+    return
+  composeBusy.set(true)
+  composeError.set('')
+  try {
+    const sig = activeAccount()?.signature || desktopSettings().defaultSignature || ''
+    await sendMailMessage(composeDraft(), {
+      delaySeconds: desktopSettings().undoSendSeconds,
+      signature: sig,
+    })
+    composeOpen.set(false)
+    composeDraft.set(createEmptyDraft())
+    setFeedback('Message sent.')
+    await refreshAll()
+  }
+  catch (err) {
+    composeError.set(err instanceof Error ? err.message : 'Failed to send message.')
+  }
+  finally {
+    composeBusy.set(false)
+  }
+}
+
+async function handleQuickReplySend(): Promise<void> {
+  const detail = selectedDetail()
+  const body = quickReplyText().trim()
+  if (!detail || !body || composeBusy())
+    return
+  composeBusy.set(true)
+  try {
+    const draft = buildReplyDraft(detail, 'reply', activeAccount()?.email || '')
+    draft.body = `${body}${draft.body}`
+    const sig = activeAccount()?.signature || desktopSettings().defaultSignature || ''
+    await sendMailMessage(draft, {
+      delaySeconds: desktopSettings().undoSendSeconds,
+      signature: sig,
+    })
+    quickReplyText.set('')
+    setFeedback('Reply sent.')
+    await refreshAll()
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not send reply.')
+  }
+  finally {
+    composeBusy.set(false)
+  }
+}
+
+// Section data loaders
+async function loadAttentionTab(tab: AttentionTab): Promise<void> {
+  attentionTab.set(tab)
+  if (!activeAccount())
+    return
+  loading.set(true)
+  try {
+    const page = tab === 'flagged'
+      ? await fetchMessages({ folder: 'INBOX', flagged: true, perPage: 60 })
+      : await fetchMessages({ folder: 'INBOX', attention: tab, perPage: 60 })
+    const items = page.items || []
+    attentionMessages.set(items)
+    const cur = attentionCounts()
+    if (tab === 'flagged')
+      attentionCounts.set({ ...cur, flagged: items.length })
+    else if (tab === 'follow_up')
+      attentionCounts.set({ ...cur, followUp: items.length })
+    else if (tab === 'snoozed')
+      attentionCounts.set({ ...cur, snoozed: items.length })
+    else
+      attentionCounts.set({ ...cur, saved: items.length })
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not load attention queue.')
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function loadSentSection(tab: SentTab): Promise<void> {
+  sentTab.set(tab)
+  if (!activeAccount())
+    return
+  loading.set(true)
+  try {
+    const [sentPage, draftPage, outboxPage] = await Promise.all([
+      fetchMessages({ folder: 'Sent', perPage: 50 }).catch(() => ({ items: [] as MailMessageSummary[] })),
+      fetchMessages({ folder: 'Drafts', perPage: 50 }).catch(() => ({ items: [] as MailMessageSummary[] })),
+      fetchOutbox('upcoming').catch(() => ({ items: [] as MailOutboxSummary[], counts: { upcoming: 0, review: 0, history: 0 } })),
+    ])
+    sentMessages.set(sentPage.items || [])
+    draftMessages.set(draftPage.items || [])
+    outboxItems.set(outboxPage.items || [])
+    outboxCounts.set(outboxPage.counts || { upcoming: 0, review: 0, history: 0 })
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function resumeDraft(msg: MailMessageSummary): Promise<void> {
+  try {
+    const detail = await fetchMessageDetail(msg)
+    composeDraft.set({
+      mode: 'new',
+      to: detail.to || '',
+      cc: detail.cc || '',
+      bcc: detail.bcc || '',
+      subject: detail.subject || '',
+      body: extractReadableBody(detail),
+      inReplyTo: detail.in_reply_to || '',
+      references: detail.references || '',
+      draftUid: detail.uid,
+      draftId: null,
+      draftRevision: 0,
+      replyContext: null,
+    })
+    showCcBcc.set(Boolean(detail.cc || detail.bcc))
+    composeOpen.set(true)
+    activeSection.set('inbox')
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not open draft.')
+  }
+}
+
+async function handleCancelOutbox(id: string): Promise<void> {
+  try {
+    await cancelOutboxMessage(id)
+    setFeedback('Cancelled queued message.')
+    await loadSentSection('outbox')
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not cancel message.')
+  }
+}
+
+async function loadScreenerAndRules(): Promise<void> {
+  if (!activeAccount())
+    return
+  loading.set(true)
+  try {
+    const [revPage, rulesRes] = await Promise.all([
+      fetchSenderReview('pending').catch(() => null),
+      fetchInboxRules().catch(() => null),
+    ])
+    if (revPage) {
+      screenerStatus.set(revPage.status)
+      screenerItems.set(revPage.items || [])
+    }
+    if (rulesRes) {
+      rulesRevision.set(rulesRes.revision || 0)
+      inboxRules.set(rulesRes.rules || [])
+    }
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function handleSenderDecision(item: MailSenderReviewItem, decision: 'allow' | 'decline'): Promise<void> {
+  try {
+    await decideSenderReview({
+      author: item.author || item.envelope_from,
+      verified: item.verified,
+      action: decision,
+      ruleRevision: item.rule_revision,
+    })
+    setFeedback(decision === 'allow' ? `Allowed ${item.author || item.from}` : `Declined ${item.author || item.from}`)
+    await loadScreenerAndRules()
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not save sender decision.')
+  }
+}
+
+async function handleCreateRule(): Promise<void> {
+  if (!newRuleSender().trim() && !newRuleSubject().trim()) {
+    setFeedback('Add a sender or subject match condition.')
+    return
+  }
+  const nextRule: MailInboxRule = {
+    name: newRuleName().trim() || `Rule for ${newRuleSender().trim() || newRuleSubject().trim()}`,
+    enabled: true,
+    sender: newRuleSender().trim(),
+    recipient: '',
+    subject: newRuleSubject().trim(),
+    destination: newRuleDest(),
+    markRead: newRuleMarkRead(),
+    flag: newRuleFlag(),
+  }
+  try {
+    const saved = await saveInboxRules(rulesRevision(), [...inboxRules(), nextRule])
+    rulesRevision.set(saved.revision)
+    inboxRules.set(saved.rules)
+    newRuleName.set('')
+    newRuleSender.set('')
+    newRuleSubject.set('')
+    newRuleOpen.set(false)
+    setFeedback('Inbox rule created.')
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not save rule.')
+  }
+}
+
+async function handleToggleRule(index: number): Promise<void> {
+  const next = inboxRules().map((r, idx) => idx === index ? { ...r, enabled: !r.enabled } : r)
+  try {
+    const saved = await saveInboxRules(rulesRevision(), next)
+    rulesRevision.set(saved.revision)
+    inboxRules.set(saved.rules)
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not update rule.')
+  }
+}
+
+async function handleDeleteRule(index: number): Promise<void> {
+  const next = inboxRules().filter((_r, idx) => idx !== index)
+  try {
+    const saved = await saveInboxRules(rulesRevision(), next)
+    rulesRevision.set(saved.revision)
+    inboxRules.set(saved.rules)
+    setFeedback('Rule deleted.')
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not delete rule.')
+  }
+}
+
+async function loadContactsSection(): Promise<void> {
+  if (!activeAccount())
+    return
+  loading.set(true)
+  try {
+    const book = await fetchAddressBook()
+    addressCards.set(book.cards || [])
+  }
+  catch {
+    addressCards.set([])
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function handleCreateContact(): Promise<void> {
+  if (!newContactName().trim() || !newContactEmail().trim()) {
+    setFeedback('Enter a name and email address.')
+    return
+  }
+  try {
+    await createAddressBookContact({
+      name: newContactName(),
+      email: newContactEmail(),
+      note: newContactNote(),
+    })
+    newContactName.set('')
+    newContactEmail.set('')
+    newContactNote.set('')
+    newContactOpen.set(false)
+    setFeedback('Contact saved.')
+    await loadContactsSection()
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : 'Could not create contact.')
+  }
+}
+
+// Inline Overview Sign-In
+async function handleInlineSignIn(): Promise<void> {
+  if (loginBusy())
+    return
+  loginError.set('')
+  if (!loginEmail().trim() || !loginPassword()) {
+    loginError.set('Enter your email address and password.')
+    return
+  }
+  loginBusy.set(true)
+  try {
+    const res = await signInAccount({
+      serverUrl: loginServerUrl(),
+      username: loginEmail().trim(),
+      password: loginPassword(),
+      ...(loginNeedsFactor() && loginFactor().trim() ? { factor: loginFactor().trim() } : {}),
+      ...(loginNeedsPasswordChange() && loginNewPassword() ? { newPassword: loginNewPassword() } : {}),
+    })
+    if (res.passwordChanged) {
+      loginNeedsPasswordChange.set(false)
+      loginPassword.set('')
+      loginNewPassword.set('')
+      loginError.set('Password updated. Sign in with your new password.')
+      return
+    }
+    accounts.set(res.accounts)
+    activeAccountId.set(res.activeAccountId)
+    desktopSettings.set(res.settings)
+    loginPassword.set('')
+    loginFactor.set('')
+    loginNeedsFactor.set(false)
+    loginNeedsPasswordChange.set(false)
+    notifyOtherWindows({ type: 'mailos:accounts-changed' })
+    await refreshAll()
+  }
+  catch (err) {
+    if (err instanceof MailClientError && err.code === 'factor_required') {
+      loginNeedsFactor.set(true)
+      loginError.set('Enter your authenticator or recovery code.')
+    }
+    else if (err instanceof MailClientError && err.code === 'password_change_required') {
+      loginNeedsPasswordChange.set(true)
+      loginError.set('Set a new password before opening your mailbox.')
+    }
+    else {
+      loginError.set(err instanceof Error ? err.message : 'Sign in failed.')
+    }
+  }
+  finally {
+    loginBusy.set(false)
+  }
+}
+
+async function switchAccount(id: string): Promise<void> {
+  switcherOpen.set(false)
+  accountSearch.set('')
+  try {
+    const snap = await selectMailAccount(id)
+    accounts.set(snap.accounts)
+    activeAccountId.set(snap.activeAccountId)
+    selectedMessage.set(null)
+    selectedDetail.set(null)
+    composeOpen.set(false)
+    activeFolder.set('INBOX')
+    notifyOtherWindows({ type: 'mailos:accounts-changed' })
+    await refreshAll()
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Failed to switch account.')
+  }
+}
+
+function selectRelativeMessage(delta: number): void {
+  const list = filteredMessages()
+  if (list.length === 0)
+    return
+  const cur = selectedMessage()
+  const idx = cur ? list.findIndex(m => m.uid === cur.uid && m.folder === cur.folder) : -1
+  const nextIdx = idx === -1
+    ? (delta > 0 ? 0 : list.length - 1)
+    : Math.max(0, Math.min(list.length - 1, idx + delta))
+  const next = list[nextIdx]
+  if (next)
+    void openMessage(next)
+}
+
+function navigateSection(sec: Section): void {
+  switcherOpen.set(false)
+  activeSection.set(sec)
+  if (sec === 'attention')
+    void loadAttentionTab(attentionTab())
+  else if (sec === 'sent')
+    void loadSentSection(sentTab())
+  else if (sec === 'screener')
+    void loadScreenerAndRules()
+  else if (sec === 'contacts')
+    void loadContactsSection()
+}
+
+// Auto-refresh interval
+const refreshTicks = state(0)
+const autoRefreshTicker = useInterval(() => {
+  const intervalSec = desktopSettings().refreshIntervalSec || getRefreshIntervalSec()
+  if (intervalSec <= 0 || !activeAccount() || loading())
+    return
+  const next = refreshTicks() + 5
+  if (next >= intervalSec) {
+    refreshTicks.set(0)
+    void refreshAll()
+  }
+  else {
+    refreshTicks.set(next)
+  }
+}, 5000)
+
+onMount(() => {
+  setNativeAppMenus([
+    {
+      title: 'Mail',
+      items: [
+        { id: 'compose', label: 'New Message', shortcut: 'cmd+n', icon: 'square.and.pencil' },
+        { id: 'refresh', label: 'Check for New Mail', shortcut: 'cmd+shift+n', icon: 'arrow.clockwise' },
+        { separator: true },
+        { id: 'reply', label: 'Reply', shortcut: 'cmd+r', icon: 'arrowshape.turn.up.left' },
+        { id: 'reply-all', label: 'Reply All', shortcut: 'cmd+shift+r', icon: 'arrowshape.turn.up.left.2' },
+        { id: 'forward', label: 'Forward', shortcut: 'cmd+shift+f', icon: 'arrowshape.turn.up.right' },
+        { separator: true },
+        { id: 'archive', label: 'Archive Message', shortcut: 'cmd+e', icon: 'archivebox' },
+        { id: 'toggle-unread', label: 'Mark as Read / Unread', shortcut: 'cmd+shift+u', icon: 'envelope.badge' },
+        { id: 'toggle-flag', label: 'Flag / Unflag Message', shortcut: 'cmd+shift+l', icon: 'flag' },
+        { id: 'trash', label: 'Move to Trash', shortcut: 'cmd+backspace', icon: 'trash' },
+      ],
+    },
+    {
+      title: 'Go',
+      items: [
+        { id: 'nav-overview', label: 'Overview', shortcut: 'cmd+1', icon: 'sparkles' },
+        { id: 'nav-inbox', label: 'Inbox', shortcut: 'cmd+2', icon: 'tray.fill' },
+        { id: 'nav-attention', label: 'Attention', shortcut: 'cmd+3', icon: 'star.fill' },
+        { id: 'nav-sent', label: 'Sent & Drafts', shortcut: 'cmd+4', icon: 'paperplane.fill' },
+        { id: 'nav-screener', label: 'Screener & Rules', shortcut: 'cmd+5', icon: 'shield.lefthalf.filled' },
+        { id: 'nav-contacts', label: 'Contacts', shortcut: 'cmd+6', icon: 'person.2.fill' },
+        { separator: true },
+        { id: 'switcher', label: 'Switch Account...', shortcut: 'cmd+k', icon: 'person.crop.circle' },
+        { id: 'prev-msg', label: 'Previous Message', shortcut: 'cmd+up', icon: 'chevron.up' },
+        { id: 'next-msg', label: 'Next Message', shortcut: 'cmd+down', icon: 'chevron.down' },
+        { separator: true },
+        { id: 'open-web', label: 'Open in Webmail', shortcut: 'cmd+shift+o', icon: 'safari' },
+      ],
+    },
+  ])
+
+  void getDesktopUpdateStatus().then((st) => {
+    hasPendingUpdate.set(Boolean(st.selfUpdating && (st.state === 'available' || st.state === 'installed')))
+  })
+  const stopUpdates = onDesktopUpdateChange((st) => {
+    hasPendingUpdate.set(Boolean(st.selfUpdating && (st.state === 'available' || st.state === 'installed')))
+  })
+
+  const stopCommands = onDesktopCommand((id: string) => {
+    if (id === 'settings')
+      openSettings(hasPendingUpdate() ? 'general' : 'accounts')
+    else if (id === 'compose')
+      openNewCompose()
+    else if (id === 'refresh')
+      void refreshAll()
+    else if (id === 'switcher')
+      toggleSwitcher()
+    else if (id === 'reply')
+      openReplyCompose('reply')
+    else if (id === 'reply-all')
+      openReplyCompose('replyAll')
+    else if (id === 'forward')
+      openReplyCompose('forward')
+    else if (id === 'archive')
+      void runMessageAction('move', selectedMessage(), 'Archive')
+    else if (id === 'trash')
+      void runMessageAction('trash', selectedMessage())
+    else if (id === 'toggle-unread')
+      void runMessageAction(selectedMessage()?.flags?.seen ? 'unread' : 'read', selectedMessage())
+    else if (id === 'toggle-flag')
+      void runMessageAction(selectedMessage()?.flags?.flagged ? 'unflag' : 'flag', selectedMessage())
+    else if (id === 'prev-msg')
+      selectRelativeMessage(-1)
+    else if (id === 'next-msg')
+      selectRelativeMessage(1)
+    else if (id === 'open-web')
+      openExternalUrl(activeAccount()?.serverUrl || DEFAULT_MAIL_URL)
+    else if (id === 'nav-overview')
+      navigateSection('overview')
+    else if (id === 'nav-inbox')
+      navigateSection('inbox')
+    else if (id === 'nav-attention')
+      navigateSection('attention')
+    else if (id === 'nav-sent')
+      navigateSection('sent')
+    else if (id === 'nav-screener')
+      navigateSection('screener')
+    else if (id === 'nav-contacts')
+      navigateSection('contacts')
+  })
+
+  const stopMessages = onDesktopMessage((msg: Record<string, any>) => {
+    if (msg.type === 'mailos:accounts-changed' || msg.type === 'mailos:settings-changed') {
+      void loadAccountSnapshot().then(() => refreshAll())
+    }
+  })
+
+  void loadAccountSnapshot().then(() => {
+    if (activeAccount())
+      void refreshAll()
+  })
+
+  return () => {
+    autoRefreshTicker.pause()
+    stopUpdates()
+    stopCommands()
+    stopMessages()
+  }
+})
+</script>
+
+<View class="flex-1 flex-row" :style="rootCanvasStyle()" testID="mailos-main">
+  <!-- Atmospheric Native macOS Sidebar (224px) -->
+  <View class="flex-col justify-between shrink-0 pb-[14px] pt-[46px] px-[12px] w-[224px]">
+    <View class="flex-col">
+      <!-- Top-Left Multi-Account Switcher -->
+      <View class="flex-col mb-[8px]">
+        <Pressable
+          testID="account-switcher"
+          class="flex-row gap-[8px] items-center px-[10px] h-[36px] active:bg-[#ffffff36] hover:bg-[#ffffff2b] border rounded-[10px]"
+          style="background-color: #ffffff1c; border-color: #ffffff2e"
+          @click="toggleSwitcher()"
+        >
+          <View class="items-center justify-center h-[20px] w-[20px] rounded-[6px]" :style="'background-color: ' + (activeAccount()?.color || '#3b82f6')">
+            <Icon symbol="envelope.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-semibold text-[12px]" style="color: #ffffff" :numberOfLines="1" :text="activeAccount() ? activeAccount()!.name : 'Connect Mailbox'" />
+          <Text class="font-medium text-[10px]" style="color: #ffffff78" :text="'⌘K'" />
+          <Icon :if="switcherOpen()" symbol="chevron.up" class="h-[10px] w-[10px]" style="color: #ffffffbf" />
+          <Icon :if="!switcherOpen()" symbol="chevron.up.chevron.down" class="h-[10px] w-[10px]" style="color: #ffffffbf" />
+        </Pressable>
+
+        <!-- Searchable Account Switcher Popover -->
+        <View :if="switcherOpen()" testID="account-switcher-panel" class="flex-col mt-[6px] p-[8px] border rounded-[12px]" style="background-color: #00000059; border-color: #ffffff30">
+          <View class="flex-row gap-[6px] items-center px-[8px] h-[30px] border rounded-[8px]" style="background-color: #ffffff1a; border-color: #ffffff2e">
+            <Icon symbol="magnifyingglass" class="h-[11px] w-[11px]" style="color: #ffffffb8" />
+            <TextInput
+              class="flex-1 h-[18px] text-[12px]"
+              style="color: #ffffff"
+              :bordered="false"
+              :autoFocus="true"
+              placeholder="Switch mailbox..."
+              :value="accountSearch()"
+              @input="accountSearch.set(readEventText($event))"
+            />
+          </View>
+          <ScrollView class="mt-[6px]" :style="'height: ' + Math.min(180, Math.max(36, filteredAccounts().length * 34)) + 'px'">
+            <View class="flex-col gap-[2px]">
+              <Pressable
+                :for="acc in filteredAccounts()"
+                :key="acc.id"
+                class="flex-row gap-[8px] items-center px-[8px] h-[32px] hover:bg-[#ffffff20] rounded-[7px]"
+                :style="activeAccount()?.id === acc.id ? 'background-color: #ffffff28' : 'background-color: transparent'"
+                @click="switchAccount(acc.id)"
+              >
+                <View class="h-[8px] w-[8px] rounded-full" :style="'background-color: ' + acc.color" />
+                <View class="flex-1 flex-col min-w-0">
+                  <Text class="font-medium text-[11px]" style="color: #ffffff" :numberOfLines="1" :text="acc.name" />
+                  <Text class="text-[9px]" style="color: #ffffff90" :numberOfLines="1" :text="acc.email" />
+                </View>
+                <Icon :if="activeAccount()?.id === acc.id" symbol="checkmark" class="h-[10px] w-[10px]" style="color: #ffffff" />
+              </Pressable>
+            </View>
+          </ScrollView>
+          <View class="my-[6px] h-[1px]" style="background-color: #ffffff22" />
+          <Pressable
+            class="flex-row gap-[6px] items-center px-[8px] h-[28px] hover:bg-[#ffffff1c] rounded-[7px]"
+            @click="switcherOpen.set(false); openSettings('add')"
+          >
+            <Icon symbol="plus.circle.fill" class="h-[11px] w-[11px]" style="color: #60a5fa" />
+            <Text class="font-medium text-[11px]" style="color: #ffffffe0" :text="'Add Mail Account…'" />
+          </Pressable>
+        </View>
+      </View>
+
+      <!-- Primary Compose CTA -->
+      <Pressable
+        :if="activeAccount()"
+        testID="sidebar-compose"
+        class="flex-row gap-[8px] items-center justify-center mb-[10px] px-[12px] h-[34px] hover:bg-[#ffffffeb] rounded-[10px] shadow-sm"
+        style="background-color: #ffffff"
+        @click="openNewCompose()"
+      >
+        <Icon symbol="square.and.pencil" class="h-[13px] w-[13px]" :style="'color: ' + activeTheme().badgeText" />
+        <Text class="flex-1 font-bold text-[12px]" :style="'color: ' + activeTheme().badgeText" :text="'Compose'" />
+        <Text class="font-semibold text-[10px]" :style="'color: ' + activeTheme().badgeText + '99'" :text="'⌘N'" />
+      </Pressable>
+
+      <!-- Overview Hub Item -->
+      <Pressable
+        testID="nav-overview"
+        class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+        :style="activeSection() === 'overview' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+        @click="navigateSection('overview')"
+      >
+        <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#0B0D14] to-[#1E3A70] border rounded-[8px] shadow-sm" style="border-color: #93C5FD44">
+          <Icon symbol="sparkles" class="h-[14px] w-[14px]" style="color: #93C5FD" />
+        </View>
+        <Text class="flex-1 font-semibold text-[13px]" style="color: #ffffff" :text="'Overview'" />
+        <Text class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘1'" />
+      </Pressable>
+
+      <View class="mx-[4px] my-[10px] h-[1px]" style="background-color: #ffffff22" />
+
+      <!-- Primary Mail Navigation (BugHQ-style color-coded icon badges + pill counts) -->
+      <View class="flex-col gap-[3px]">
+        <Pressable
+          testID="nav-inbox"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'inbox' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="openFolder('INBOX')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#2563EB] to-[#60A5FA] rounded-[8px] shadow-sm">
+            <Icon symbol="tray.fill" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Inbox'" />
+          <View :if="inboxUnreadCount() > 0" class="items-center justify-center px-[6px] h-[20px] min-w-[20px] rounded-full" style="background-color: #ffffff">
+            <Text class="font-bold text-[11px] text-center" :style="'color: ' + activeTheme().badgeText" :text="formatCount(inboxUnreadCount())" />
+          </View>
+          <Text :if="inboxUnreadCount() === 0" class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘2'" />
+        </Pressable>
+
+        <Pressable
+          testID="nav-attention"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'attention' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="navigateSection('attention')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#F59E0B] to-[#D97706] rounded-[8px] shadow-sm">
+            <Icon symbol="star.fill" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Attention'" />
+          <View :if="totalAttentionCount() > 0" class="items-center justify-center px-[6px] h-[20px] min-w-[20px] rounded-full" style="background-color: #ffffff28">
+            <Text class="font-bold text-[10px] text-center" style="color: #ffffff" :text="formatCount(totalAttentionCount())" />
+          </View>
+          <Text :if="totalAttentionCount() === 0" class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘3'" />
+        </Pressable>
+
+        <Pressable
+          testID="nav-sent"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'sent' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="navigateSection('sent')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#2DD4BF] to-[#0D9488] rounded-[8px] shadow-sm">
+            <Icon symbol="paperplane.fill" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Sent & Drafts'" />
+          <Text class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘4'" />
+        </Pressable>
+
+        <Pressable
+          testID="nav-screener"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'screener' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="navigateSection('screener')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#A78BFA] to-[#7C3AED] rounded-[8px] shadow-sm">
+            <Icon symbol="shield.lefthalf.filled" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Screener'" />
+          <View :if="pendingScreenerCount() > 0" class="items-center justify-center px-[6px] h-[20px] min-w-[20px] rounded-full" style="background-color: #ffffff">
+            <Text class="font-bold text-[11px] text-center" :style="'color: ' + activeTheme().badgeText" :text="formatCount(pendingScreenerCount())" />
+          </View>
+          <Text :if="pendingScreenerCount() === 0" class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘5'" />
+        </Pressable>
+
+        <Pressable
+          testID="nav-contacts"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'contacts' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="navigateSection('contacts')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#38BDF8] to-[#0284C7] rounded-[8px] shadow-sm">
+            <Icon symbol="person.2.fill" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Contacts'" />
+          <Text class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘6'" />
+        </Pressable>
+      </View>
+
+      <!-- Secondary Folders (Archive, Junk, Trash, Custom) -->
+      <View :if="quickFolders().length > 0" class="flex-col mt-[12px]">
+        <Text class="px-[10px] pb-[4px] font-semibold text-[10px]" style="color: #ffffff70" :text="'FOLDERS'" />
+        <Pressable
+          :for="folder in quickFolders()"
+          :key="folder.name"
+          class="flex-row gap-[8px] items-center px-[10px] h-[28px] hover:bg-[#ffffff18] rounded-[8px]"
+          :style="activeSection() === 'inbox' && activeFolder() === folder.name ? 'background-color: #ffffff24' : 'background-color: transparent'"
+          @click="openFolder(folder.name)"
+        >
+          <Icon :symbol="folderSymbol(folder.name)" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+          <Text class="flex-1 text-[12px]" style="color: #ffffffd8" :numberOfLines="1" :text="folder.name" />
+          <Text :if="folder.unread > 0" class="font-semibold text-[10px]" style="color: #ffffffc8" :text="formatCount(folder.unread)" />
+        </Pressable>
+      </View>
+    </View>
+
+    <!-- Bottom Sidebar Footer -->
+    <View class="flex-col gap-[8px]">
+      <Pressable
+        testID="nav-settings"
+        class="flex-row gap-[10px] items-center px-[10px] h-[34px] hover:bg-[#ffffff1c] rounded-[9px]"
+        @click="openSettings(hasPendingUpdate() ? 'general' : 'accounts')"
+      >
+        <View class="items-center justify-center w-[28px]">
+          <Icon symbol="gearshape.fill" class="h-[14px] w-[14px]" style="color: #ffffffc8" />
+        </View>
+        <Text class="flex-1 font-medium text-[13px]" style="color: #ffffffe0" :text="'Settings'" />
+        <View :if="hasPendingUpdate()" class="h-[7px] w-[7px] rounded-full" style="background-color: #fbbf24" />
+        <Text class="font-medium text-[10px]" style="color: #ffffff78" :text="'⌘,'" />
+      </Pressable>
+
+      <View class="mx-[4px] h-[1px]" style="background-color: #ffffff20" />
+
+      <Pressable
+        class="flex-col gap-[6px] p-[10px] rounded-[12px]"
+        style="background-color: #ffffff18"
+        @click="openSettings('accounts')"
+      >
+        <View class="flex-row gap-[6px] items-center justify-between">
+          <Text class="flex-1 font-semibold text-[11px]" style="color: #ffffff" :numberOfLines="1" :text="activeAccount() ? activeAccount()!.email : 'No Account'" />
+          <Text class="text-[10px]" style="color: #ffffffb8" :text="activeAccount() ? (formatCount(inboxUnreadCount()) + ' unread') : 'Offline'" />
+        </View>
+        <View class="overflow-hidden h-[4px] rounded-full" style="background-color: #ffffff26">
+          <View class="h-[4px] rounded-full" :style="'background-color: #60a5fa; width: ' + (activeAccount() ? Math.max(10, inboxHealth().score) : 0) + '%'" />
+        </View>
+      </Pressable>
+
+      <View class="flex-row gap-[6px] items-center pt-[2px] px-[8px]">
+        <Icon symbol="lock.fill" class="h-[10px] w-[10px]" style="color: #ffffff99" />
+        <Text class="flex-1 text-[11px]" style="color: #ffffff99" :numberOfLines="1" :text="accountHostLabel()" />
+      </View>
+    </View>
+  </View>
+
+  <!-- ======================================================================= -->
+  <!-- PAGE 1: OVERVIEW HUB (Full-bleed sapphire canvas)                       -->
+  <!-- ======================================================================= -->
+  <View :if="activeSection() === 'overview'" class="flex-1 flex-col min-w-0">
+    <View class="flex-row items-center justify-between px-[24px] h-[48px]">
+      <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="fetchedAt() ? ('Synced ' + fetchedAt()) : 'Mail OS'" />
+      <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Overview'" />
+      <View class="flex-row gap-[8px] items-center">
+        <Pressable :if="activeAccount()" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="refreshAll()">
+          <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #ffffff" />
+          <Text class="font-medium text-[12px] text-center" style="color: #ffffff" :text="loading() ? 'Syncing…' : 'Check Mail'" />
+        </Pressable>
+        <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="openExternalUrl(activeAccount()?.serverUrl || DEFAULT_MAIL_URL)">
+          <Icon symbol="safari" class="h-[12px] w-[12px]" style="color: #ffffff" />
+          <Text class="font-medium text-[12px] text-center" style="color: #ffffff" :text="'Webmail'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <ScrollView class="flex-1">
+      <View class="flex-col gap-[24px] pb-[32px] pt-[12px] px-[32px]">
+        <View :if="errorText()" class="flex-row items-center justify-between p-[12px] border rounded-[12px]" style="background-color: #00000038; border-color: #ffffff38">
+          <Text class="flex-1 text-[12px]" style="color: #ffffff" :text="errorText()" />
+          <Pressable class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff24" @click="openSettings('accounts')">
+            <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Accounts'" />
+          </Pressable>
+        </View>
+
+        <!-- Unconnected Hero + Inline Sign-In -->
+        <View :if="!activeAccount()" class="flex-col gap-[24px] pt-[12px]">
+          <View class="flex-col gap-[16px] items-center">
+            <View class="items-center justify-center h-[104px] w-[104px] bg-gradient-to-br from-[#0B0D14] to-[#3B82F6] via-[#1E3A70] border-[2px] rounded-full shadow-lg" style="border-color: #93C5FD66">
+              <Icon symbol="envelope.open.fill" class="h-[44px] w-[44px]" style="color: #ffffff" />
+            </View>
+            <View class="flex-col gap-[6px] items-center max-w-[540px]">
+              <Text class="font-bold text-[30px] text-center" style="color: #ffffff" :text="'Welcome to Mail OS'" />
+              <Text class="text-[14px] text-center" style="color: #ffffffcc" :text="'Fast, calm native macOS mail built with Stacks. Connect your Mail OS server to replace Apple Mail.'" />
+            </View>
+
+            <!-- Glass Sign-In Card -->
+            <View class="flex-col gap-[12px] p-[22px] w-[520px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff2a">
+              <Text class="font-semibold text-[14px]" style="color: #ffffff" :text="'Sign in to your mailbox'" />
+              <View class="flex-col gap-[4px]">
+                <Text class="text-[11px]" style="color: #ffffffb8" :text="'Mail Server URL'" />
+                <TextInput testID="login-server" class="px-[10px] h-[34px] text-[13px] rounded-[8px]" style="background-color: windowBackground" placeholder="https://mail.stacksjs.com" :value="loginServerUrl()" @input="loginServerUrl.set(readEventText($event))" />
+              </View>
+              <View class="flex-row gap-[10px]">
+                <View class="flex-1 flex-col gap-[4px]">
+                  <Text class="text-[11px]" style="color: #ffffffb8" :text="'Email Address'" />
+                  <TextInput testID="login-email" class="px-[10px] h-[34px] text-[13px] rounded-[8px]" style="background-color: windowBackground" placeholder="you@stacksjs.com" :value="loginEmail()" @input="loginEmail.set(readEventText($event))" />
+                </View>
+                <View class="flex-1 flex-col gap-[4px]">
+                  <Text class="text-[11px]" style="color: #ffffffb8" :text="'Password'" />
+                  <TextInput testID="login-password" class="px-[10px] h-[34px] text-[13px] rounded-[8px]" style="background-color: windowBackground" :secure="true" placeholder="••••••••" :value="loginPassword()" @input="loginPassword.set(readEventText($event))" />
+                </View>
+              </View>
+              <View :if="loginNeedsFactor()" class="flex-col gap-[4px]">
+                <Text class="text-[11px]" style="color: #93c5fd" :text="'Authenticator / Recovery Code'" />
+                <TextInput class="px-[10px] h-[34px] text-[13px] rounded-[8px]" style="background-color: windowBackground" placeholder="123456" :value="loginFactor()" @input="loginFactor.set(readEventText($event))" />
+              </View>
+              <View :if="loginNeedsPasswordChange()" class="flex-col gap-[4px]">
+                <Text class="text-[11px]" style="color: #fbbf24" :text="'New Password Required'" />
+                <TextInput class="px-[10px] h-[34px] text-[13px] rounded-[8px]" style="background-color: windowBackground" :secure="true" placeholder="Choose a new password" :value="loginNewPassword()" @input="loginNewPassword.set(readEventText($event))" />
+              </View>
+              <Text :if="loginError()" class="font-medium text-[12px]" style="color: #fca5a5" :text="loginError()" />
+              <View class="flex-row gap-[8px] justify-end pt-[4px]">
+                <Pressable testID="login-submit" class="flex-row gap-[8px] items-center justify-center px-[20px] h-[36px] rounded-full shadow-md" style="background-color: #ffffff" @click="handleInlineSignIn()">
+                  <Icon symbol="lock.open.fill" class="h-[13px] w-[13px]" style="color: #1E3A70" />
+                  <Text class="font-bold text-[12px]" style="color: #1E3A70" :text="loginBusy() ? 'Signing In…' : 'Sign In'" />
+                </Pressable>
+              </View>
+            </View>
+          </View>
+
+          <!-- Feature Preview Cards -->
+          <View class="flex-row gap-[14px]">
+            <View class="flex-1 flex-col gap-[10px] p-[18px] border rounded-[18px]" style="background-color: #ffffff12; border-color: #ffffff22">
+              <View class="flex-row items-center justify-between">
+                <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Keyboard-First Inbox'" />
+                <View class="items-center justify-center h-[34px] w-[34px] bg-gradient-to-br from-[#3B82F6] to-[#1D4ED8] rounded-full">
+                  <Icon symbol="tray.fill" class="h-[15px] w-[15px]" style="color: #ffffff" />
+                </View>
+              </View>
+              <Text class="text-[12px]" style="color: #ffffffb8" :text="'Native SplitView reading, instant replies, undo send, and ⌘1–⌘6 navigation with zero Electron bloat.'" />
+            </View>
+            <View class="flex-1 flex-col gap-[10px] p-[18px] border rounded-[18px]" style="background-color: #ffffff12; border-color: #ffffff22">
+              <View class="flex-row items-center justify-between">
+                <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Attention & Follow-Ups'" />
+                <View class="items-center justify-center h-[34px] w-[34px] bg-gradient-to-br from-[#F59E0B] to-[#D97706] rounded-full">
+                  <Icon symbol="star.fill" class="h-[15px] w-[15px]" style="color: #ffffff" />
+                </View>
+              </View>
+              <Text class="text-[12px]" style="color: #ffffffb8" :text="'Keep flagged threads, snoozed mail, and follow-ups calm and organized in one dedicated space.'" />
+            </View>
+            <View class="flex-1 flex-col gap-[10px] p-[18px] border rounded-[18px]" style="background-color: #ffffff12; border-color: #ffffff22">
+              <View class="flex-row items-center justify-between">
+                <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Sender Screener'" />
+                <View class="items-center justify-center h-[34px] w-[34px] bg-gradient-to-br from-[#A78BFA] to-[#7C3AED] rounded-full">
+                  <Icon symbol="shield.lefthalf.filled" class="h-[15px] w-[15px]" style="color: #ffffff" />
+                </View>
+              </View>
+              <Text class="text-[12px]" style="color: #ffffffb8" :text="'Approve or decline first-time senders and automate filing with server-side inbox rules.'" />
+            </View>
+          </View>
+        </View>
+
+        <!-- Connected Overview Hub -->
+        <View :if="activeAccount()" class="flex-col gap-[24px]">
+          <View class="flex-row gap-[28px] items-center pt-[6px]">
+            <View class="gap-[2px] items-center justify-center h-[132px] w-[132px] border-[10px] rounded-full" :style="'background-color: #00000028; border-color: ' + inboxHealth().ringColor">
+              <Text class="font-bold text-[34px] text-center" style="color: #ffffff" :text="formatCount(inboxUnreadCount())" />
+              <Text class="font-bold text-[9px] text-center" style="color: #ffffffcc" :text="inboxHealth().label" />
+            </View>
+            <View class="flex-1 flex-col gap-[10px]">
+              <Text class="font-bold text-[28px]" style="color: #ffffff" :text="inboxUnreadCount() === 0 ? 'Inbox Zero — all caught up' : (inboxUnreadCount() === 1 ? '1 unread message waiting' : (formatCount(inboxUnreadCount()) + ' unread messages waiting'))" />
+              <Text class="text-[13px]" style="color: #ffffffcc" :text="'Connected as ' + activeAccount()!.email + ' on ' + accountHostLabel() + '.'" />
+              <View class="flex-row gap-[8px] items-center pt-[2px]">
+                <View class="flex-row gap-[6px] items-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff1c">
+                  <Icon symbol="tray.full.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+                  <Text class="font-medium text-[11px]" style="color: #ffffff" :text="formatCount(inboxTotal()) + ' in Inbox'" />
+                </View>
+                <View class="flex-row gap-[6px] items-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff1c">
+                  <Icon symbol="doc.text.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+                  <Text class="font-medium text-[11px]" style="color: #ffffff" :text="formatCount(draftsCount()) + ' drafts'" />
+                </View>
+                <Pressable :if="pendingScreenerCount() > 0" class="flex-row gap-[6px] items-center px-[10px] h-[26px] rounded-full" style="background-color: #7c3aed66" @click="navigateSection('screener')">
+                  <Icon symbol="shield.lefthalf.filled" class="h-[11px] w-[11px]" style="color: #ffffff" />
+                  <Text class="font-medium text-[11px]" style="color: #ffffff" :text="formatCount(pendingScreenerCount()) + ' to screen'" />
+                </Pressable>
+              </View>
+              <View class="flex-row gap-[10px] items-center pt-[4px]">
+                <Pressable class="flex-row gap-[6px] items-center justify-center px-[16px] h-[34px] rounded-full" style="background-color: #ffffff" @click="openNewCompose()">
+                  <Icon symbol="square.and.pencil" class="h-[13px] w-[13px]" style="color: #1E3A70" />
+                  <Text class="font-bold text-[12px]" style="color: #1E3A70" :text="'Compose Mail'" />
+                </Pressable>
+                <Pressable class="flex-row gap-[6px] items-center justify-center px-[14px] h-[34px] border rounded-full" style="background-color: #ffffff14; border-color: #ffffff30" @click="openFolder('INBOX')">
+                  <Icon symbol="tray.fill" class="h-[13px] w-[13px]" style="color: #ffffff" />
+                  <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Open Inbox'" />
+                </Pressable>
+              </View>
+            </View>
+          </View>
+
+          <!-- 2x2 Glassmorphic Destination Cards -->
+          <View class="flex-col gap-[14px]">
+            <View class="flex-row gap-[14px]">
+              <Pressable class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff24" @click="openFolder('INBOX')">
+                <View class="flex-row items-center justify-between">
+                  <View class="flex-row gap-[8px] items-center">
+                    <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#3B82F6] to-[#1D4ED8] rounded-[7px]">
+                      <Icon symbol="tray.fill" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                    </View>
+                    <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Inbox'" />
+                  </View>
+                  <View class="items-center justify-center h-[44px] w-[44px] bg-gradient-to-br from-[#3B82F6] to-[#1D4ED8] rounded-full shadow-md">
+                    <Icon symbol="envelope.badge.fill" class="h-[20px] w-[20px]" style="color: #ffffff" />
+                  </View>
+                </View>
+                <View class="flex-row items-end justify-between pt-[16px]">
+                  <View class="flex-col gap-[2px]">
+                    <Text class="font-bold text-[26px]" style="color: #ffffff" :text="formatCount(inboxUnreadCount())" />
+                    <Text class="text-[12px]" style="color: #ffffffb8" :text="formatCount(inboxTotal()) + ' messages in INBOX'" />
+                  </View>
+                  <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Read'" />
+                  </View>
+                </View>
+              </Pressable>
+
+              <Pressable class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff24" @click="navigateSection('attention')">
+                <View class="flex-row items-center justify-between">
+                  <View class="flex-row gap-[8px] items-center">
+                    <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#F59E0B] to-[#D97706] rounded-[7px]">
+                      <Icon symbol="star.fill" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                    </View>
+                    <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Attention Queue'" />
+                  </View>
+                  <View class="items-center justify-center h-[44px] w-[44px] bg-gradient-to-br from-[#F59E0B] to-[#D97706] rounded-full shadow-md">
+                    <Icon symbol="bell.badge.fill" class="h-[20px] w-[20px]" style="color: #ffffff" />
+                  </View>
+                </View>
+                <View class="flex-row items-end justify-between pt-[16px]">
+                  <View class="flex-col gap-[2px]">
+                    <Text class="font-bold text-[26px]" style="color: #ffffff" :text="formatCount(totalAttentionCount())" />
+                    <Text class="text-[12px]" style="color: #ffffffb8" :text="'flagged, follow-ups & snoozed'" />
+                  </View>
+                  <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Focus'" />
+                  </View>
+                </View>
+              </Pressable>
+            </View>
+
+            <View class="flex-row gap-[14px]">
+              <Pressable class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff24" @click="navigateSection('sent')">
+                <View class="flex-row items-center justify-between">
+                  <View class="flex-row gap-[8px] items-center">
+                    <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#2DD4BF] to-[#0D9488] rounded-[7px]">
+                      <Icon symbol="paperplane.fill" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                    </View>
+                    <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Sent & Drafts'" />
+                  </View>
+                  <View class="items-center justify-center h-[44px] w-[44px] bg-gradient-to-br from-[#2DD4BF] to-[#0D9488] rounded-full shadow-md">
+                    <Icon symbol="tray.and.arrow.up.fill" class="h-[20px] w-[20px]" style="color: #ffffff" />
+                  </View>
+                </View>
+                <View class="flex-row items-end justify-between pt-[16px]">
+                  <View class="flex-col gap-[2px]">
+                    <Text class="font-bold text-[26px]" style="color: #ffffff" :text="formatCount(draftsCount())" />
+                    <Text class="text-[12px]" style="color: #ffffffb8" :text="formatCount(sentCount()) + ' sent · ' + formatCount(outboxCounts().upcoming) + ' queued'" />
+                  </View>
+                  <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Manage'" />
+                  </View>
+                </View>
+              </Pressable>
+
+              <Pressable class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff24" @click="navigateSection('screener')">
+                <View class="flex-row items-center justify-between">
+                  <View class="flex-row gap-[8px] items-center">
+                    <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#A78BFA] to-[#7C3AED] rounded-[7px]">
+                      <Icon symbol="shield.lefthalf.filled" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                    </View>
+                    <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Screener & Rules'" />
+                  </View>
+                  <View class="items-center justify-center h-[44px] w-[44px] bg-gradient-to-br from-[#A78BFA] to-[#7C3AED] rounded-full shadow-md">
+                    <Icon symbol="line.3.horizontal.decrease.circle.fill" class="h-[20px] w-[20px]" style="color: #ffffff" />
+                  </View>
+                </View>
+                <View class="flex-row items-end justify-between pt-[16px]">
+                  <View class="flex-col gap-[2px]">
+                    <Text class="font-bold text-[26px]" style="color: #ffffff" :text="formatCount(pendingScreenerCount())" />
+                    <Text class="text-[12px]" style="color: #ffffffb8" :text="'new senders awaiting decision'" />
+                  </View>
+                  <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Review'" />
+                  </View>
+                </View>
+              </Pressable>
+            </View>
+          </View>
+
+          <!-- Recent Unread / Highlighted Mail Strip -->
+          <View class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #00000030; border-color: #ffffff24">
+            <View class="flex-row items-center justify-between pb-[4px]">
+              <View class="flex-row gap-[8px] items-center">
+                <Icon symbol="sparkles" class="h-[13px] w-[13px]" style="color: #93c5fd" />
+                <Text class="font-bold text-[13px]" style="color: #ffffff" :text="'Recent Mail Highlights'" />
+              </View>
+              <Pressable class="px-[10px] py-[4px] rounded-full" style="background-color: #ffffff1a" @click="openFolder('INBOX')">
+                <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'View All'" />
+              </Pressable>
+            </View>
+
+            <View :if="overviewHighlights().length === 0" class="py-[18px] items-center">
+              <Text class="text-[12px]" style="color: #ffffffa8" :text="'No recent messages in INBOX yet.'" />
+            </View>
+
+            <Pressable
+              :for="msg in overviewHighlights()"
+              :key="'ov-' + msg.folder + '-' + msg.uid"
+              class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] hover:bg-[#ffffff18] rounded-[12px]"
+              style="background-color: #ffffff0c"
+              @click="openMessage(msg, true)"
+            >
+              <View class="flex-1 flex-row gap-[10px] items-center min-w-0">
+                <View class="shrink-0 items-center justify-center h-[32px] w-[32px] rounded-full" :style="'background-color: ' + parseSenderDisplay(msg.from).color">
+                  <Text class="font-bold text-[11px]" style="color: #ffffff" :text="parseSenderDisplay(msg.from).initials" />
+                </View>
+                <View class="flex-1 flex-col gap-[2px] min-w-0">
+                  <View class="flex-row gap-[6px] items-center min-w-0">
+                    <View :if="!msg.flags?.seen" class="shrink-0 h-[7px] w-[7px] rounded-full" style="background-color: #60a5fa" />
+                    <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="parseSenderDisplay(msg.from).name" />
+                    <Text class="flex-1 text-[12px]" style="color: #ffffffd0" :numberOfLines="1" :text="'— ' + (msg.subject || '(no subject)')" />
+                  </View>
+                  <Text class="text-[11px]" style="color: #ffffff96" :numberOfLines="1" :text="msg.snippet || '(No preview available)'" />
+                </View>
+              </View>
+              <View class="flex-row gap-[8px] items-center shrink-0">
+                <Icon :if="msg.flags?.flagged" symbol="star.fill" class="h-[11px] w-[11px]" style="color: #fbbf24" />
+                <Icon :if="msg.has_attachments" symbol="paperclip" class="h-[11px] w-[11px]" style="color: #ffffff99" />
+                <Text class="text-[11px]" style="color: #ffffffb0" :text="formatRelativeDate(msg.timestamp || msg.date)" />
+                <Icon symbol="chevron.right" class="h-[10px] w-[10px]" style="color: #ffffff78" />
+              </View>
+            </Pressable>
+          </View>
+
+          <!-- Upcoming Calendar Events Strip -->
+          <View :if="upcomingEvents().length > 0" class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #00000028; border-color: #ffffff20">
+            <View class="flex-row items-center justify-between">
+              <View class="flex-row gap-[8px] items-center">
+                <Icon symbol="calendar" class="h-[13px] w-[13px]" style="color: #34d399" />
+                <Text class="font-bold text-[13px]" style="color: #ffffff" :text="'Upcoming This Week'" />
+              </View>
+              <Text class="text-[11px]" style="color: #ffffff99" :text="upcomingEvents().length + ' events'" />
+            </View>
+            <View :for="ev in upcomingEvents().slice(0, 4)" :key="ev.uid" class="flex-row items-center justify-between px-[12px] py-[8px] rounded-[10px]" style="background-color: #ffffff0e">
+              <Text class="flex-1 font-medium text-[12px]" style="color: #ffffff" :numberOfLines="1" :text="ev.summary" />
+              <Text class="text-[11px]" style="color: #ffffffb8" :text="formatRelativeDate(ev.start)" />
+            </View>
+          </View>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+
+  <!-- ======================================================================= -->
+  <!-- PAGE 2: INBOX & FOLDERS (Floating Native SplitView Sheet)               -->
+  <!-- ======================================================================= -->
+  <View :if="activeSection() === 'inbox'" class="overflow-hidden flex-1 flex-col m-[8px] ml-0 min-w-0 rounded-[14px] shadow-lg" style="background-color: windowBackground">
+    <!-- Sheet Top Toolbar -->
+    <View class="flex-row items-center justify-between shrink-0 px-[16px] h-[48px] border-b" style="border-color: separator">
+      <View class="flex-row gap-[8px] items-center">
+        <Text class="text-[13px]" style="color: secondaryLabel" :text="'Mail OS'" />
+        <Text class="text-[12px]" style="color: secondaryLabel" :text="'›'" />
+        <Text class="font-semibold text-[13px]" style="color: label" :text="activeFolder()" />
+        <View :if="inboxUnreadCount() > 0 && activeFolder().toUpperCase() === 'INBOX'" class="px-[7px] py-[1px] rounded-full" style="background-color: #2563eb22">
+          <Text class="font-semibold text-[10px]" style="color: #3b82f6" :text="formatCount(inboxUnreadCount()) + ' unread'" />
+        </View>
+      </View>
+      <View class="flex-row gap-[8px] items-center">
+        <Text :if="fetchedAt()" class="text-[11px]" style="color: secondaryLabel" :text="'Synced ' + fetchedAt()" />
+        <Pressable testID="topbar-compose" class="flex-row gap-[5px] items-center justify-center px-[11px] h-[26px] rounded-[7px]" style="background-color: #2563eb" @click="openNewCompose()">
+          <Icon symbol="square.and.pencil" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Compose'" />
+        </Pressable>
+        <Pressable :if="activeAccount()" class="flex-row gap-[5px] items-center justify-center px-[10px] h-[26px] border rounded-[7px]" style="border-color: separator" @click="refreshAll()">
+          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #3b82f6" />
+          <Text class="font-medium text-[11px]" style="color: label" :text="loading() ? 'Syncing…' : 'Refresh'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <!-- Action Feedback / Undo Strip -->
+    <View :if="actionFeedback() || undoState()" class="flex-row gap-[10px] items-center justify-between px-[16px] py-[8px] border-b" style="background-color: #2563eb18; border-color: #2563eb40">
+      <Text class="flex-1 font-medium text-[11px]" style="color: #3b82f6" :text="actionFeedback() || undoState()?.label || ''" />
+      <Pressable :if="undoState()" class="px-[10px] h-[22px] items-center justify-center rounded-[6px]" style="background-color: #2563eb" @click="triggerUndo()">
+        <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Undo'" />
+      </Pressable>
+      <Pressable class="items-center justify-center h-[18px] w-[18px]" @click="actionFeedback.set(''); undoState.set(null)">
+        <Icon symbol="xmark" class="h-[9px] w-[9px]" style="color: #3b82f6" />
+      </Pressable>
+    </View>
+
+    <!-- Unconnected State -->
+    <View :if="!activeAccount()" class="flex-1 items-center justify-center p-[32px]">
+      <View class="flex-col gap-[12px] items-center max-w-[380px]">
+        <Icon symbol="envelope.fill" class="h-[36px] w-[36px]" style="color: #3b82f6" />
+        <Text class="font-semibold text-[16px] text-center" style="color: label" :text="'No mailbox connected'" />
+        <Text class="text-[13px] text-center" style="color: secondaryLabel" :text="'Sign in on Overview or add an account in Settings to read and send mail.'" />
+        <Pressable class="items-center justify-center px-[16px] h-[34px] rounded-full" style="background-color: #2563eb" @click="navigateSection('overview')">
+          <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Go to Sign In'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <!-- Draggable Master-Detail SplitView -->
+    <SplitView
+      :if="activeAccount()"
+      testID="inbox-split"
+      orientation="horizontal"
+      dividerStyle="thin"
+      autosaveName="mail-os-inbox-split-v1"
+      class="flex-1 min-h-0"
+    >
+      <!-- Left Pane: Search + Filter Strip + Message List -->
+      <View minSize="320" initialSize="410" class="flex-1 flex-col min-w-0">
+        <View class="flex-col gap-[8px] shrink-0 px-[12px] py-[10px] border-b" style="border-color: separator; background-color: windowBackground">
+          <!-- Search Bar -->
+          <View class="flex-row gap-[6px] items-center px-[9px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground">
+            <Icon symbol="magnifyingglass" class="h-[11px] w-[11px]" style="color: secondaryLabel" />
+            <TextInput
+              testID="inbox-search"
+              class="flex-1 h-[20px] text-[12px]"
+              :bordered="false"
+              placeholder="Search messages, senders, subjects..."
+              :value="searchQuery()"
+              @input="searchQuery.set(readEventText($event))"
+            />
+            <Pressable :if="searchQuery().length > 0" class="items-center justify-center h-[16px] w-[16px] rounded-full" style="background-color: #80808028" @click="searchQuery.set(''); void refreshAll()">
+              <Icon symbol="xmark" class="h-[8px] w-[8px]" style="color: secondaryLabel" />
+            </Pressable>
+            <Pressable :if="searchQuery().length > 0" class="px-[7px] h-[20px] items-center justify-center rounded-[5px]" style="background-color: #2563eb" @click="refreshAll()">
+              <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Go'" />
+            </Pressable>
+          </View>
+
+          <!-- Filter + Sort + Bulk Strip -->
+          <ScrollView horizontal :showsHorizontalScrollIndicator="false" class="h-[26px]">
+            <View class="flex-row gap-[5px] items-center pr-[6px]">
+              <Pressable class="shrink-0 items-center justify-center px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'all' ? 'background-color: #2563eb; border-color: #2563eb' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('all')">
+                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'all' ? 'color: #ffffff' : 'color: label'" :text="'All (' + formatCount(messages().length) + ')'" />
+              </Pressable>
+              <Pressable class="shrink-0 items-center justify-center px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'unread' ? 'background-color: #2563eb; border-color: #2563eb' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('unread')">
+                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'unread' ? 'color: #ffffff' : 'color: label'" :text="'Unread'" />
+              </Pressable>
+              <Pressable class="shrink-0 items-center justify-center px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'flagged' ? 'background-color: #f59e0b; border-color: #f59e0b' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('flagged')">
+                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'flagged' ? 'color: #ffffff' : 'color: label'" :text="'Flagged'" />
+              </Pressable>
+              <Pressable class="shrink-0 items-center justify-center px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'attachments' ? 'background-color: #2563eb; border-color: #2563eb' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('attachments')">
+                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'attachments' ? 'color: #ffffff' : 'color: label'" :text="'Attachments'" />
+              </Pressable>
+              <View class="shrink-0 h-[14px] w-[1px]" style="background-color: separator" />
+              <Pressable class="shrink-0 items-center justify-center px-[8px] h-[24px] border rounded-[6px]" style="border-color: separator; background-color: controlBackground" @click="cycleSortMode()">
+                <Text class="font-medium text-[10px]" style="color: label" :text="sortLabel()" />
+              </Pressable>
+              <Pressable
+                class="shrink-0 items-center justify-center px-[8px] h-[24px] border rounded-[6px]"
+                :style="markAllConfirm() ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator; background-color: controlBackground'"
+                @click="markAllVisibleRead()"
+              >
+                <Text class="font-semibold text-[10px]" :style="markAllConfirm() ? 'color: #ffffff' : 'color: label'" :text="markAllConfirm() ? 'Confirm Read' : 'Read All'" />
+              </Pressable>
+            </View>
+          </ScrollView>
+        </View>
+
+        <!-- Message List -->
+        <ScrollView class="flex-1">
+          <View class="flex-col gap-[3px] p-[8px]">
+            <View :if="filteredMessages().length === 0" class="gap-[8px] items-center justify-center py-[52px]">
+              <Icon symbol="tray" class="h-[28px] w-[28px]" style="color: secondaryLabel" />
+              <Text class="font-semibold text-[14px] text-center" style="color: label" :text="'No messages here'" />
+              <Text class="text-[12px] text-center" style="color: secondaryLabel" :text="'Try clearing your filter or checking another folder.'" />
+            </View>
+
+            <Pressable
+              :for="msg in filteredMessages()"
+              :key="msg.folder + '-' + msg.uid"
+              :testID="'msg-row-' + msg.uid"
+              class="flex-row gap-[10px] items-start px-[10px] py-[10px] hover:bg-[#80808014] rounded-[10px]"
+              :style="selectedMessage()?.uid === msg.uid && selectedMessage()?.folder === msg.folder ? 'background-color: #2563eb1e' : 'background-color: transparent'"
+              @click="openMessage(msg, false)"
+            >
+              <View class="flex-col items-center pt-[2px] gap-[4px] shrink-0">
+                <View class="items-center justify-center h-[32px] w-[32px] rounded-full" :style="'background-color: ' + parseSenderDisplay(msg.from).color">
+                  <Text class="font-bold text-[11px]" style="color: #ffffff" :text="parseSenderDisplay(msg.from).initials" />
+                </View>
+                <View :if="!msg.flags?.seen" class="h-[7px] w-[7px] rounded-full" style="background-color: #3b82f6" />
+              </View>
+              <View class="flex-1 flex-col gap-[3px] min-w-0">
+                <View class="flex-row items-center justify-between gap-[6px]">
+                  <Text class="flex-1 text-[13px]" :class="!msg.flags?.seen ? 'font-bold' : 'font-semibold'" style="color: label" :numberOfLines="1" :text="parseSenderDisplay(msg.from).name" />
+                  <View class="flex-row gap-[5px] items-center shrink-0">
+                    <Icon :if="msg.flags?.flagged" symbol="star.fill" class="h-[10px] w-[10px]" style="color: #f59e0b" />
+                    <Icon :if="msg.has_attachments" symbol="paperclip" class="h-[10px] w-[10px]" style="color: secondaryLabel" />
+                    <Text class="text-[10px]" style="color: secondaryLabel" :text="formatRelativeDate(msg.timestamp || msg.date)" />
+                  </View>
+                </View>
+                <Text class="text-[12px]" :class="!msg.flags?.seen ? 'font-semibold' : 'font-medium'" style="color: label" :numberOfLines="1" :text="msg.subject || '(no subject)'" />
+                <Text class="text-[11px]" style="color: secondaryLabel" :numberOfLines="2" :text="msg.snippet || '(No preview available)'" />
+              </View>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </View>
+
+      <!-- Right Pane: Composer OR Full Message Reader -->
+      <View minSize="400" maxSize="900" initialSize="580" class="flex-col min-w-0" style="background-color: controlBackground">
+        <!-- INLINE COMPOSER -->
+        <View :if="composeOpen()" testID="mail-composer" class="flex-1 flex-col min-h-0">
+          <View class="flex-row items-center justify-between px-[16px] h-[46px] border-b" style="border-color: separator; background-color: windowBackground">
+            <View class="flex-row gap-[8px] items-center">
+              <Icon symbol="square.and.pencil" class="h-[13px] w-[13px]" style="color: #3b82f6" />
+              <Text class="font-semibold text-[13px]" style="color: label" :text="composeDraft().mode === 'reply' ? 'Reply' : (composeDraft().mode === 'replyAll' ? 'Reply All' : (composeDraft().mode === 'forward' ? 'Forward' : 'New Message'))" />
+            </View>
+            <View class="flex-row gap-[6px] items-center">
+              <Pressable class="px-[10px] h-[26px] items-center justify-center border rounded-[7px]" style="border-color: separator" @click="handleSaveDraft()">
+                <Text class="font-medium text-[11px]" style="color: label" :text="'Save Draft'" />
+              </Pressable>
+              <Pressable testID="compose-send" class="flex-row gap-[5px] px-[12px] h-[26px] items-center justify-center rounded-[7px]" style="background-color: #2563eb" @click="handleSendCompose()">
+                <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+                <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="composeBusy() ? 'Sending…' : 'Send'" />
+              </Pressable>
+              <Pressable class="items-center justify-center h-[26px] w-[26px] rounded-[7px]" @click="composeOpen.set(false)">
+                <Icon symbol="xmark" class="h-[11px] w-[11px]" style="color: secondaryLabel" />
+              </Pressable>
+            </View>
+          </View>
+
+          <View :if="composeError()" class="px-[16px] py-[8px] border-b" style="background-color: #ef444418; border-color: #ef444440">
+            <Text class="font-medium text-[11px]" style="color: #f87171" :text="composeError()" />
+          </View>
+
+          <View class="flex-col border-b" style="border-color: separator; background-color: windowBackground">
+            <View class="flex-row gap-[8px] items-center px-[16px] h-[36px] border-b" style="border-color: separator">
+              <Text class="w-[54px] font-medium text-[12px]" style="color: secondaryLabel" :text="'To'" />
+              <TextInput testID="compose-to" class="flex-1 h-[24px] text-[12px]" :bordered="false" placeholder="recipient@example.com" :value="composeDraft().to" @input="updateDraftField('to', readEventText($event))" />
+              <Pressable class="px-[7px] h-[20px] items-center justify-center rounded-[5px]" style="background-color: #80808018" @click="showCcBcc.set(!showCcBcc())">
+                <Text class="font-medium text-[10px]" style="color: secondaryLabel" :text="showCcBcc() ? 'Hide Cc/Bcc' : 'Cc/Bcc'" />
+              </Pressable>
+            </View>
+
+            <!-- Contact Autocomplete Suggestions -->
+            <View :if="contactSuggestions().length > 0" class="flex-row gap-[6px] px-[16px] py-[6px] border-b" style="border-color: separator; background-color: controlBackground">
+              <Pressable
+                :for="c in contactSuggestions()"
+                :key="c.address"
+                class="px-[8px] py-[3px] border rounded-full"
+                style="border-color: separator; background-color: windowBackground"
+                @click="pickSuggestedContact(c)"
+              >
+                <Text class="text-[11px]" style="color: label" :text="(c.name ? (c.name + ' · ') : '') + c.address" />
+              </Pressable>
+            </View>
+
+            <View :if="showCcBcc()" class="flex-row gap-[8px] items-center px-[16px] h-[36px] border-b" style="border-color: separator">
+              <Text class="w-[54px] font-medium text-[12px]" style="color: secondaryLabel" :text="'Cc'" />
+              <TextInput class="flex-1 h-[24px] text-[12px]" :bordered="false" placeholder="cc@example.com" :value="composeDraft().cc" @input="updateDraftField('cc', readEventText($event))" />
+            </View>
+            <View :if="showCcBcc()" class="flex-row gap-[8px] items-center px-[16px] h-[36px] border-b" style="border-color: separator">
+              <Text class="w-[54px] font-medium text-[12px]" style="color: secondaryLabel" :text="'Bcc'" />
+              <TextInput class="flex-1 h-[24px] text-[12px]" :bordered="false" placeholder="bcc@example.com" :value="composeDraft().bcc" @input="updateDraftField('bcc', readEventText($event))" />
+            </View>
+            <View class="flex-row gap-[8px] items-center px-[16px] h-[36px]">
+              <Text class="w-[54px] font-medium text-[12px]" style="color: secondaryLabel" :text="'Subject'" />
+              <TextInput testID="compose-subject" class="flex-1 h-[24px] font-semibold text-[13px]" :bordered="false" placeholder="Subject" :value="composeDraft().subject" @input="updateDraftField('subject', readEventText($event))" />
+            </View>
+          </View>
+
+          <View class="flex-1 p-[16px]">
+            <TextInput
+              testID="compose-body"
+              class="flex-1 text-[13px]"
+              :bordered="false"
+              :multiline="true"
+              placeholder="Write your message..."
+              :value="composeDraft().body"
+              @input="updateDraftField('body', readEventText($event))"
+            />
+          </View>
+        </View>
+
+        <!-- EMPTY READER STATE -->
+        <View :if="!composeOpen() && !selectedMessage()" class="flex-1 gap-[10px] items-center justify-center p-[32px]">
+          <Icon symbol="envelope.open" class="h-[32px] w-[32px]" style="color: secondaryLabel" />
+          <Text class="font-semibold text-[14px] text-center" style="color: label" :text="'Select a message to read'" />
+          <Text class="text-[12px] text-center" style="color: secondaryLabel" :text="'⌘N to compose · ⌘R to reply · ⌘E to archive · ⌘↑/↓ to browse'" />
+        </View>
+
+        <!-- MESSAGE READER -->
+        <View :if="!composeOpen() && selectedMessage()" class="flex-1 flex-col min-h-0">
+          <!-- Reader Action Bar -->
+          <View class="flex-row gap-[6px] items-center justify-between px-[16px] h-[44px] border-b" style="border-color: separator; background-color: windowBackground">
+            <View class="flex-row gap-[6px] items-center">
+              <Pressable class="flex-row gap-[4px] items-center px-[9px] h-[26px] rounded-[6px]" style="background-color: #2563eb" @click="openReplyCompose('reply')">
+                <Icon symbol="arrowshape.turn.up.left.fill" class="h-[10px] w-[10px]" style="color: #ffffff" />
+                <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Reply'" />
+              </Pressable>
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="openReplyCompose('replyAll')">
+                <Text class="font-medium text-[11px]" style="color: label" :text="'Reply All'" />
+              </Pressable>
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="openReplyCompose('forward')">
+                <Text class="font-medium text-[11px]" style="color: label" :text="'Forward'" />
+              </Pressable>
+            </View>
+            <View class="flex-row gap-[5px] items-center">
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction('move', selectedMessage(), 'Archive')">
+                <Icon symbol="archivebox" class="h-[11px] w-[11px]" style="color: label" />
+              </Pressable>
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction(selectedMessage()?.flags?.flagged ? 'unflag' : 'flag', selectedMessage())">
+                <Icon :symbol="selectedMessage()?.flags?.flagged ? 'star.fill' : 'star'" class="h-[11px] w-[11px]" :style="selectedMessage()?.flags?.flagged ? 'color: #f59e0b' : 'color: label'" />
+              </Pressable>
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage()!, { follow_up: true }, 'Added to Follow Up.')">
+                <Icon symbol="bell.badge" class="h-[11px] w-[11px]" style="color: #fb923c" />
+              </Pressable>
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage()!, { snooze_until: Math.floor(Date.now() / 1000) + 86400 }, 'Snoozed for 24 hours.')">
+                <Icon symbol="moon.zzz" class="h-[11px] w-[11px]" style="color: #a78bfa" />
+              </Pressable>
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction(selectedMessage()?.flags?.seen ? 'unread' : 'read', selectedMessage())">
+                <Icon symbol="envelope.badge" class="h-[11px] w-[11px]" style="color: label" />
+              </Pressable>
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction('trash', selectedMessage())">
+                <Icon symbol="trash" class="h-[11px] w-[11px]" style="color: #ef4444" />
+              </Pressable>
+            </View>
+          </View>
+
+          <ScrollView class="flex-1">
+            <View class="flex-col gap-[16px] p-[20px]">
+              <!-- Message Header -->
+              <View class="flex-col gap-[12px] pb-[14px] border-b" style="border-color: separator">
+                <View class="flex-row gap-[8px] items-start justify-between">
+                  <Text class="flex-1 font-bold text-[18px]" style="color: label" :text="selectedDetail()?.subject || selectedMessage()?.subject || '(no subject)'" />
+                  <MailStatusBadge :if="selectedMessage()?.flags?.flagged" value="flagged" />
+                </View>
+
+                <View class="flex-row gap-[10px] items-center">
+                  <View class="items-center justify-center h-[36px] w-[36px] rounded-full shrink-0" :style="'background-color: ' + selectedSenderInfo().color">
+                    <Text class="font-bold text-[13px]" style="color: #ffffff" :text="selectedSenderInfo().initials" />
+                  </View>
+                  <View class="flex-1 flex-col gap-[2px] min-w-0">
+                    <View class="flex-row items-center justify-between gap-[8px]">
+                      <Text class="font-semibold text-[13px]" style="color: label" :numberOfLines="1" :text="selectedSenderInfo().name" />
+                      <Text class="text-[11px]" style="color: secondaryLabel" :text="selectedDetail()?.date || selectedMessage()?.date || ''" />
+                    </View>
+                    <Text class="text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="selectedSenderInfo().address || selectedMessage()?.from || ''" />
+                    <Text :if="selectedDetail()?.to" class="text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="'To: ' + selectedDetail()!.to + (selectedDetail()?.cc ? (' · Cc: ' + selectedDetail()!.cc) : '')" />
+                  </View>
+                </View>
+
+                <!-- Attachments -->
+                <View :if="(selectedDetail()?.attachments || []).length > 0" class="flex-row gap-[6px] flex-wrap pt-[4px]">
+                  <View
+                    :for="att in (selectedDetail()?.attachments || [])"
+                    :key="att.filename"
+                    class="flex-row gap-[6px] items-center px-[10px] py-[5px] border rounded-[8px]"
+                    style="border-color: separator; background-color: windowBackground"
+                  >
+                    <Icon symbol="paperclip" class="h-[11px] w-[11px]" style="color: #3b82f6" />
+                    <Text class="font-medium text-[11px]" style="color: label" :text="att.filename" />
+                    <Text class="text-[10px]" style="color: secondaryLabel" :text="formatBytes(att.size)" />
+                  </View>
+                </View>
+              </View>
+
+              <!-- Message Body -->
+              <View :if="detailLoading()" class="py-[28px] items-center">
+                <Text class="text-[12px]" style="color: secondaryLabel" :text="'Loading message…'" />
+              </View>
+              <View :if="!detailLoading()" class="p-[16px] border rounded-[12px]" style="background-color: windowBackground; border-color: separator">
+                <Text class="text-[13px]" style="color: label" :text="selectedReadableBody()" />
+              </View>
+            </View>
+          </ScrollView>
+
+          <!-- Instant Quick Reply Bar -->
+          <View class="flex-row gap-[8px] items-center px-[16px] py-[10px] border-t" style="border-color: separator; background-color: windowBackground">
+            <TextInput
+              testID="quick-reply-input"
+              class="flex-1 px-[10px] h-[32px] text-[12px] border rounded-[8px]"
+              style="border-color: separator; background-color: controlBackground"
+              placeholder="Quick reply to sender..."
+              :value="quickReplyText()"
+              @input="quickReplyText.set(readEventText($event))"
+            />
+            <Pressable
+              testID="quick-reply-send"
+              class="flex-row gap-[5px] items-center justify-center px-[12px] h-[32px] rounded-[8px]"
+              style="background-color: #2563eb"
+              @click="handleQuickReplySend()"
+            >
+              <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+              <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="composeBusy() ? '…' : 'Send'" />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </SplitView>
+  </View>
+
+  <!-- ======================================================================= -->
+  <!-- PAGE 3: ATTENTION QUEUE (Overview-grade warm amber glass canvas)        -->
+  <!-- ======================================================================= -->
+  <View :if="activeSection() === 'attention'" class="flex-1 flex-col min-w-0">
+    <View class="flex-row items-center justify-between px-[24px] h-[48px]">
+      <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'Focus & Triage'" />
+      <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Attention'" />
+      <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="loadAttentionTab(attentionTab())">
+        <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #ffffff" />
+        <Text class="font-medium text-[12px]" style="color: #ffffff" :text="'Refresh'" />
+      </Pressable>
+    </View>
+
+    <ScrollView class="flex-1">
+      <View class="flex-col gap-[22px] pb-[32px] pt-[12px] px-[32px]">
+        <!-- Hero Header -->
+        <View class="flex-row gap-[20px] items-center">
+          <View class="items-center justify-center h-[72px] w-[72px] bg-gradient-to-br from-[#F59E0B] to-[#B45309] border-[2px] rounded-full shadow-lg" style="border-color: #FDE68A55">
+            <Icon symbol="star.fill" class="h-[30px] w-[30px]" style="color: #ffffff" />
+          </View>
+          <View class="flex-1 flex-col gap-[4px]">
+            <Text class="font-bold text-[26px]" style="color: #ffffff" :text="'Attention & Follow-Ups'" />
+            <Text class="text-[13px]" style="color: #ffffffcc" :text="'Review flagged mail, pending follow-ups, snoozed threads, and saved items in one calm view.'" />
+          </View>
+        </View>
+
+        <!-- 4 Glass Filter Stat Cards -->
+        <View class="flex-row gap-[12px]">
+          <Pressable class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[16px]" :style="attentionTab() === 'flagged' ? 'background-color: #ffffff26; border-color: #fbbf24' : 'background-color: #ffffff12; border-color: #ffffff22'" @click="loadAttentionTab('flagged')">
+            <View class="flex-row items-center justify-between">
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Flagged'" />
+              <Icon symbol="star.fill" class="h-[14px] w-[14px]" style="color: #fbbf24" />
+            </View>
+            <Text class="font-bold text-[24px]" style="color: #ffffff" :text="formatCount(attentionCounts().flagged)" />
+          </Pressable>
+          <Pressable class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[16px]" :style="attentionTab() === 'follow_up' ? 'background-color: #ffffff26; border-color: #fb923c' : 'background-color: #ffffff12; border-color: #ffffff22'" @click="loadAttentionTab('follow_up')">
+            <View class="flex-row items-center justify-between">
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Follow Up'" />
+              <Icon symbol="bell.badge.fill" class="h-[14px] w-[14px]" style="color: #fb923c" />
+            </View>
+            <Text class="font-bold text-[24px]" style="color: #ffffff" :text="formatCount(attentionCounts().followUp)" />
+          </Pressable>
+          <Pressable class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[16px]" :style="attentionTab() === 'snoozed' ? 'background-color: #ffffff26; border-color: #c084fc' : 'background-color: #ffffff12; border-color: #ffffff22'" @click="loadAttentionTab('snoozed')">
+            <View class="flex-row items-center justify-between">
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Snoozed'" />
+              <Icon symbol="moon.zzz.fill" class="h-[14px] w-[14px]" style="color: #c084fc" />
+            </View>
+            <Text class="font-bold text-[24px]" style="color: #ffffff" :text="formatCount(attentionCounts().snoozed)" />
+          </Pressable>
+          <Pressable class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[16px]" :style="attentionTab() === 'saved' ? 'background-color: #ffffff26; border-color: #2dd4bf' : 'background-color: #ffffff12; border-color: #ffffff22'" @click="loadAttentionTab('saved')">
+            <View class="flex-row items-center justify-between">
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Saved'" />
+              <Icon symbol="bookmark.fill" class="h-[14px] w-[14px]" style="color: #2dd4bf" />
+            </View>
+            <Text class="font-bold text-[24px]" style="color: #ffffff" :text="formatCount(attentionCounts().saved)" />
+          </Pressable>
+        </View>
+
+        <!-- Attention Messages Glass Panel -->
+        <View class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #00000032; border-color: #ffffff24">
+          <View :if="attentionMessages().length === 0" class="gap-[8px] py-[36px] items-center">
+            <Icon symbol="checkmark.seal.fill" class="h-[28px] w-[28px]" style="color: #fbbf24" />
+            <Text class="font-semibold text-[14px]" style="color: #ffffff" :text="'Nothing waiting in this queue'" />
+            <Text class="text-[12px]" style="color: #ffffffa8" :text="'Flag, follow up, or snooze messages from your Inbox to track them here.'" />
+          </View>
+
+          <Pressable
+            :for="msg in attentionMessages()"
+            :key="'att-' + msg.folder + '-' + msg.uid"
+            class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] hover:bg-[#ffffff1a] rounded-[12px]"
+            style="background-color: #ffffff0e"
+            @click="openMessage(msg, true)"
+          >
+            <View class="flex-1 flex-row gap-[10px] items-center min-w-0">
+              <View class="shrink-0 items-center justify-center h-[32px] w-[32px] rounded-full" :style="'background-color: ' + parseSenderDisplay(msg.from).color">
+                <Text class="font-bold text-[11px]" style="color: #ffffff" :text="parseSenderDisplay(msg.from).initials" />
+              </View>
+              <View class="flex-1 flex-col gap-[2px] min-w-0">
+                <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="msg.subject || '(no subject)'" />
+                <Text class="text-[11px]" style="color: #ffffffa8" :numberOfLines="1" :text="parseSenderDisplay(msg.from).name + ' · ' + (msg.snippet || '')" />
+              </View>
+            </View>
+            <View class="flex-row gap-[6px] items-center shrink-0">
+              <Pressable :if="attentionTab() === 'flagged'" class="px-[9px] h-[24px] items-center justify-center rounded-full" style="background-color: #ffffff20" @click="runMessageAction('unflag', msg)">
+                <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Clear'" />
+              </Pressable>
+              <Pressable :if="attentionTab() === 'follow_up'" class="px-[9px] h-[24px] items-center justify-center rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { follow_up: false }, 'Cleared follow-up.')">
+                <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Done'" />
+              </Pressable>
+              <Pressable :if="attentionTab() === 'snoozed'" class="px-[9px] h-[24px] items-center justify-center rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { snooze_until: null }, 'Unsnoozed.')">
+                <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Unsnooze'" />
+              </Pressable>
+              <Text class="text-[11px]" style="color: #ffffffb0" :text="formatRelativeDate(msg.timestamp || msg.date)" />
+            </View>
+          </Pressable>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+
+  <!-- ======================================================================= -->
+  <!-- PAGE 4: SENT, DRAFTS & OUTBOX (Overview-grade deep teal canvas)         -->
+  <!-- ======================================================================= -->
+  <View :if="activeSection() === 'sent'" class="flex-1 flex-col min-w-0">
+    <View class="flex-row items-center justify-between px-[24px] h-[48px]">
+      <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'Outbound Mail'" />
+      <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Sent & Drafts'" />
+      <View class="flex-row gap-[8px]">
+        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="openNewCompose()">
+          <Icon symbol="square.and.pencil" class="h-[11px] w-[11px]" style="color: #115E59" />
+          <Text class="font-bold text-[11px]" style="color: #115E59" :text="'New Draft'" />
+        </Pressable>
+        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadSentSection(sentTab())">
+          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Refresh'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <ScrollView class="flex-1">
+      <View class="flex-col gap-[22px] pb-[32px] pt-[12px] px-[32px]">
+        <View class="flex-row gap-[20px] items-center">
+          <View class="items-center justify-center h-[72px] w-[72px] bg-gradient-to-br from-[#2DD4BF] to-[#0D9488] border-[2px] rounded-full shadow-lg" style="border-color: #99F6E455">
+            <Icon symbol="paperplane.fill" class="h-[30px] w-[30px]" style="color: #ffffff" />
+          </View>
+          <View class="flex-1 flex-col gap-[4px]">
+            <Text class="font-bold text-[26px]" style="color: #ffffff" :text="'Sent, Drafts & Outbox'" />
+            <Text class="text-[13px]" style="color: #ffffffcc" :text="'Resume saved drafts, review scheduled sends, or inspect your delivered mail.'" />
+          </View>
+        </View>
+
+        <!-- 3 Glass Stat Cards -->
+        <View class="flex-row gap-[14px]">
+          <Pressable class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[16px]" :style="sentTab() === 'sent' ? 'background-color: #ffffff26; border-color: #2dd4bf' : 'background-color: #ffffff12; border-color: #ffffff22'" @click="sentTab.set('sent')">
+            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Sent Mail'" />
+            <Text class="font-bold text-[24px]" style="color: #ffffff" :text="formatCount(sentMessages().length)" />
+          </Pressable>
+          <Pressable class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[16px]" :style="sentTab() === 'drafts' ? 'background-color: #ffffff26; border-color: #2dd4bf' : 'background-color: #ffffff12; border-color: #ffffff22'" @click="sentTab.set('drafts')">
+            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Drafts'" />
+            <Text class="font-bold text-[24px]" style="color: #ffffff" :text="formatCount(draftMessages().length)" />
+          </Pressable>
+          <Pressable class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[16px]" :style="sentTab() === 'outbox' ? 'background-color: #ffffff26; border-color: #2dd4bf' : 'background-color: #ffffff12; border-color: #ffffff22'" @click="sentTab.set('outbox')">
+            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Outbox Queue'" />
+            <Text class="font-bold text-[24px]" style="color: #ffffff" :text="formatCount(outboxCounts().upcoming + outboxCounts().review)" />
+          </Pressable>
+        </View>
+
+        <!-- Sent List -->
+        <View :if="sentTab() === 'sent'" class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #00000032; border-color: #ffffff24">
+          <View :if="sentMessages().length === 0" class="py-[32px] items-center">
+            <Text class="text-[12px]" style="color: #ffffffa8" :text="'No sent messages yet.'" />
+          </View>
+          <Pressable :for="msg in sentMessages()" :key="'s-' + msg.uid" class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] hover:bg-[#ffffff1a] rounded-[12px]" style="background-color: #ffffff0e" @click="openMessage(msg, true)">
+            <View class="flex-1 flex-col gap-[2px] min-w-0">
+              <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="msg.subject || '(no subject)'" />
+              <Text class="text-[11px]" style="color: #ffffffa8" :numberOfLines="1" :text="'To: ' + (msg.to || 'Unknown') + ' · ' + (msg.snippet || '')" />
+            </View>
+            <Text class="text-[11px] shrink-0" style="color: #ffffffb0" :text="formatRelativeDate(msg.timestamp || msg.date)" />
+          </Pressable>
+        </View>
+
+        <!-- Drafts List -->
+        <View :if="sentTab() === 'drafts'" class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #00000032; border-color: #ffffff24">
+          <View :if="draftMessages().length === 0" class="py-[32px] items-center">
+            <Text class="text-[12px]" style="color: #ffffffa8" :text="'No saved drafts.'" />
+          </View>
+          <View :for="msg in draftMessages()" :key="'d-' + msg.uid" class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] rounded-[12px]" style="background-color: #ffffff0e">
+            <View class="flex-1 flex-col gap-[2px] min-w-0">
+              <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="msg.subject || '(untitled draft)'" />
+              <Text class="text-[11px]" style="color: #ffffffa8" :numberOfLines="1" :text="'To: ' + (msg.to || 'No recipient yet')" />
+            </View>
+            <View class="flex-row gap-[6px] items-center shrink-0">
+              <Pressable class="px-[10px] h-[26px] items-center justify-center rounded-full" style="background-color: #ffffff" @click="resumeDraft(msg)">
+                <Text class="font-bold text-[11px]" style="color: #115E59" :text="'Resume'" />
+              </Pressable>
+              <Pressable class="px-[10px] h-[26px] items-center justify-center rounded-full" style="background-color: #ffffff20" @click="runMessageAction('trash', msg)">
+                <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Discard'" />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+
+        <!-- Outbox List -->
+        <View :if="sentTab() === 'outbox'" class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #00000032; border-color: #ffffff24">
+          <View :if="outboxItems().length === 0" class="py-[32px] items-center">
+            <Text class="text-[12px]" style="color: #ffffffa8" :text="'Outbox queue is empty.'" />
+          </View>
+          <View :for="item in outboxItems()" :key="item.id" class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] rounded-[12px]" style="background-color: #ffffff0e">
+            <View class="flex-1 flex-col gap-[2px] min-w-0">
+              <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="item.message.subject || '(no subject)'" />
+              <Text class="text-[11px]" style="color: #ffffffa8" :numberOfLines="1" :text="'To: ' + (item.message.to || []).join(', ') + ' · ' + item.state" />
+            </View>
+            <Pressable class="px-[10px] h-[26px] items-center justify-center rounded-full" style="background-color: #ef444444" @click="handleCancelOutbox(item.id)">
+              <Text class="font-semibold text-[11px]" style="color: #fca5a5" :text="'Cancel'" />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+
+  <!-- ======================================================================= -->
+  <!-- PAGE 5: SCREENER & INBOX RULES (Overview-grade royal violet canvas)     -->
+  <!-- ======================================================================= -->
+  <View :if="activeSection() === 'screener'" class="flex-1 flex-col min-w-0">
+    <View class="flex-row items-center justify-between px-[24px] h-[48px]">
+      <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'Gatekeeper & Automation'" />
+      <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Screener & Rules'" />
+      <View class="flex-row gap-[8px]">
+        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="newRuleOpen.set(!newRuleOpen())">
+          <Icon symbol="plus" class="h-[11px] w-[11px]" style="color: #5B21B6" />
+          <Text class="font-bold text-[11px]" style="color: #5B21B6" :text="'New Rule'" />
+        </Pressable>
+        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadScreenerAndRules()">
+          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Refresh'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <ScrollView class="flex-1">
+      <View class="flex-col gap-[22px] pb-[32px] pt-[12px] px-[32px]">
+        <View class="flex-row gap-[20px] items-center">
+          <View class="items-center justify-center h-[72px] w-[72px] bg-gradient-to-br from-[#A78BFA] to-[#6D28D9] border-[2px] rounded-full shadow-lg" style="border-color: #DDD6FE55">
+            <Icon symbol="shield.lefthalf.filled" class="h-[30px] w-[30px]" style="color: #ffffff" />
+          </View>
+          <View class="flex-1 flex-col gap-[4px]">
+            <Text class="font-bold text-[26px]" style="color: #ffffff" :text="'Sender Screener & Rules'" />
+            <Text class="text-[13px]" style="color: #ffffffcc" :text="'Approve or block first-time senders and automate filing with server-side mailbox rules.'" />
+          </View>
+        </View>
+
+        <!-- New Rule Glass Builder -->
+        <View :if="newRuleOpen()" class="flex-col gap-[10px] p-[18px] border rounded-[18px]" style="background-color: #ffffff16; border-color: #ffffff30">
+          <Text class="font-semibold text-[14px]" style="color: #ffffff" :text="'Create Inbox Rule'" />
+          <View class="flex-row gap-[10px]">
+            <TextInput class="flex-1 px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="Rule name (e.g. GitHub Notifications)" :value="newRuleName()" @input="newRuleName.set(readEventText($event))" />
+            <TextInput class="flex-1 px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="Sender contains (e.g. notifications@github.com)" :value="newRuleSender()" @input="newRuleSender.set(readEventText($event))" />
+          </View>
+          <View class="flex-row gap-[10px] items-center">
+            <TextInput class="flex-1 px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="Subject contains (optional)" :value="newRuleSubject()" @input="newRuleSubject.set(readEventText($event))" />
+            <Pressable class="px-[10px] h-[30px] items-center justify-center rounded-full" :style="newRuleDest() === 'archive' ? 'background-color: #ffffff' : 'background-color: #ffffff20'" @click="newRuleDest.set('archive')">
+              <Text class="font-semibold text-[11px]" :style="newRuleDest() === 'archive' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Archive'" />
+            </Pressable>
+            <Pressable class="px-[10px] h-[30px] items-center justify-center rounded-full" :style="newRuleDest() === 'newsletters' ? 'background-color: #ffffff' : 'background-color: #ffffff20'" @click="newRuleDest.set('newsletters')">
+              <Text class="font-semibold text-[11px]" :style="newRuleDest() === 'newsletters' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Newsletters'" />
+            </Pressable>
+            <Pressable class="px-[10px] h-[30px] items-center justify-center rounded-full" :style="newRuleDest() === 'receipts' ? 'background-color: #ffffff' : 'background-color: #ffffff20'" @click="newRuleDest.set('receipts')">
+              <Text class="font-semibold text-[11px]" :style="newRuleDest() === 'receipts' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Receipts'" />
+            </Pressable>
+          </View>
+          <View class="flex-row gap-[8px] justify-end pt-[4px]">
+            <Pressable class="px-[12px] h-[30px] items-center justify-center rounded-full" style="background-color: #ffffff1c" @click="newRuleOpen.set(false)">
+              <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Cancel'" />
+            </Pressable>
+            <Pressable class="px-[14px] h-[30px] items-center justify-center rounded-full" style="background-color: #ffffff" @click="handleCreateRule()">
+              <Text class="font-bold text-[11px]" style="color: #5B21B6" :text="'Save Rule'" />
+            </Pressable>
+          </View>
+        </View>
+
+        <!-- Pending First-Time Senders -->
+        <View class="flex-col gap-[10px] p-[18px] border rounded-[18px]" style="background-color: #00000032; border-color: #ffffff24">
+          <View class="flex-row items-center justify-between">
+            <Text class="font-bold text-[13px]" style="color: #ffffff" :text="'Pending First-Time Senders'" />
+            <Text class="text-[11px]" style="color: #ffffff99" :text="formatCount(screenerItems().length) + ' waiting'" />
+          </View>
+          <View :if="screenerItems().length === 0" class="py-[22px] items-center">
+            <Text class="text-[12px]" style="color: #ffffffa8" :text="'No unreviewed senders right now.'" />
+          </View>
+          <View :for="item in screenerItems()" :key="item.reference" class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] rounded-[12px]" style="background-color: #ffffff0e">
+            <View class="flex-1 flex-col gap-[2px] min-w-0">
+              <View class="flex-row gap-[6px] items-center">
+                <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="item.author || item.from" />
+                <MailStatusBadge :value="item.verified ? 'verified' : 'unverified'" />
+              </View>
+              <Text class="text-[11px]" style="color: #ffffffa8" :numberOfLines="1" :text="item.subject || '(no subject)'" />
+            </View>
+            <View class="flex-row gap-[6px] shrink-0">
+              <Pressable class="px-[12px] h-[28px] items-center justify-center rounded-full" style="background-color: #10b981" @click="handleSenderDecision(item, 'allow')">
+                <Text class="font-bold text-[11px]" style="color: #ffffff" :text="'Allow'" />
+              </Pressable>
+              <Pressable class="px-[12px] h-[28px] items-center justify-center rounded-full" style="background-color: #ef444444" @click="handleSenderDecision(item, 'decline')">
+                <Text class="font-semibold text-[11px]" style="color: #fca5a5" :text="'Decline'" />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+
+        <!-- Server-Side Mailbox Rules -->
+        <View class="flex-col gap-[10px] p-[18px] border rounded-[18px]" style="background-color: #00000028; border-color: #ffffff20">
+          <View class="flex-row items-center justify-between">
+            <Text class="font-bold text-[13px]" style="color: #ffffff" :text="'Active Mailbox Rules'" />
+            <Text class="text-[11px]" style="color: #ffffff99" :text="inboxRules().length + ' configured'" />
+          </View>
+          <View :if="inboxRules().length === 0" class="py-[20px] items-center">
+            <Text class="text-[12px]" style="color: #ffffffa8" :text="'No custom rules yet. Click New Rule above to auto-file incoming mail.'" />
+          </View>
+          <View :for="(rule, idx) in inboxRules()" :key="rule.name + '-' + idx" class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] rounded-[12px]" style="background-color: #ffffff0e">
+            <View class="flex-1 flex-col gap-[2px] min-w-0">
+              <View class="flex-row gap-[8px] items-center">
+                <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="rule.name" />
+                <MailStatusBadge :value="rule.destination" />
+              </View>
+              <Text class="text-[11px]" style="color: #ffffffa8" :numberOfLines="1" :text="(rule.sender ? ('From: ' + rule.sender + '  ') : '') + (rule.subject ? ('Subject: ' + rule.subject) : '')" />
+            </View>
+            <View class="flex-row gap-[6px] shrink-0">
+              <Pressable class="px-[10px] h-[26px] items-center justify-center rounded-full" :style="rule.enabled ? 'background-color: #10b98133' : 'background-color: #ffffff1a'" @click="handleToggleRule(idx)">
+                <Text class="font-semibold text-[10px]" :style="rule.enabled ? 'color: #34d399' : 'color: #ffffffa0'" :text="rule.enabled ? 'Enabled' : 'Paused'" />
+              </Pressable>
+              <Pressable class="px-[10px] h-[26px] items-center justify-center rounded-full" style="background-color: #ffffff18" @click="handleDeleteRule(idx)">
+                <Text class="font-semibold text-[10px]" style="color: #fca5a5" :text="'Delete'" />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+
+  <!-- ======================================================================= -->
+  <!-- PAGE 6: CONTACTS & ADDRESS BOOK (Overview-grade slate glass canvas)     -->
+  <!-- ======================================================================= -->
+  <View :if="activeSection() === 'contacts'" class="flex-1 flex-col min-w-0">
+    <View class="flex-row items-center justify-between px-[24px] h-[48px]">
+      <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'CardDAV Address Book'" />
+      <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Contacts'" />
+      <View class="flex-row gap-[8px]">
+        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="newContactOpen.set(!newContactOpen())">
+          <Icon symbol="person.badge.plus" class="h-[11px] w-[11px]" style="color: #1E293B" />
+          <Text class="font-bold text-[11px]" style="color: #1E293B" :text="'Add Contact'" />
+        </Pressable>
+        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadContactsSection()">
+          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Refresh'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <ScrollView class="flex-1">
+      <View class="flex-col gap-[22px] pb-[32px] pt-[12px] px-[32px]">
+        <View class="flex-row gap-[20px] items-center">
+          <View class="items-center justify-center h-[72px] w-[72px] bg-gradient-to-br from-[#38BDF8] to-[#0284C7] border-[2px] rounded-full shadow-lg" style="border-color: #BAE6FD55">
+            <Icon symbol="person.2.fill" class="h-[30px] w-[30px]" style="color: #ffffff" />
+          </View>
+          <View class="flex-1 flex-col gap-[8px]">
+            <Text class="font-bold text-[26px]" style="color: #ffffff" :text="'People & Contacts'" />
+            <View class="flex-row gap-[8px] items-center px-[12px] h-[34px] max-w-[420px] border rounded-full" style="background-color: #ffffff18; border-color: #ffffff2a">
+              <Icon symbol="magnifyingglass" class="h-[12px] w-[12px]" style="color: #ffffffb0" />
+              <TextInput class="flex-1 h-[20px] text-[12px]" style="color: #ffffff" :bordered="false" placeholder="Search contacts by name or email..." :value="contactSearch()" @input="contactSearch.set(readEventText($event))" />
+            </View>
+          </View>
+        </View>
+
+        <!-- New Contact Inline Glass Form -->
+        <View :if="newContactOpen()" class="flex-col gap-[10px] p-[18px] border rounded-[18px]" style="background-color: #ffffff16; border-color: #ffffff30">
+          <Text class="font-semibold text-[14px]" style="color: #ffffff" :text="'New Contact'" />
+          <View class="flex-row gap-[10px]">
+            <TextInput class="flex-1 px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="Full Name" :value="newContactName()" @input="newContactName.set(readEventText($event))" />
+            <TextInput class="flex-1 px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="email@example.com" :value="newContactEmail()" @input="newContactEmail.set(readEventText($event))" />
+          </View>
+          <TextInput class="px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="Notes (optional)" :value="newContactNote()" @input="newContactNote.set(readEventText($event))" />
+          <View class="flex-row gap-[8px] justify-end">
+            <Pressable class="px-[12px] h-[30px] items-center justify-center rounded-full" style="background-color: #ffffff1c" @click="newContactOpen.set(false)">
+              <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Cancel'" />
+            </Pressable>
+            <Pressable class="px-[14px] h-[30px] items-center justify-center rounded-full" style="background-color: #ffffff" @click="handleCreateContact()">
+              <Text class="font-bold text-[11px]" style="color: #1E293B" :text="'Save Contact'" />
+            </Pressable>
+          </View>
+        </View>
+
+        <!-- Contact Cards -->
+        <View class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #00000030; border-color: #ffffff24">
+          <View :if="filteredContacts().length === 0" class="py-[32px] items-center">
+            <Text class="text-[12px]" style="color: #ffffffa8" :text="'No contacts found.'" />
+          </View>
+          <View :for="card in filteredContacts()" :key="card.uid" class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] rounded-[12px]" style="background-color: #ffffff0e">
+            <View class="flex-1 flex-row gap-[10px] items-center min-w-0">
+              <View class="shrink-0 items-center justify-center h-[34px] w-[34px] rounded-full" :style="'background-color: ' + parseSenderDisplay(card.name || card.emails[0] || '').color">
+                <Text class="font-bold text-[12px]" style="color: #ffffff" :text="parseSenderDisplay(card.name || card.emails[0] || '').initials" />
+              </View>
+              <View class="flex-1 flex-col gap-[2px] min-w-0">
+                <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="card.name || card.emails[0] || 'Unnamed'" />
+                <Text class="text-[11px]" style="color: #ffffffb0" :numberOfLines="1" :text="card.emails.join(', ') + (card.note ? (' · ' + card.note) : '')" />
+              </View>
+            </View>
+            <View class="flex-row gap-[6px] shrink-0">
+              <Pressable :if="card.emails[0]" class="px-[10px] h-[28px] items-center justify-center rounded-full" style="background-color: #ffffff1c" @click="copyToClipboard(card.emails[0]!)">
+                <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Copy'" />
+              </Pressable>
+              <Pressable :if="card.emails[0]" class="flex-row gap-[5px] px-[12px] h-[28px] items-center justify-center rounded-full" style="background-color: #ffffff" @click="openNewCompose(card.emails[0]!)">
+                <Icon symbol="paperplane.fill" class="h-[10px] w-[10px]" style="color: #1E293B" />
+                <Text class="font-bold text-[11px]" style="color: #1E293B" :text="'Email'" />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+</View>
