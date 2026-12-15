@@ -4,9 +4,9 @@ Native macOS desktop mail application built with **Stacks**, **STX Native**, **C
 
 ## Architecture
 
-- **Pure Native AppKit UI** (`resources/native/desktop/Main.stx` & `Settings.stx`): Compiled via `@stacksjs/stx/native` and hosted directly by Craft's AppKit runtime (no WebKit, no Chromium).
-- **Local Multi-Account Proxy Agent** (`app/Desktop/NativeAgent.ts`, `mail-proxy.ts`, `accounts.ts`): Runs locally on `127.0.0.1:47910` (bundled for `home-app` v0.3.6). Persists multi-account Mail OS sessions in `~/.config/mail-os/desktop-accounts.json` (`0600`) and proxies `/__desktop/mail/*` to any Mail OS server (`/webmail/*`) with cookie rotation and same-origin headers.
-- **Desktop Build Pipeline** (`scripts/build-desktop-home.ts`, `scripts/home-app-bundle.ts`): Assembles a compact, signed `Mail OS.app` bundle using Craft AppKit + `home-app` + zstd-compressed agent bundle + Retina `AppIcon.icns`.
+- **Pure Native AppKit UI** (`resources/native/desktop/Main.stx` & `Settings.stx`): Compiled via `@stacksjs/stx/native` and hosted directly by Craft's AppKit runtime (no WebKit, no Chromium), with zero dynamic fallback icons and clickable native attachment downloads (`~/Downloads/Mail OS/`).
+- **Local Multi-Account Proxy Agent** (`app/Desktop/NativeAgent.ts`, `launcher.ts`, `mail-proxy.ts`, `accounts.ts`): Runs locally on `127.0.0.1:47910` via a Craft-compatible loopback session handshake. Persists multi-account Mail OS sessions in `~/.config/mail-os/desktop-accounts.json` (`0600`) and proxies `/__desktop/mail/*` to any Mail OS server (`/webmail/*`) with cookie rotation and same-origin headers.
+- **Desktop Build Pipeline** (`scripts/build-desktop-home.ts`, `scripts/home-app-bundle.ts`): Assembles a compact, signed `Mail OS.app` bundle using Craft AppKit + `home-app` (or a ~33 KB native Mach-O thin launcher fallback) + Retina `AppIcon.icns`, and stages `--launch` runs into `~/Applications/Mail OS.app`.
 
 ## Pages & Keyboard Shortcuts
 
