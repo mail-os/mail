@@ -46,7 +46,7 @@ const tone = derived<BadgeTone>(() => {
 
 @if($native)
 <View class="items-center justify-center px-[8px] h-[20px] rounded-full" :style="'background-color: ' + tone().softBg">
-  <Text class="font-semibold text-[10px] text-center" :style="'color: ' + tone().color" :text="tone().label" />
+  <Text class="h-[13px] font-semibold text-[10px] text-center" :style="'color: ' + tone().color" :text="tone().label" />
 </View>
 @else
 <span
