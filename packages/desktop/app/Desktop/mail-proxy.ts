@@ -1,4 +1,7 @@
 import type { AgentHandler } from '@stacksjs/desktop-build'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, join } from 'node:path'
 import {
   DEFAULT_MAIL_SERVER_URL,
   extractSessionCookies,
@@ -263,6 +266,77 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       if (!body)
         return json({ error: 'invalid_body', message: 'Expected JSON settings payload.' }, 400)
       return json(store.updateSettings(body))
+    }
+
+    // Save an authenticated attachment to ~/Downloads (with sanitized filename) and open it natively on macOS
+    if (path === '/__desktop/attachments/open' && req.method === 'POST') {
+      const body = await readJsonBody<{
+        uid?: number
+        folder?: string
+        index?: number
+        filename?: string
+        reference?: string | null
+        accountId?: string
+        revealOnly?: boolean
+      }>(req)
+      const account = store.getActiveAccount(body?.accountId)
+      if (!account)
+        return json({ error: 'no_account', message: 'No mail account connected.' }, 401)
+      if (typeof body?.index !== 'number' || (!body?.reference && (typeof body?.uid !== 'number' || !body?.folder)))
+        return json({ error: 'invalid_attachment', message: 'Missing message reference or attachment index.' }, 400)
+
+      const qs = new URLSearchParams({ index: String(body.index) })
+      if (body.reference) {
+        qs.set('reference', body.reference)
+      }
+      else {
+        qs.set('uid', String(body.uid))
+        qs.set('folder', String(body.folder))
+      }
+
+      const upstreamUrl = `${account.serverUrl}/webmail/api/attachment?${qs.toString()}`
+      let upstreamRes: Response
+      try {
+        upstreamRes = await doFetch(upstreamUrl, {
+          method: 'GET',
+          headers: {
+            'Origin': account.serverUrl,
+            'Referer': `${account.serverUrl}/`,
+            'X-Webmail-Account': encodeURIComponent(account.username),
+            ...(account.cookie ? { Cookie: account.cookie } : {}),
+          },
+        })
+      }
+      catch (err) {
+        return json({
+          error: 'download_failed',
+          message: err instanceof Error ? err.message : 'Failed to download attachment.',
+        }, 502)
+      }
+
+      if (!upstreamRes.ok)
+        return json({ error: 'download_failed', message: `Server returned HTTP ${upstreamRes.status}.` }, upstreamRes.status)
+
+      const rawName = basename(String(body.filename || `attachment-${body.index}`)).replace(/[\\/\0<>:"|?*]+/g, '_') || `attachment-${body.index}`
+      const downloadsDir = join(homedir(), 'Downloads', 'Mail OS')
+      mkdirSync(downloadsDir, { recursive: true })
+      let dest = join(downloadsDir, rawName)
+      if (existsSync(dest)) {
+        const dot = rawName.lastIndexOf('.')
+        const stamp = Date.now()
+        dest = dot > 0
+          ? join(downloadsDir, `${rawName.slice(0, dot)}-${stamp}${rawName.slice(dot)}`)
+          : join(downloadsDir, `${rawName}-${stamp}`)
+      }
+      const bytes = new Uint8Array(await upstreamRes.arrayBuffer())
+      writeFileSync(dest, bytes)
+      if (!body.revealOnly && typeof Bun !== 'undefined' && process.platform === 'darwin') {
+        try {
+          Bun.spawn(['open', dest], { stdout: 'ignore', stderr: 'ignore' })
+        }
+        catch {}
+      }
+      return json({ ok: true, path: dest, filename: basename(dest), size: bytes.byteLength })
     }
 
     // Authenticated reverse proxy: /__desktop/mail/* -> {account.serverUrl}/webmail/*

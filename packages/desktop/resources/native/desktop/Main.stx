@@ -40,6 +40,7 @@ import {
   formatCount,
   formatRelativeDate,
   MailClientError,
+  openMailAttachment,
   parseSenderDisplay,
   performBulkAction,
   readEventText,
@@ -589,6 +590,26 @@ async function setAttentionFlag(
   }
   catch (err) {
     setFeedback(err instanceof Error ? err.message : 'Could not update attention status.')
+  }
+}
+
+async function handleOpenAttachment(index: number, filename: string): Promise<void> {
+  const detail = selectedDetail()
+  if (!detail)
+    return
+  try {
+    setFeedback(`Downloading ${filename}…`)
+    const saved = await openMailAttachment({
+      uid: detail.uid,
+      folder: detail.folder,
+      index,
+      filename,
+      reference: detail.reference ?? null,
+    })
+    setFeedback(`Saved & opened ${saved.filename} in ~/Downloads/Mail OS`)
+  }
+  catch (err) {
+    setFeedback(err instanceof Error ? err.message : `Could not open ${filename}.`)
   }
 }
 
@@ -1985,16 +2006,18 @@ onMount(() => {
 
                 <!-- Attachments -->
                 <View :if="(selectedDetail()?.attachments || []).length > 0" class="flex-row flex-wrap gap-[6px] pt-[4px]">
-                  <View
-                    :for="att in (selectedDetail()?.attachments || [])"
-                    :key="att.filename"
+                  <Pressable
+                    :for="(att, attIdx) in (selectedDetail()?.attachments || [])"
+                    :key="att.filename + '-' + attIdx"
                     class="flex-row gap-[6px] items-center px-[10px] py-[5px] border rounded-[8px]"
                     style="border-color: separator; background-color: windowBackground"
+                    @click="handleOpenAttachment(attIdx, att.filename)"
                   >
                     <Icon symbol="paperclip" class="h-[11px] w-[11px]" style="color: #3b82f6" />
-                    <Text class="font-medium text-[11px]" style="color: label" :text="att.filename" />
-                    <Text class="text-[10px]" style="color: secondaryLabel" :text="formatBytes(att.size)" />
-                  </View>
+                    <Text class="h-[14px] font-medium text-[11px]" style="color: label" :text="att.filename" />
+                    <Text class="h-[13px] text-[10px]" style="color: secondaryLabel" :text="formatBytes(att.size)" />
+                    <Icon symbol="arrow.down.circle" class="h-[11px] w-[11px]" style="color: #3b82f6" />
+                  </Pressable>
                 </View>
               </View>
 
