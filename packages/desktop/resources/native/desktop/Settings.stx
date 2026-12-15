@@ -277,8 +277,8 @@ onMount(() => {
 
     <SettingsGroup header="Active Mailbox" :footer="verifySummary() || statusNotice()">
       <SettingsRow
-        :label="activeAccount() ? activeAccount()!.name : 'No account connected'"
-        :description="activeAccount() ? (activeAccount()!.email + ' · ' + activeAccount()!.serverUrl) : 'Add an account in the Add Account pane to begin.'"
+        :label="activeAccount()?.name || 'No account connected'"
+        :description="activeAccount() ? ((activeAccount()?.email || '') + ' · ' + (activeAccount()?.serverUrl || '')) : 'Add an account in the Add Account pane to begin.'"
         symbol="checkmark.circle.fill"
         tone="blue"
         setting="active-mailbox"
