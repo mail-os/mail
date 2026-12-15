@@ -285,10 +285,10 @@ onMount(() => {
       >
         <View class="flex-row gap-[6px] items-center">
           <Pressable :if="activeAccount()" class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleVerifyActive()">
-            <Text class="font-medium text-[12px]" style="color: label" :text="verifyBusy() ? 'Checking…' : 'Verify'" />
+            <Text class="h-[15px] font-medium text-[12px] text-center" style="color: label" :text="verifyBusy() ? 'Checking…' : 'Verify'" />
           </Pressable>
           <Pressable class="items-center justify-center px-[10px] h-[26px] rounded-[6px]" style="background-color: #2563eb" @click="currentPane.set('add')">
-            <Text class="font-medium text-[12px]" style="color: #ffffff" :text="'Add Account'" />
+            <Text class="h-[15px] font-medium text-[12px] text-center" style="color: #ffffff" :text="'Add Account'" />
           </Pressable>
         </View>
       </SettingsRow>
@@ -297,7 +297,7 @@ onMount(() => {
         <View class="flex-row gap-[6px] items-center">
           <TextInput class="px-[8px] h-[26px] w-[180px] text-[12px] border rounded-[6px]" style="border-color: separator" :value="profileNameInput()" @input="profileNameInput.set(readEventText($event))" />
           <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleSaveActiveProfile()">
-            <Text class="font-medium text-[12px]" style="color: label" :text="'Save'" />
+            <Text class="h-[15px] font-medium text-[12px] text-center" style="color: label" :text="'Save'" />
           </Pressable>
         </View>
       </SettingsRow>
@@ -306,7 +306,7 @@ onMount(() => {
         <View class="flex-row gap-[6px] items-center">
           <TextInput class="px-[8px] h-[26px] w-[180px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="Best, Glenn" :value="profileSigInput()" @input="profileSigInput.set(readEventText($event))" />
           <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleSaveActiveProfile()">
-            <Text class="font-medium text-[12px]" style="color: label" :text="'Save'" />
+            <Text class="h-[15px] font-medium text-[12px] text-center" style="color: label" :text="'Save'" />
           </Pressable>
         </View>
       </SettingsRow>
@@ -323,13 +323,13 @@ onMount(() => {
       >
         <View class="flex-row gap-[8px] items-center">
           <Pressable :if="activeAccount()?.id !== acc.id" class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="handleSwitchAccount(acc.id)">
-            <Text class="font-medium text-[12px]" style="color: label" :text="'Use'" />
+            <Text class="h-[15px] font-medium text-[12px] text-center" style="color: label" :text="'Use'" />
           </Pressable>
           <View :if="activeAccount()?.id === acc.id" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #2563eb22">
-            <Text class="font-semibold text-[11px]" style="color: #3b82f6" :text="'Active'" />
+            <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #3b82f6" :text="'Active'" />
           </View>
           <Pressable class="items-center justify-center px-[8px] h-[26px] rounded-[6px]" @click="handleRemoveAccount(acc.id)">
-            <Text class="text-[12px]" style="color: #ef4444" :text="'Remove'" />
+            <Text class="h-[15px] text-[12px] text-center" style="color: #ef4444" :text="'Remove'" />
           </Pressable>
         </View>
       </SettingsRow>
@@ -366,7 +366,7 @@ onMount(() => {
       </SettingsRow>
       <SettingsRow label="Authenticate" description="Verifies credentials and saves the mailbox session." setting="add-submit">
         <Pressable class="items-center justify-center px-[14px] h-[28px] rounded-[7px]" style="background-color: #2563eb" @click="handleAddAccountSignIn()">
-          <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="formBusy() ? 'Signing In…' : 'Sign In & Connect'" />
+          <Text class="h-[15px] font-semibold text-[12px] text-center" style="color: #ffffff" :text="formBusy() ? 'Signing In…' : 'Sign In & Connect'" />
         </Pressable>
       </SettingsRow>
     </SettingsGroup>
@@ -385,22 +385,22 @@ onMount(() => {
       <SettingsRow label="Check for New Mail" description="How often Mail OS checks the active mailbox." setting="sync-interval">
         <View class="flex-row gap-[4px]">
           <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 15 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 15 })">
-            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 15 ? 'color: #ffffff' : 'color: label'" :text="'15s'" />
+            <Text class="h-[14px] text-[11px] text-center" :style="settings().refreshIntervalSec === 15 ? 'color: #ffffff' : 'color: label'" :text="'15s'" />
           </Pressable>
           <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 30 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 30 })">
-            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 30 ? 'color: #ffffff' : 'color: label'" :text="'30s'" />
+            <Text class="h-[14px] text-[11px] text-center" :style="settings().refreshIntervalSec === 30 ? 'color: #ffffff' : 'color: label'" :text="'30s'" />
           </Pressable>
           <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 60 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 60 })">
-            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 60 ? 'color: #ffffff' : 'color: label'" :text="'60s'" />
+            <Text class="h-[14px] text-[11px] text-center" :style="settings().refreshIntervalSec === 60 ? 'color: #ffffff' : 'color: label'" :text="'60s'" />
           </Pressable>
           <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 0 })">
-            <Text class="text-[11px]" :style="settings().refreshIntervalSec === 0 ? 'color: #ffffff' : 'color: label'" :text="'Manual'" />
+            <Text class="h-[14px] text-[11px] text-center" :style="settings().refreshIntervalSec === 0 ? 'color: #ffffff' : 'color: label'" :text="'Manual'" />
           </Pressable>
         </View>
       </SettingsRow>
       <SettingsRow label="Mark as Read on Open" description="Automatically mark unread messages as read when opened." setting="mark-read">
         <Pressable class="items-center justify-center px-[10px] h-[24px] rounded-full" :style="settings().markReadOnOpen ? 'background-color: #10b981' : 'background-color: #80808030'" @click="patchSettings({ markReadOnOpen: !settings().markReadOnOpen })">
-          <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="settings().markReadOnOpen ? 'On' : 'Off'" />
+          <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="settings().markReadOnOpen ? 'On' : 'Off'" />
         </Pressable>
       </SettingsRow>
     </SettingsGroup>
@@ -409,13 +409,13 @@ onMount(() => {
       <SettingsRow label="Undo Send Delay" description="Hold outgoing messages in Outbox briefly so you can cancel." setting="undo-send">
         <View class="flex-row gap-[4px]">
           <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().undoSendSeconds === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 0 })">
-            <Text class="text-[11px]" :style="settings().undoSendSeconds === 0 ? 'color: #ffffff' : 'color: label'" :text="'Off'" />
+            <Text class="h-[14px] text-[11px] text-center" :style="settings().undoSendSeconds === 0 ? 'color: #ffffff' : 'color: label'" :text="'Off'" />
           </Pressable>
           <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().undoSendSeconds === 5 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 5 })">
-            <Text class="text-[11px]" :style="settings().undoSendSeconds === 5 ? 'color: #ffffff' : 'color: label'" :text="'5s'" />
+            <Text class="h-[14px] text-[11px] text-center" :style="settings().undoSendSeconds === 5 ? 'color: #ffffff' : 'color: label'" :text="'5s'" />
           </Pressable>
           <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().undoSendSeconds === 10 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 10 })">
-            <Text class="text-[11px]" :style="settings().undoSendSeconds === 10 ? 'color: #ffffff' : 'color: label'" :text="'10s'" />
+            <Text class="h-[14px] text-[11px] text-center" :style="settings().undoSendSeconds === 10 ? 'color: #ffffff' : 'color: label'" :text="'10s'" />
           </Pressable>
         </View>
       </SettingsRow>
@@ -423,7 +423,7 @@ onMount(() => {
         <View class="flex-row gap-[6px] items-center">
           <TextInput class="px-[8px] h-[26px] w-[180px] text-[12px] border rounded-[6px]" style="border-color: separator" placeholder="Sent from Mail OS" :value="defaultSigInput()" @input="defaultSigInput.set(readEventText($event))" />
           <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="patchSettings({ defaultSignature: defaultSigInput() })">
-            <Text class="font-medium text-[12px]" style="color: label" :text="'Save'" />
+            <Text class="h-[15px] font-medium text-[12px] text-center" style="color: label" :text="'Save'" />
           </Pressable>
         </View>
       </SettingsRow>
@@ -442,12 +442,12 @@ onMount(() => {
     <SettingsGroup header="System">
       <SettingsRow label="Launch at Login" description="Start Mail OS automatically when you log in to macOS." setting="launch-at-login">
         <Pressable class="items-center justify-center px-[10px] h-[24px] rounded-full" :style="launchAtLogin() ? 'background-color: #10b981' : 'background-color: #80808030'" @click="toggleLaunchAtLogin()">
-          <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="launchAtLogin() ? 'Enabled' : 'Disabled'" />
+          <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="launchAtLogin() ? 'Enabled' : 'Disabled'" />
         </Pressable>
       </SettingsRow>
       <SettingsRow label="Webmail Fallback" description="Open the active Mail OS server in your default browser." setting="open-webmail">
         <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="openExternalUrl(activeAccount()?.serverUrl || DEFAULT_MAIL_URL)">
-          <Text class="font-medium text-[12px]" style="color: label" :text="'Open Webmail'" />
+          <Text class="h-[15px] font-medium text-[12px] text-center" style="color: label" :text="'Open Webmail'" />
         </Pressable>
       </SettingsRow>
     </SettingsGroup>
@@ -456,13 +456,13 @@ onMount(() => {
       <SettingsRow label="Version" :description="'Mail OS Desktop ' + appVersion + ' · Stacks + Craft Pure Native AppKit'" setting="app-version">
         <View class="flex-row gap-[6px]">
           <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="void checkDesktopUpdate().then(st => updateStatus.set(st))">
-            <Text class="font-medium text-[12px]" style="color: label" :text="'Check Updates'" />
+            <Text class="h-[15px] font-medium text-[12px] text-center" style="color: label" :text="'Check Updates'" />
           </Pressable>
           <Pressable :if="updateStatus()?.state === 'available'" class="items-center justify-center px-[10px] h-[26px] rounded-[6px]" style="background-color: #2563eb" @click="void installDesktopUpdate().then(st => updateStatus.set(st))">
-            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Install'" />
+            <Text class="h-[15px] font-semibold text-[12px] text-center" style="color: #ffffff" :text="'Install'" />
           </Pressable>
           <Pressable :if="updateStatus()?.state === 'installed'" class="items-center justify-center px-[10px] h-[26px] rounded-[6px]" style="background-color: #10b981" @click="relaunchDesktopForUpdate()">
-            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Relaunch'" />
+            <Text class="h-[15px] font-semibold text-[12px] text-center" style="color: #ffffff" :text="'Relaunch'" />
           </Pressable>
         </View>
       </SettingsRow>

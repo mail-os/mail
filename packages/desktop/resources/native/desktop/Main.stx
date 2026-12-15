@@ -1390,13 +1390,13 @@ onMount(() => {
       <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="fetchedAt() ? ('Synced ' + fetchedAt()) : 'Mail OS'" />
       <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Overview'" />
       <View class="flex-row gap-[8px] items-center">
-        <Pressable :if="activeAccount()" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="refreshAll()">
+        <Pressable :if="activeAccount()" class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="refreshAll()">
           <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #ffffff" />
-          <Text class="font-medium text-[12px] text-center" style="color: #ffffff" :text="loading() ? 'Syncing…' : 'Check Mail'" />
+          <Text class="h-[15px] font-medium text-[12px] text-center" style="color: #ffffff" :text="loading() ? 'Syncing…' : 'Check Mail'" />
         </Pressable>
-        <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="openExternalUrl(activeAccount()?.serverUrl || DEFAULT_MAIL_URL)">
+        <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="openExternalUrl(activeAccount()?.serverUrl || DEFAULT_MAIL_URL)">
           <Icon symbol="safari" class="h-[12px] w-[12px]" style="color: #ffffff" />
-          <Text class="font-medium text-[12px] text-center" style="color: #ffffff" :text="'Webmail'" />
+          <Text class="h-[15px] font-medium text-[12px] text-center" style="color: #ffffff" :text="'Webmail'" />
         </Pressable>
       </View>
     </View>
@@ -1406,7 +1406,7 @@ onMount(() => {
         <View :if="errorText()" class="flex-row items-center justify-between p-[12px] border rounded-[12px]" style="background-color: #00000038; border-color: #ffffff38">
           <Text class="flex-1 text-[12px]" style="color: #ffffff" :text="errorText()" />
           <Pressable class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff24" @click="openSettings('accounts')">
-            <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Accounts'" />
+            <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Accounts'" />
           </Pressable>
         </View>
 
@@ -1448,9 +1448,9 @@ onMount(() => {
               </View>
               <Text :if="loginError()" class="font-medium text-[12px]" style="color: #fca5a5" :text="loginError()" />
               <View class="flex-row gap-[8px] justify-end pt-[4px]">
-                <Pressable testID="login-submit" class="flex-row gap-[8px] items-center justify-center px-[20px] h-[36px] rounded-full shadow-md" style="background-color: #ffffff" @click="handleInlineSignIn()">
+                <Pressable testID="login-submit" class="flex-row gap-[5px] items-center justify-center px-[20px] h-[36px] rounded-full shadow-md" style="background-color: #ffffff" @click="handleInlineSignIn()">
                   <Icon symbol="lock.open.fill" class="h-[13px] w-[13px]" style="color: #1E3A70" />
-                  <Text class="font-bold text-[12px]" style="color: #1E3A70" :text="loginBusy() ? 'Signing In…' : 'Sign In'" />
+                  <Text class="h-[15px] font-bold text-[12px] text-center" style="color: #1E3A70" :text="loginBusy() ? 'Signing In…' : 'Sign In'" />
                 </Pressable>
               </View>
             </View>
@@ -1499,27 +1499,27 @@ onMount(() => {
               <Text class="font-bold text-[28px]" style="color: #ffffff" :text="inboxUnreadCount() === 0 ? 'Inbox Zero — all caught up' : (inboxUnreadCount() === 1 ? '1 unread message waiting' : (formatCount(inboxUnreadCount()) + ' unread messages waiting'))" />
               <Text class="text-[13px]" style="color: #ffffffcc" :text="'Connected as ' + (activeAccount()?.email || '') + ' on ' + accountHostLabel() + '.'" />
               <View class="flex-row gap-[8px] items-center pt-[2px]">
-                <View class="flex-row gap-[6px] items-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff1c">
+                <View class="flex-row gap-[4px] items-center justify-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff1c">
                   <Icon symbol="tray.full.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
-                  <Text class="font-medium text-[11px]" style="color: #ffffff" :text="formatCount(inboxTotal()) + ' in Inbox'" />
+                  <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="formatCount(inboxTotal()) + ' in Inbox'" />
                 </View>
-                <View class="flex-row gap-[6px] items-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff1c">
+                <View class="flex-row gap-[4px] items-center justify-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff1c">
                   <Icon symbol="doc.text.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
-                  <Text class="font-medium text-[11px]" style="color: #ffffff" :text="formatCount(draftsCount()) + ' drafts'" />
+                  <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="formatCount(draftsCount()) + ' drafts'" />
                 </View>
-                <Pressable :if="pendingScreenerCount() > 0" class="flex-row gap-[6px] items-center px-[10px] h-[26px] rounded-full" style="background-color: #7c3aed66" @click="navigateSection('screener')">
+                <Pressable :if="pendingScreenerCount() > 0" class="flex-row gap-[4px] items-center justify-center px-[10px] h-[26px] rounded-full" style="background-color: #7c3aed66" @click="navigateSection('screener')">
                   <Icon symbol="shield.lefthalf.filled" class="h-[11px] w-[11px]" style="color: #ffffff" />
-                  <Text class="font-medium text-[11px]" style="color: #ffffff" :text="formatCount(pendingScreenerCount()) + ' to screen'" />
+                  <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="formatCount(pendingScreenerCount()) + ' to screen'" />
                 </Pressable>
               </View>
               <View class="flex-row gap-[10px] items-center pt-[4px]">
-                <Pressable class="flex-row gap-[6px] items-center justify-center px-[16px] h-[34px] rounded-full" style="background-color: #ffffff" @click="openNewCompose()">
+                <Pressable class="flex-row gap-[5px] items-center justify-center px-[16px] h-[34px] rounded-full" style="background-color: #ffffff" @click="openNewCompose()">
                   <Icon symbol="square.and.pencil" class="h-[13px] w-[13px]" style="color: #1E3A70" />
-                  <Text class="font-bold text-[12px]" style="color: #1E3A70" :text="'Compose Mail'" />
+                  <Text class="h-[15px] font-bold text-[12px] text-center" style="color: #1E3A70" :text="'Compose Mail'" />
                 </Pressable>
-                <Pressable class="flex-row gap-[6px] items-center justify-center px-[14px] h-[34px] border rounded-full" style="background-color: #ffffff14; border-color: #ffffff30" @click="openFolder('INBOX')">
+                <Pressable class="flex-row gap-[5px] items-center justify-center px-[14px] h-[34px] border rounded-full" style="background-color: #ffffff14; border-color: #ffffff30" @click="openFolder('INBOX')">
                   <Icon symbol="tray.fill" class="h-[13px] w-[13px]" style="color: #ffffff" />
-                  <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Open Inbox'" />
+                  <Text class="h-[15px] font-semibold text-[12px] text-center" style="color: #ffffff" :text="'Open Inbox'" />
                 </Pressable>
               </View>
             </View>
@@ -1546,7 +1546,7 @@ onMount(() => {
                     <Text class="text-[12px]" style="color: #ffffffb8" :text="formatCount(inboxTotal()) + ' messages in INBOX'" />
                   </View>
                   <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
-                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Read'" />
+                    <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Read'" />
                   </View>
                 </View>
               </Pressable>
@@ -1569,7 +1569,7 @@ onMount(() => {
                     <Text class="text-[12px]" style="color: #ffffffb8" :text="'flagged, follow-ups & snoozed'" />
                   </View>
                   <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
-                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Focus'" />
+                    <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Focus'" />
                   </View>
                 </View>
               </Pressable>
@@ -1594,7 +1594,7 @@ onMount(() => {
                     <Text class="text-[12px]" style="color: #ffffffb8" :text="formatCount(sentCount()) + ' sent · ' + formatCount(outboxCounts().upcoming) + ' queued'" />
                   </View>
                   <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
-                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Manage'" />
+                    <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Manage'" />
                   </View>
                 </View>
               </Pressable>
@@ -1617,7 +1617,7 @@ onMount(() => {
                     <Text class="text-[12px]" style="color: #ffffffb8" :text="'new senders awaiting decision'" />
                   </View>
                   <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
-                    <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Review'" />
+                    <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Review'" />
                   </View>
                 </View>
               </Pressable>
@@ -1631,8 +1631,8 @@ onMount(() => {
                 <Icon symbol="sparkles" class="h-[13px] w-[13px]" style="color: #93c5fd" />
                 <Text class="font-bold text-[13px]" style="color: #ffffff" :text="'Recent Mail Highlights'" />
               </View>
-              <Pressable class="px-[10px] py-[4px] rounded-full" style="background-color: #ffffff1a" @click="openFolder('INBOX')">
-                <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'View All'" />
+              <Pressable class="items-center justify-center px-[10px] h-[24px] rounded-full" style="background-color: #ffffff1a" @click="openFolder('INBOX')">
+                <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="'View All'" />
               </Pressable>
             </View>
 
@@ -1649,7 +1649,7 @@ onMount(() => {
             >
               <View class="flex-1 flex-row gap-[10px] items-center min-w-0">
                 <View class="items-center justify-center shrink-0 h-[32px] w-[32px] rounded-full" :style="'background-color: ' + parseSenderDisplay(msg.from).color">
-                  <Text class="font-bold text-[11px]" style="color: #ffffff" :text="parseSenderDisplay(msg.from).initials" />
+                  <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #ffffff" :text="parseSenderDisplay(msg.from).initials" />
                 </View>
                 <View class="flex-1 flex-col gap-[2px] min-w-0">
                   <View class="flex-row gap-[6px] items-center min-w-0">
@@ -1704,13 +1704,13 @@ onMount(() => {
       </View>
       <View class="flex-row gap-[8px] items-center">
         <Text :if="fetchedAt()" class="text-[11px]" style="color: secondaryLabel" :text="'Synced ' + fetchedAt()" />
-        <Pressable testID="topbar-compose" class="flex-row gap-[5px] items-center justify-center px-[11px] h-[26px] rounded-[7px]" style="background-color: #2563eb" @click="openNewCompose()">
-          <Icon symbol="square.and.pencil" class="h-[11px] w-[11px]" style="color: #ffffff" />
-          <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Compose'" />
+        <Pressable testID="topbar-compose" class="flex-row gap-[4px] items-center justify-center px-[11px] h-[26px] rounded-[7px]" style="background-color: #2563eb" @click="openNewCompose()">
+          <Icon symbol="square.and.pencil" class="h-[12px] w-[12px]" style="color: #ffffff" />
+          <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Compose'" />
         </Pressable>
-        <Pressable :if="activeAccount()" class="flex-row gap-[5px] items-center justify-center px-[10px] h-[26px] border rounded-[7px]" style="border-color: separator" @click="refreshAll()">
-          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #3b82f6" />
-          <Text class="font-medium text-[11px]" style="color: label" :text="loading() ? 'Syncing…' : 'Refresh'" />
+        <Pressable :if="activeAccount()" class="flex-row gap-[4px] items-center justify-center px-[10px] h-[26px] border rounded-[7px]" style="border-color: separator" @click="refreshAll()">
+          <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #3b82f6" />
+          <Text class="h-[14px] font-medium text-[11px] text-center" style="color: label" :text="loading() ? 'Syncing…' : 'Refresh'" />
         </Pressable>
       </View>
     </View>
@@ -1719,7 +1719,7 @@ onMount(() => {
     <View :if="actionFeedback() || undoState()" class="flex-row gap-[10px] items-center justify-between px-[16px] py-[8px] border-b" style="background-color: #2563eb18; border-color: #2563eb40">
       <Text class="flex-1 font-medium text-[11px]" style="color: #3b82f6" :text="actionFeedback() || undoState()?.label || ''" />
       <Pressable :if="undoState()" class="items-center justify-center px-[10px] h-[22px] rounded-[6px]" style="background-color: #2563eb" @click="triggerUndo()">
-        <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Undo'" />
+        <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Undo'" />
       </Pressable>
       <Pressable class="items-center justify-center h-[18px] w-[18px]" @click="actionFeedback.set(''); undoState.set(null)">
         <Icon symbol="xmark" class="h-[9px] w-[9px]" style="color: #3b82f6" />
@@ -1732,8 +1732,8 @@ onMount(() => {
         <Icon symbol="envelope.fill" class="h-[36px] w-[36px]" style="color: #3b82f6" />
         <Text class="font-semibold text-[16px] text-center" style="color: label" :text="'No mailbox connected'" />
         <Text class="text-[13px] text-center" style="color: secondaryLabel" :text="'Sign in on Overview or add an account in Settings to read and send mail.'" />
-        <Pressable class="items-center justify-center px-[16px] h-[34px] rounded-full" style="background-color: #2563eb" @click="navigateSection('overview')">
-          <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Go to Sign In'" />
+        <Pressable class="items-center justify-center px-[18px] h-[34px] rounded-full" style="background-color: #2563eb" @click="navigateSection('overview')">
+          <Text class="h-[15px] font-semibold text-[12px] text-center" style="color: #ffffff" :text="'Go to Sign In'" />
         </Pressable>
       </View>
     </View>
@@ -1765,7 +1765,7 @@ onMount(() => {
               <Icon symbol="xmark" class="h-[8px] w-[8px]" style="color: secondaryLabel" />
             </Pressable>
             <Pressable :if="searchQuery().length > 0" class="items-center justify-center px-[7px] h-[20px] rounded-[5px]" style="background-color: #2563eb" @click="refreshAll()">
-              <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Go'" />
+              <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Go'" />
             </Pressable>
           </View>
 
@@ -1773,27 +1773,27 @@ onMount(() => {
           <ScrollView horizontal :showsHorizontalScrollIndicator="false" class="h-[26px]">
             <View class="flex-row gap-[5px] items-center pr-[6px]">
               <Pressable class="items-center justify-center shrink-0 px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'all' ? 'background-color: #2563eb; border-color: #2563eb' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('all')">
-                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'all' ? 'color: #ffffff' : 'color: label'" :text="'All (' + formatCount(messages().length) + ')'" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" :style="messageFilter() === 'all' ? 'color: #ffffff' : 'color: label'" :text="'All (' + formatCount(messages().length) + ')'" />
               </Pressable>
               <Pressable class="items-center justify-center shrink-0 px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'unread' ? 'background-color: #2563eb; border-color: #2563eb' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('unread')">
-                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'unread' ? 'color: #ffffff' : 'color: label'" :text="'Unread'" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" :style="messageFilter() === 'unread' ? 'color: #ffffff' : 'color: label'" :text="'Unread'" />
               </Pressable>
               <Pressable class="items-center justify-center shrink-0 px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'flagged' ? 'background-color: #f59e0b; border-color: #f59e0b' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('flagged')">
-                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'flagged' ? 'color: #ffffff' : 'color: label'" :text="'Flagged'" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" :style="messageFilter() === 'flagged' ? 'color: #ffffff' : 'color: label'" :text="'Flagged'" />
               </Pressable>
               <Pressable class="items-center justify-center shrink-0 px-[9px] h-[24px] border rounded-full" :style="messageFilter() === 'attachments' ? 'background-color: #2563eb; border-color: #2563eb' : 'background-color: #80808012; border-color: separator'" @click="messageFilter.set('attachments')">
-                <Text class="font-semibold text-[11px]" :style="messageFilter() === 'attachments' ? 'color: #ffffff' : 'color: label'" :text="'Attachments'" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" :style="messageFilter() === 'attachments' ? 'color: #ffffff' : 'color: label'" :text="'Attachments'" />
               </Pressable>
               <View class="shrink-0 h-[14px] w-[1px]" style="background-color: separator" />
               <Pressable class="items-center justify-center shrink-0 px-[8px] h-[24px] border rounded-[6px]" style="border-color: separator; background-color: controlBackground" @click="cycleSortMode()">
-                <Text class="font-medium text-[10px]" style="color: label" :text="sortLabel()" />
+                <Text class="h-[13px] font-medium text-[10px] text-center" style="color: label" :text="sortLabel()" />
               </Pressable>
               <Pressable
                 class="items-center justify-center shrink-0 px-[8px] h-[24px] border rounded-[6px]"
                 :style="markAllConfirm() ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator; background-color: controlBackground'"
                 @click="markAllVisibleRead()"
               >
-                <Text class="font-semibold text-[10px]" :style="markAllConfirm() ? 'color: #ffffff' : 'color: label'" :text="markAllConfirm() ? 'Confirm Read' : 'Read All'" />
+                <Text class="h-[13px] font-semibold text-[10px] text-center" :style="markAllConfirm() ? 'color: #ffffff' : 'color: label'" :text="markAllConfirm() ? 'Confirm Read' : 'Read All'" />
               </Pressable>
             </View>
           </ScrollView>
@@ -1818,7 +1818,7 @@ onMount(() => {
             >
               <View class="flex-col gap-[4px] items-center shrink-0 pt-[2px]">
                 <View class="items-center justify-center h-[32px] w-[32px] rounded-full" :style="'background-color: ' + parseSenderDisplay(msg.from).color">
-                  <Text class="font-bold text-[11px]" style="color: #ffffff" :text="parseSenderDisplay(msg.from).initials" />
+                  <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #ffffff" :text="parseSenderDisplay(msg.from).initials" />
                 </View>
                 <View :if="!msg.flags?.seen" class="h-[7px] w-[7px] rounded-full" style="background-color: #3b82f6" />
               </View>
@@ -1850,11 +1850,11 @@ onMount(() => {
             </View>
             <View class="flex-row gap-[6px] items-center">
               <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[7px]" style="border-color: separator" @click="handleSaveDraft()">
-                <Text class="font-medium text-[11px]" style="color: label" :text="'Save Draft'" />
+                <Text class="h-[14px] font-medium text-[11px] text-center" style="color: label" :text="'Save Draft'" />
               </Pressable>
-              <Pressable testID="compose-send" class="flex-row gap-[5px] items-center justify-center px-[12px] h-[26px] rounded-[7px]" style="background-color: #2563eb" @click="handleSendCompose()">
+              <Pressable testID="compose-send" class="flex-row gap-[4px] items-center justify-center px-[12px] h-[26px] rounded-[7px]" style="background-color: #2563eb" @click="handleSendCompose()">
                 <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
-                <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="composeBusy() ? 'Sending…' : 'Send'" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="composeBusy() ? 'Sending…' : 'Send'" />
               </Pressable>
               <Pressable class="items-center justify-center h-[26px] w-[26px] rounded-[7px]" @click="composeOpen.set(false)">
                 <Icon symbol="xmark" class="h-[11px] w-[11px]" style="color: secondaryLabel" />
@@ -1871,7 +1871,7 @@ onMount(() => {
               <Text class="w-[54px] font-medium text-[12px]" style="color: secondaryLabel" :text="'To'" />
               <TextInput testID="compose-to" class="flex-1 h-[24px] text-[12px]" :bordered="false" placeholder="recipient@example.com" :value="composeDraft().to" @input="updateDraftField('to', readEventText($event))" />
               <Pressable class="items-center justify-center px-[7px] h-[20px] rounded-[5px]" style="background-color: #80808018" @click="showCcBcc.set(!showCcBcc())">
-                <Text class="font-medium text-[10px]" style="color: secondaryLabel" :text="showCcBcc() ? 'Hide Cc/Bcc' : 'Cc/Bcc'" />
+                <Text class="h-[13px] font-medium text-[10px] text-center" style="color: secondaryLabel" :text="showCcBcc() ? 'Hide Cc/Bcc' : 'Cc/Bcc'" />
               </Pressable>
             </View>
 
@@ -1927,15 +1927,15 @@ onMount(() => {
           <!-- Reader Action Bar -->
           <View class="flex-row gap-[6px] items-center justify-between px-[16px] h-[44px] border-b" style="border-color: separator; background-color: windowBackground">
             <View class="flex-row gap-[6px] items-center">
-              <Pressable class="flex-row gap-[4px] items-center px-[9px] h-[26px] rounded-[6px]" style="background-color: #2563eb" @click="openReplyCompose('reply')">
-                <Icon symbol="arrowshape.turn.up.left.fill" class="h-[10px] w-[10px]" style="color: #ffffff" />
-                <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Reply'" />
+              <Pressable class="flex-row gap-[4px] items-center justify-center px-[10px] h-[26px] rounded-[6px]" style="background-color: #2563eb" @click="openReplyCompose('reply')">
+                <Icon symbol="arrowshape.turn.up.left.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Reply'" />
               </Pressable>
               <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="openReplyCompose('replyAll')">
-                <Text class="font-medium text-[11px]" style="color: label" :text="'Reply All'" />
+                <Text class="h-[14px] font-medium text-[11px] text-center" style="color: label" :text="'Reply All'" />
               </Pressable>
               <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="openReplyCompose('forward')">
-                <Text class="font-medium text-[11px]" style="color: label" :text="'Forward'" />
+                <Text class="h-[14px] font-medium text-[11px] text-center" style="color: label" :text="'Forward'" />
               </Pressable>
             </View>
             <View class="flex-row gap-[5px] items-center">
@@ -2020,12 +2020,12 @@ onMount(() => {
             />
             <Pressable
               testID="quick-reply-send"
-              class="flex-row gap-[5px] items-center justify-center px-[12px] h-[32px] rounded-[8px]"
+              class="flex-row gap-[4px] items-center justify-center px-[12px] h-[32px] rounded-[8px]"
               style="background-color: #2563eb"
               @click="handleQuickReplySend()"
             >
               <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
-              <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="composeBusy() ? '…' : 'Send'" />
+              <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="composeBusy() ? '…' : 'Send'" />
             </Pressable>
           </View>
         </View>
@@ -2040,9 +2040,9 @@ onMount(() => {
     <View class="flex-row items-center justify-between px-[24px] h-[48px]">
       <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'Focus & Triage'" />
       <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Attention'" />
-      <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="loadAttentionTab(attentionTab())">
+      <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="loadAttentionTab(attentionTab())">
         <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #ffffff" />
-        <Text class="font-medium text-[12px]" style="color: #ffffff" :text="'Refresh'" />
+        <Text class="h-[15px] font-medium text-[12px] text-center" style="color: #ffffff" :text="'Refresh'" />
       </Pressable>
     </View>
 
@@ -2117,13 +2117,13 @@ onMount(() => {
             </View>
             <View class="flex-row gap-[6px] items-center shrink-0">
               <Pressable :if="attentionTab() === 'flagged'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="runMessageAction('unflag', msg)">
-                <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Clear'" />
+                <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Clear'" />
               </Pressable>
               <Pressable :if="attentionTab() === 'follow_up'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { follow_up: false }, 'Cleared follow-up.')">
-                <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Done'" />
+                <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Done'" />
               </Pressable>
               <Pressable :if="attentionTab() === 'snoozed'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { snooze_until: null }, 'Unsnoozed.')">
-                <Text class="font-semibold text-[10px]" style="color: #ffffff" :text="'Unsnooze'" />
+                <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Unsnooze'" />
               </Pressable>
               <Text class="text-[11px]" style="color: #ffffffb0" :text="formatRelativeDate(msg.timestamp || msg.date)" />
             </View>
@@ -2140,14 +2140,14 @@ onMount(() => {
     <View class="flex-row items-center justify-between px-[24px] h-[48px]">
       <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'Outbound Mail'" />
       <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Sent & Drafts'" />
-      <View class="flex-row gap-[8px]">
-        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="openNewCompose()">
-          <Icon symbol="square.and.pencil" class="h-[11px] w-[11px]" style="color: #115E59" />
-          <Text class="font-bold text-[11px]" style="color: #115E59" :text="'New Draft'" />
+      <View class="flex-row gap-[8px] items-center">
+        <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="openNewCompose()">
+          <Icon symbol="square.and.pencil" class="h-[12px] w-[12px]" style="color: #115E59" />
+          <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #115E59" :text="'New Draft'" />
         </Pressable>
-        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadSentSection(sentTab())">
-          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #ffffff" />
-          <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Refresh'" />
+        <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadSentSection(sentTab())">
+          <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #ffffff" />
+          <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="'Refresh'" />
         </Pressable>
       </View>
     </View>
@@ -2206,10 +2206,10 @@ onMount(() => {
             </View>
             <View class="flex-row gap-[6px] items-center shrink-0">
               <Pressable class="items-center justify-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff" @click="resumeDraft(msg)">
-                <Text class="font-bold text-[11px]" style="color: #115E59" :text="'Resume'" />
+                <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #115E59" :text="'Resume'" />
               </Pressable>
               <Pressable class="items-center justify-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff20" @click="runMessageAction('trash', msg)">
-                <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Discard'" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Discard'" />
               </Pressable>
             </View>
           </View>
@@ -2226,7 +2226,7 @@ onMount(() => {
               <Text class="text-[11px]" style="color: #ffffffa8" :numberOfLines="1" :text="'To: ' + (item.message.to || []).join(', ') + ' · ' + item.state" />
             </View>
             <Pressable class="items-center justify-center px-[10px] h-[26px] rounded-full" style="background-color: #ef444444" @click="handleCancelOutbox(item.id)">
-              <Text class="font-semibold text-[11px]" style="color: #fca5a5" :text="'Cancel'" />
+              <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #fca5a5" :text="'Cancel'" />
             </Pressable>
           </View>
         </View>
@@ -2241,14 +2241,14 @@ onMount(() => {
     <View class="flex-row items-center justify-between px-[24px] h-[48px]">
       <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'Gatekeeper & Automation'" />
       <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Screener & Rules'" />
-      <View class="flex-row gap-[8px]">
-        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="newRuleOpen.set(!newRuleOpen())">
-          <Icon symbol="plus" class="h-[11px] w-[11px]" style="color: #5B21B6" />
-          <Text class="font-bold text-[11px]" style="color: #5B21B6" :text="'New Rule'" />
+      <View class="flex-row gap-[8px] items-center">
+        <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="newRuleOpen.set(!newRuleOpen())">
+          <Icon symbol="plus" class="h-[12px] w-[12px]" style="color: #5B21B6" />
+          <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #5B21B6" :text="'New Rule'" />
         </Pressable>
-        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadScreenerAndRules()">
-          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #ffffff" />
-          <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Refresh'" />
+        <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadScreenerAndRules()">
+          <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #ffffff" />
+          <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="'Refresh'" />
         </Pressable>
       </View>
     </View>
@@ -2275,21 +2275,21 @@ onMount(() => {
           <View class="flex-row gap-[10px] items-center">
             <TextInput class="flex-1 px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="Subject contains (optional)" :value="newRuleSubject()" @input="newRuleSubject.set(readEventText($event))" />
             <Pressable class="items-center justify-center px-[10px] h-[30px] rounded-full" :style="newRuleDest() === 'archive' ? 'background-color: #ffffff' : 'background-color: #ffffff20'" @click="newRuleDest.set('archive')">
-              <Text class="font-semibold text-[11px]" :style="newRuleDest() === 'archive' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Archive'" />
+              <Text class="h-[14px] font-semibold text-[11px] text-center" :style="newRuleDest() === 'archive' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Archive'" />
             </Pressable>
             <Pressable class="items-center justify-center px-[10px] h-[30px] rounded-full" :style="newRuleDest() === 'newsletters' ? 'background-color: #ffffff' : 'background-color: #ffffff20'" @click="newRuleDest.set('newsletters')">
-              <Text class="font-semibold text-[11px]" :style="newRuleDest() === 'newsletters' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Newsletters'" />
+              <Text class="h-[14px] font-semibold text-[11px] text-center" :style="newRuleDest() === 'newsletters' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Newsletters'" />
             </Pressable>
             <Pressable class="items-center justify-center px-[10px] h-[30px] rounded-full" :style="newRuleDest() === 'receipts' ? 'background-color: #ffffff' : 'background-color: #ffffff20'" @click="newRuleDest.set('receipts')">
-              <Text class="font-semibold text-[11px]" :style="newRuleDest() === 'receipts' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Receipts'" />
+              <Text class="h-[14px] font-semibold text-[11px] text-center" :style="newRuleDest() === 'receipts' ? 'color: #5B21B6' : 'color: #ffffff'" :text="'Receipts'" />
             </Pressable>
           </View>
           <View class="flex-row gap-[8px] justify-end pt-[4px]">
             <Pressable class="items-center justify-center px-[12px] h-[30px] rounded-full" style="background-color: #ffffff1c" @click="newRuleOpen.set(false)">
-              <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Cancel'" />
+              <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Cancel'" />
             </Pressable>
             <Pressable class="items-center justify-center px-[14px] h-[30px] rounded-full" style="background-color: #ffffff" @click="handleCreateRule()">
-              <Text class="font-bold text-[11px]" style="color: #5B21B6" :text="'Save Rule'" />
+              <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #5B21B6" :text="'Save Rule'" />
             </Pressable>
           </View>
         </View>
@@ -2313,10 +2313,10 @@ onMount(() => {
             </View>
             <View class="flex-row gap-[6px] shrink-0">
               <Pressable class="items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #10b981" @click="handleSenderDecision(item, 'allow')">
-                <Text class="font-bold text-[11px]" style="color: #ffffff" :text="'Allow'" />
+                <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #ffffff" :text="'Allow'" />
               </Pressable>
               <Pressable class="items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ef444444" @click="handleSenderDecision(item, 'decline')">
-                <Text class="font-semibold text-[11px]" style="color: #fca5a5" :text="'Decline'" />
+                <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #fca5a5" :text="'Decline'" />
               </Pressable>
             </View>
           </View>
@@ -2341,10 +2341,10 @@ onMount(() => {
             </View>
             <View class="flex-row gap-[6px] shrink-0">
               <Pressable class="items-center justify-center px-[10px] h-[26px] rounded-full" :style="rule.enabled ? 'background-color: #10b98133' : 'background-color: #ffffff1a'" @click="handleToggleRule(idx)">
-                <Text class="font-semibold text-[10px]" :style="rule.enabled ? 'color: #34d399' : 'color: #ffffffa0'" :text="rule.enabled ? 'Enabled' : 'Paused'" />
+                <Text class="h-[13px] font-semibold text-[10px] text-center" :style="rule.enabled ? 'color: #34d399' : 'color: #ffffffa0'" :text="rule.enabled ? 'Enabled' : 'Paused'" />
               </Pressable>
               <Pressable class="items-center justify-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff18" @click="handleDeleteRule(idx)">
-                <Text class="font-semibold text-[10px]" style="color: #fca5a5" :text="'Delete'" />
+                <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #fca5a5" :text="'Delete'" />
               </Pressable>
             </View>
           </View>
@@ -2360,14 +2360,14 @@ onMount(() => {
     <View class="flex-row items-center justify-between px-[24px] h-[48px]">
       <Text class="font-medium text-[12px]" style="color: #ffffffb0" :text="'CardDAV Address Book'" />
       <Text class="font-semibold text-[13px]" style="color: #ffffffe8" :text="'Contacts'" />
-      <View class="flex-row gap-[8px]">
-        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="newContactOpen.set(!newContactOpen())">
-          <Icon symbol="person.badge.plus" class="h-[11px] w-[11px]" style="color: #1E293B" />
-          <Text class="font-bold text-[11px]" style="color: #1E293B" :text="'Add Contact'" />
+      <View class="flex-row gap-[8px] items-center">
+        <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="newContactOpen.set(!newContactOpen())">
+          <Icon symbol="person.badge.plus" class="h-[12px] w-[12px]" style="color: #1E293B" />
+          <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #1E293B" :text="'Add Contact'" />
         </Pressable>
-        <Pressable class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadContactsSection()">
-          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #ffffff" />
-          <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Refresh'" />
+        <Pressable class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="loadContactsSection()">
+          <Icon symbol="arrow.clockwise" class="h-[12px] w-[12px]" style="color: #ffffff" />
+          <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="'Refresh'" />
         </Pressable>
       </View>
     </View>
@@ -2397,10 +2397,10 @@ onMount(() => {
           <TextInput class="px-[10px] h-[32px] text-[12px] rounded-[8px]" style="background-color: windowBackground" placeholder="Notes (optional)" :value="newContactNote()" @input="newContactNote.set(readEventText($event))" />
           <View class="flex-row gap-[8px] justify-end">
             <Pressable class="items-center justify-center px-[12px] h-[30px] rounded-full" style="background-color: #ffffff1c" @click="newContactOpen.set(false)">
-              <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Cancel'" />
+              <Text class="h-[14px] font-semibold text-[11px] text-center" style="color: #ffffff" :text="'Cancel'" />
             </Pressable>
             <Pressable class="items-center justify-center px-[14px] h-[30px] rounded-full" style="background-color: #ffffff" @click="handleCreateContact()">
-              <Text class="font-bold text-[11px]" style="color: #1E293B" :text="'Save Contact'" />
+              <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #1E293B" :text="'Save Contact'" />
             </Pressable>
           </View>
         </View>
@@ -2413,7 +2413,7 @@ onMount(() => {
           <View :for="card in filteredContacts()" :key="card.uid" class="flex-row gap-[12px] items-center justify-between px-[12px] py-[10px] rounded-[12px]" style="background-color: #ffffff0e">
             <View class="flex-1 flex-row gap-[10px] items-center min-w-0">
               <View class="items-center justify-center shrink-0 h-[34px] w-[34px] rounded-full" :style="'background-color: ' + parseSenderDisplay(card.name || card.emails[0] || '').color">
-                <Text class="font-bold text-[12px]" style="color: #ffffff" :text="parseSenderDisplay(card.name || card.emails[0] || '').initials" />
+                <Text class="h-[15px] font-bold text-[12px] text-center" style="color: #ffffff" :text="parseSenderDisplay(card.name || card.emails[0] || '').initials" />
               </View>
               <View class="flex-1 flex-col gap-[2px] min-w-0">
                 <Text class="font-semibold text-[13px]" style="color: #ffffff" :numberOfLines="1" :text="card.name || card.emails[0] || 'Unnamed'" />
@@ -2422,11 +2422,11 @@ onMount(() => {
             </View>
             <View class="flex-row gap-[6px] shrink-0">
               <Pressable :if="card.emails[0]" class="items-center justify-center px-[10px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="copyToClipboard(card.emails[0] || '')">
-                <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Copy'" />
+                <Text class="h-[14px] font-medium text-[11px] text-center" style="color: #ffffff" :text="'Copy'" />
               </Pressable>
-              <Pressable :if="card.emails[0]" class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="openNewCompose(card.emails[0] || '')">
-                <Icon symbol="paperplane.fill" class="h-[10px] w-[10px]" style="color: #1E293B" />
-                <Text class="font-bold text-[11px]" style="color: #1E293B" :text="'Email'" />
+              <Pressable :if="card.emails[0]" class="flex-row gap-[4px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="openNewCompose(card.emails[0] || '')">
+                <Icon symbol="paperplane.fill" class="h-[11px] w-[11px]" style="color: #1E293B" />
+                <Text class="h-[14px] font-bold text-[11px] text-center" style="color: #1E293B" :text="'Email'" />
               </Pressable>
             </View>
           </View>

@@ -396,9 +396,16 @@ async function main(): Promise<void> {
   console.log(`\n[mail-desktop] Built ${assembled.appPath} (ZERO Bun, ZERO WebKit)`)
 
   if (launching) {
+    // Stage outside ~/Documents into ~/Applications so macOS LaunchServices
+    // never stalls behind a Documents folder TCC prompt.
+    const appsDir = join(homedir(), 'Applications')
+    const stagedApp = join(appsDir, `${config.appName}.app`)
+    mkdirSync(appsDir, { recursive: true })
+    rmSync(stagedApp, { recursive: true, force: true })
+    execFileSync('cp', ['-R', assembled.appPath, stagedApp], { stdio: 'inherit' })
     // eslint-disable-next-line no-console
-    console.log(`[mail-desktop] Opening ${assembled.appPath}...`)
-    Bun.spawn(['open', '-n', assembled.appPath], { stdout: 'inherit', stderr: 'inherit' })
+    console.log(`[mail-desktop] Opening ${stagedApp}...`)
+    Bun.spawn(['open', '-n', stagedApp], { stdout: 'inherit', stderr: 'inherit' })
   }
 }
 
