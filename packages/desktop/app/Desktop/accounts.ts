@@ -190,7 +190,7 @@ export class MailAccountStore {
       const activeAccountId = raw.activeAccountId && accounts.some(a => a.id === raw.activeAccountId)
         ? raw.activeAccountId
         : (accounts[0]?.id ?? null)
-      const s = raw.settings ?? {}
+      const s: Partial<MailDesktopSettings> = raw.settings ?? {}
       const settings: MailDesktopSettings = {
         refreshIntervalSec: typeof s.refreshIntervalSec === 'number' && s.refreshIntervalSec >= 0
           ? Math.round(s.refreshIntervalSec)

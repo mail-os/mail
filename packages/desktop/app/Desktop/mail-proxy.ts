@@ -39,7 +39,7 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
   const doFetch = options.fetcher ?? globalThis.fetch.bind(globalThis)
   const version = options.version ?? '0.3.26'
 
-  return async (req: Request): Promise<Response | undefined> => {
+  return async (req: Request): Promise<Response> => {
     const url = new URL(req.url)
     const path = url.pathname
 
@@ -337,6 +337,6 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       })
     }
 
-    return undefined
+    return json({ error: 'not_found', message: `Unknown desktop endpoint: ${path}` }, 404)
   }
 }

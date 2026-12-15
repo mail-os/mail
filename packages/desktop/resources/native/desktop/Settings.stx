@@ -384,22 +384,22 @@ onMount(() => {
     <SettingsGroup header="Background Sync">
       <SettingsRow label="Check for New Mail" description="How often Mail OS checks the active mailbox." setting="sync-interval">
         <View class="flex-row gap-[4px]">
-          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 15 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 15 })">
+          <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 15 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 15 })">
             <Text class="text-[11px]" :style="settings().refreshIntervalSec === 15 ? 'color: #ffffff' : 'color: label'" :text="'15s'" />
           </Pressable>
-          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 30 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 30 })">
+          <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 30 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 30 })">
             <Text class="text-[11px]" :style="settings().refreshIntervalSec === 30 ? 'color: #ffffff' : 'color: label'" :text="'30s'" />
           </Pressable>
-          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 60 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 60 })">
+          <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 60 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 60 })">
             <Text class="text-[11px]" :style="settings().refreshIntervalSec === 60 ? 'color: #ffffff' : 'color: label'" :text="'60s'" />
           </Pressable>
-          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().refreshIntervalSec === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 0 })">
+          <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().refreshIntervalSec === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ refreshIntervalSec: 0 })">
             <Text class="text-[11px]" :style="settings().refreshIntervalSec === 0 ? 'color: #ffffff' : 'color: label'" :text="'Manual'" />
           </Pressable>
         </View>
       </SettingsRow>
       <SettingsRow label="Mark as Read on Open" description="Automatically mark unread messages as read when opened." setting="mark-read">
-        <Pressable class="px-[10px] h-[24px] items-center justify-center rounded-full" :style="settings().markReadOnOpen ? 'background-color: #10b981' : 'background-color: #80808030'" @click="patchSettings({ markReadOnOpen: !settings().markReadOnOpen })">
+        <Pressable class="items-center justify-center px-[10px] h-[24px] rounded-full" :style="settings().markReadOnOpen ? 'background-color: #10b981' : 'background-color: #80808030'" @click="patchSettings({ markReadOnOpen: !settings().markReadOnOpen })">
           <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="settings().markReadOnOpen ? 'On' : 'Off'" />
         </Pressable>
       </SettingsRow>
@@ -408,13 +408,13 @@ onMount(() => {
     <SettingsGroup header="Composing">
       <SettingsRow label="Undo Send Delay" description="Hold outgoing messages in Outbox briefly so you can cancel." setting="undo-send">
         <View class="flex-row gap-[4px]">
-          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().undoSendSeconds === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 0 })">
+          <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().undoSendSeconds === 0 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 0 })">
             <Text class="text-[11px]" :style="settings().undoSendSeconds === 0 ? 'color: #ffffff' : 'color: label'" :text="'Off'" />
           </Pressable>
-          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().undoSendSeconds === 5 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 5 })">
+          <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().undoSendSeconds === 5 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 5 })">
             <Text class="text-[11px]" :style="settings().undoSendSeconds === 5 ? 'color: #ffffff' : 'color: label'" :text="'5s'" />
           </Pressable>
-          <Pressable class="px-[8px] h-[24px] items-center justify-center border rounded-[6px]" :style="settings().undoSendSeconds === 10 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 10 })">
+          <Pressable class="items-center justify-center px-[8px] h-[24px] border rounded-[6px]" :style="settings().undoSendSeconds === 10 ? 'background-color: #2563eb; border-color: #2563eb' : 'border-color: separator'" @click="patchSettings({ undoSendSeconds: 10 })">
             <Text class="text-[11px]" :style="settings().undoSendSeconds === 10 ? 'color: #ffffff' : 'color: label'" :text="'10s'" />
           </Pressable>
         </View>
@@ -441,7 +441,7 @@ onMount(() => {
 
     <SettingsGroup header="System">
       <SettingsRow label="Launch at Login" description="Start Mail OS automatically when you log in to macOS." setting="launch-at-login">
-        <Pressable class="px-[10px] h-[24px] items-center justify-center rounded-full" :style="launchAtLogin() ? 'background-color: #10b981' : 'background-color: #80808030'" @click="toggleLaunchAtLogin()">
+        <Pressable class="items-center justify-center px-[10px] h-[24px] rounded-full" :style="launchAtLogin() ? 'background-color: #10b981' : 'background-color: #80808030'" @click="toggleLaunchAtLogin()">
           <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="launchAtLogin() ? 'Enabled' : 'Disabled'" />
         </Pressable>
       </SettingsRow>
