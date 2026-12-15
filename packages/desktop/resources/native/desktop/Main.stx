@@ -575,10 +575,12 @@ async function markAllVisibleRead(): Promise<void> {
 }
 
 async function setAttentionFlag(
-  msg: MailMessageSummary,
+  msg: MailMessageSummary | null,
   patch: { follow_up?: boolean, saved?: boolean, snooze_until?: number | null },
   label: string,
 ): Promise<void> {
+  if (!msg)
+    return
   try {
     await updateMessageAttention(msg, patch)
     setFeedback(label)
@@ -1170,7 +1172,7 @@ onMount(() => {
           <View class="items-center justify-center h-[20px] w-[20px] rounded-[6px]" :style="'background-color: ' + (activeAccount()?.color || '#3b82f6')">
             <Icon symbol="envelope.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
           </View>
-          <Text class="flex-1 font-semibold text-[12px]" style="color: #ffffff" :numberOfLines="1" :text="activeAccount() ? activeAccount()!.name : 'Connect Mailbox'" />
+          <Text class="flex-1 font-semibold text-[12px]" style="color: #ffffff" :numberOfLines="1" :text="activeAccount()?.name || 'Connect Mailbox'" />
           <Text class="font-medium text-[10px]" style="color: #ffffff78" :text="'⌘K'" />
           <Icon :if="switcherOpen()" symbol="chevron.up" class="h-[10px] w-[10px]" style="color: #ffffffbf" />
           <Icon :if="!switcherOpen()" symbol="chevron.up.chevron.down" class="h-[10px] w-[10px]" style="color: #ffffffbf" />
@@ -1365,7 +1367,7 @@ onMount(() => {
         @click="openSettings('accounts')"
       >
         <View class="flex-row gap-[6px] items-center justify-between">
-          <Text class="flex-1 font-semibold text-[11px]" style="color: #ffffff" :numberOfLines="1" :text="activeAccount() ? activeAccount()!.email : 'No Account'" />
+          <Text class="flex-1 font-semibold text-[11px]" style="color: #ffffff" :numberOfLines="1" :text="activeAccount()?.email || 'No Account'" />
           <Text class="text-[10px]" style="color: #ffffffb8" :text="activeAccount() ? (formatCount(inboxUnreadCount()) + ' unread') : 'Offline'" />
         </View>
         <View class="overflow-hidden h-[4px] rounded-full" style="background-color: #ffffff26">
@@ -1495,7 +1497,7 @@ onMount(() => {
             </View>
             <View class="flex-1 flex-col gap-[10px]">
               <Text class="font-bold text-[28px]" style="color: #ffffff" :text="inboxUnreadCount() === 0 ? 'Inbox Zero — all caught up' : (inboxUnreadCount() === 1 ? '1 unread message waiting' : (formatCount(inboxUnreadCount()) + ' unread messages waiting'))" />
-              <Text class="text-[13px]" style="color: #ffffffcc" :text="'Connected as ' + activeAccount()!.email + ' on ' + accountHostLabel() + '.'" />
+              <Text class="text-[13px]" style="color: #ffffffcc" :text="'Connected as ' + (activeAccount()?.email || '') + ' on ' + accountHostLabel() + '.'" />
               <View class="flex-row gap-[8px] items-center pt-[2px]">
                 <View class="flex-row gap-[6px] items-center px-[10px] h-[26px] rounded-full" style="background-color: #ffffff1c">
                   <Icon symbol="tray.full.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
@@ -1943,10 +1945,10 @@ onMount(() => {
               <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction(selectedMessage()?.flags?.flagged ? 'unflag' : 'flag', selectedMessage())">
                 <Icon :symbol="selectedMessage()?.flags?.flagged ? 'star.fill' : 'star'" class="h-[11px] w-[11px]" :style="selectedMessage()?.flags?.flagged ? 'color: #f59e0b' : 'color: label'" />
               </Pressable>
-              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage()!, { follow_up: true }, 'Added to Follow Up.')">
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage(), { follow_up: true }, 'Added to Follow Up.')">
                 <Icon symbol="bell.badge" class="h-[11px] w-[11px]" style="color: #fb923c" />
               </Pressable>
-              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage()!, { snooze_until: Math.floor(Date.now() / 1000) + 86400 }, 'Snoozed for 24 hours.')">
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage(), { snooze_until: Math.floor(Date.now() / 1000) + 86400 }, 'Snoozed for 24 hours.')">
                 <Icon symbol="moon.zzz" class="h-[11px] w-[11px]" style="color: #a78bfa" />
               </Pressable>
               <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction(selectedMessage()?.flags?.seen ? 'unread' : 'read', selectedMessage())">
@@ -1977,7 +1979,7 @@ onMount(() => {
                       <Text class="text-[11px]" style="color: secondaryLabel" :text="selectedDetail()?.date || selectedMessage()?.date || ''" />
                     </View>
                     <Text class="text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="selectedSenderInfo().address || selectedMessage()?.from || ''" />
-                    <Text :if="selectedDetail()?.to" class="text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="'To: ' + selectedDetail()!.to + (selectedDetail()?.cc ? (' · Cc: ' + selectedDetail()!.cc) : '')" />
+                    <Text :if="selectedDetail()?.to" class="text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="'To: ' + (selectedDetail()?.to || '') + (selectedDetail()?.cc ? (' · Cc: ' + (selectedDetail()?.cc || '')) : '')" />
                   </View>
                 </View>
 
@@ -2419,10 +2421,10 @@ onMount(() => {
               </View>
             </View>
             <View class="flex-row gap-[6px] shrink-0">
-              <Pressable :if="card.emails[0]" class="items-center justify-center px-[10px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="copyToClipboard(card.emails[0]!)">
+              <Pressable :if="card.emails[0]" class="items-center justify-center px-[10px] h-[28px] rounded-full" style="background-color: #ffffff1c" @click="copyToClipboard(card.emails[0] || '')">
                 <Text class="font-medium text-[11px]" style="color: #ffffff" :text="'Copy'" />
               </Pressable>
-              <Pressable :if="card.emails[0]" class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="openNewCompose(card.emails[0]!)">
+              <Pressable :if="card.emails[0]" class="flex-row gap-[5px] items-center justify-center px-[12px] h-[28px] rounded-full" style="background-color: #ffffff" @click="openNewCompose(card.emails[0] || '')">
                 <Icon symbol="paperplane.fill" class="h-[10px] w-[10px]" style="color: #1E293B" />
                 <Text class="font-bold text-[11px]" style="color: #1E293B" :text="'Email'" />
               </Pressable>
