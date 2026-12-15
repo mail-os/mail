@@ -1,0 +1,57 @@
+<script server>
+export const kind = $props.kind || 'status'
+export const value = $props.value || ''
+defineClientPayload({ kind, value })
+</script>
+
+<script client>
+const propKind = useReactiveProp('kind', {{ kind }})
+const propValue = useReactiveProp('value', {{ value }})
+
+interface BadgeTone {
+  label: string
+  color: string
+  softBg: string
+}
+
+const TONE_MAP: Record<string, BadgeTone> = {
+  unread: { label: 'Unread', color: '#60a5fa', softBg: '#3b82f626' },
+  flagged: { label: 'Flagged', color: '#fbbf24', softBg: '#f59e0b28' },
+  follow_up: { label: 'Follow Up', color: '#fb923c', softBg: '#f9731628' },
+  snoozed: { label: 'Snoozed', color: '#c084fc', softBg: '#a855f728' },
+  saved: { label: 'Saved', color: '#2dd4bf', softBg: '#14b8a628' },
+  draft: { label: 'Draft', color: '#94a3b8', softBg: '#64748b2c' },
+  scheduled: { label: 'Scheduled', color: '#38bdf8', softBg: '#0ea5e928' },
+  queued: { label: 'Queued', color: '#38bdf8', softBg: '#0ea5e928' },
+  sent: { label: 'Sent', color: '#34d399', softBg: '#10b98128' },
+  verified: { label: 'Verified', color: '#34d399', softBg: '#10b98126' },
+  unverified: { label: 'Unverified', color: '#fbbf24', softBg: '#f59e0b26' },
+  allow: { label: 'Allowed', color: '#34d399', softBg: '#10b98126' },
+  decline: { label: 'Declined', color: '#f87171', softBg: '#ef444426' },
+  archive: { label: 'Archive', color: '#94a3b8', softBg: '#64748b28' },
+  newsletters: { label: 'Newsletters', color: '#a78bfa', softBg: '#8b5cf628' },
+  receipts: { label: 'Receipts', color: '#2dd4bf', softBg: '#14b8a628' },
+  keep: { label: 'Inbox', color: '#60a5fa', softBg: '#3b82f626' },
+}
+
+const tone = derived<BadgeTone>(() => {
+  const key = String(propValue() || propKind() || '').toLowerCase()
+  return TONE_MAP[key] || {
+    label: key ? key.charAt(0).toUpperCase() + key.slice(1) : 'Mail',
+    color: '#94a3b8',
+    softBg: '#64748b26',
+  }
+})
+</script>
+
+@if($native)
+<View class="items-center justify-center px-[8px] h-[20px] rounded-full" :style="'background-color: ' + tone().softBg">
+  <Text class="font-semibold text-[10px] text-center" :style="'color: ' + tone().color" :text="tone().label" />
+</View>
+@else
+<span
+  class="inline-flex items-center justify-center px-2 py-0.5 font-semibold text-[10px] rounded-full"
+  :style="'background-color: ' + tone().softBg + '; color: ' + tone().color"
+  :text="tone().label"
+></span>
+@endif
