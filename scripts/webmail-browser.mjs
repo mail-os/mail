@@ -845,6 +845,8 @@ async function desktopJourney(page) {
   assert.equal(await button(page, /Tuesday design handoff/).getAttribute('aria-description'), 'Unread')
   await screenshot(page, 'desktop-mailbox')
   const conversations = page.getByRole('checkbox', { name: 'Conversations' })
+  // Restore keyboard focus modality after the pointer dblclick on the split divider.
+  await page.keyboard.press('Tab')
   await conversations.focus()
   assert.equal(await conversations.evaluate(input => getComputedStyle(input.parentElement).outlineStyle), 'solid')
   await conversations.press('Space')
