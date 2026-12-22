@@ -14,7 +14,7 @@
   "dependencies": {
     "@stacksjs/desktop": "0.2.1025",
     "@stacksjs/stx": "0.2.1025",
-    "@stacksjs/ts-css": "0.3.31",
+    "@stacksjs/ts-css": "0.3.32",
     "bun-plugin-stx": "0.2.1025",
     "craft-native": "0.0.589",
     "ical.js": "2.2.1",

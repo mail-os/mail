@@ -48,7 +48,7 @@
       "dependencies": {
         "@stacksjs/desktop": "0.2.1025",
         "@stacksjs/stx": "0.2.1025",
-        "@stacksjs/ts-css": "0.3.31",
+        "@stacksjs/ts-css": "0.3.32",
         "bun-plugin-stx": "0.2.1025",
         "craft-native": "0.0.589",
         "ical.js": "2.2.1",
@@ -264,7 +264,7 @@
 
     "@stacksjs/ts-cloud": ["@stacksjs/ts-cloud@0.16.51", "", { "dependencies": { "@stacksjs/ts-xml": "^0.1.2", "@ts-cloud/aws-types": "0.16.51", "@ts-cloud/core": "0.16.51", "hash-wasm": "^4.12.0" }, "bin": { "cloud": "./dist/bin/cli.js" } }, "sha512-u05SQxcHMbk3KMEV5YJHMf00qOzJ3ZtrzBvwNr4O/OZkIKbFXuudqHGW95ibZB+hn53pxr2oljeP2EyXaZo8dA=="],
 
-    "@stacksjs/ts-css": ["@stacksjs/ts-css@0.3.31", "", { "dependencies": { "@stacksjs/clapp": "^0.2.0", "bunfig": "^0.15.17" }, "bin": { "cssx": "./dist/bin/cssx.js", "ts-css": "./dist/bin/cli.js" } }, "sha512-uX8KuKfuyFrK23nLGsTpyf1AlYy9WzFF/D1+JOCx/qZz/7rWDrwXzARFqRbNvR6qe7FirVdYPqYxlz8K7oEe4g=="],
+    "@stacksjs/ts-css": ["@stacksjs/ts-css@0.3.32", "", { "dependencies": { "@stacksjs/clapp": "^0.2.0", "bunfig": "^0.15.17" }, "bin": { "cssx": "./dist/bin/cssx.js", "ts-css": "./dist/bin/cli.js" } }, "sha512-oVIymL3R3+QeQ9Q9X9p4N4Ha9CKzby9nYR4Y1Z5Mc8a28Mq3U440dtxSRhhlSygeB1sC+JO8GtWXYzVkLLshMA=="],
 
     "@stacksjs/ts-faker": ["@stacksjs/ts-faker@0.1.8", "", { "dependencies": { "@stacksjs/clapp": "^0.2.0" }, "bin": { "@stacksjs/ts-faker": "dist/bin/cli.js", "faker": "dist/bin/cli.js", "fake": "dist/bin/cli.js", "mock": "dist/bin/cli.js" } }, "sha512-YEOIr9mlMeXodcl8FmX3Rq7fqZDcubi7nwdl7lCKr682GIimOQjdN8miQmVEgbBYlpwP1cOn8eO6DhVotMwWnw=="],
 
