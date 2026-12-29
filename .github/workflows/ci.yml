@@ -469,44 +469,41 @@ jobs:
     - name: Setup project dependencies with Pantry
       uses: pantry-pm/pantry/packages/action@v0.11.28
 
-    - name: Install coverage dependencies
+    - name: Install kcov
       working-directory: ${{ github.workspace }}
+      env:
+        KCOV_VERSION: v44
       run: |
         sudo apt-get update
-        sudo apt-get install -y binutils-dev libdw-dev
-
-    - name: Install kcov from source
-      working-directory: ${{ github.workspace }}
-      run: |
-        KCOV_VERSION=42
-        wget -q https://github.com/SimonKagstrom/kcov/releases/download/v${KCOV_VERSION}/kcov-amd64.tar.gz
-        tar xzf kcov-amd64.tar.gz
-        sudo cp usr/local/bin/kcov /usr/local/bin/
-        rm -rf usr kcov-amd64.tar.gz
+        sudo apt-get install -y cmake g++ libcurl4-openssl-dev libdw-dev libelf-dev libiberty-dev binutils-dev libssl-dev ninja-build
+        git clone --quiet --depth 1 --branch "$KCOV_VERSION" https://github.com/SimonKagstrom/kcov "$RUNNER_TEMP/kcov"
+        cmake -S "$RUNNER_TEMP/kcov" -B "$RUNNER_TEMP/kcov/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake --build "$RUNNER_TEMP/kcov/build"
+        sudo cmake --install "$RUNNER_TEMP/kcov/build"
+        kcov --version
 
     - name: Install workspace dependencies
       working-directory: .
       run: bun install --frozen-lockfile
 
-    - name: Build with debug info
-      run: zig build -Doptimize=Debug
+    - name: Build the test programs
+      run: zig build test-bins
 
-    - name: Run tests with coverage
-      run: |
-        mkdir -p coverage
-        kcov --include-pattern=src/ coverage/ zig build test 2>/dev/null || true
+    - name: Run the tests with coverage
+      run: ../../scripts/test-coverage.sh zig-out/test-bin coverage
 
-    - name: Generate coverage report
-      run: |
-        if [ -d "coverage" ]; then
-          echo "Coverage report generated"
-          ls -la coverage/
-        fi
+    - name: Keep the coverage report
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage
+        path: packages/zig/coverage/merged
+        if-no-files-found: ignore
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v3
       with:
-        directory: ./packages/zig/coverage
+        directory: ./packages/zig/coverage/merged
         fail_ci_if_error: false
         verbose: true
 
