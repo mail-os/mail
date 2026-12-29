@@ -807,6 +807,7 @@ pub const ConnectionWrapper = struct {
     tcp_conn: socket.Connection,
     tls_conn: ?tls.nonblock.Connection,
     using_tls: bool,
+    tls_closed: bool = false,
     // Buffers for TLS encryption/decryption
     ciphertext_accum: [tls.input_buffer_len * 4]u8,
     ciphertext_len: usize,
@@ -909,6 +910,7 @@ pub const ConnectionWrapper = struct {
                     }
                     return to_copy;
                 }
+                if (self.tls_closed) return 0;
 
                 var decrypt_buf: [16384]u8 = undefined;
                 var recv_buf: [tls.input_buffer_len]u8 = undefined;
@@ -931,7 +933,9 @@ pub const ConnectionWrapper = struct {
                             self.ciphertext_len = remaining;
                         }
 
-                        if (dec_result.closed) return 0;
+                        if (dec_result.closed) {
+                            self.tls_closed = true;
+                        }
 
                         if (dec_result.cleartext.len > 0) {
                             const to_copy = @min(dec_result.cleartext.len, buffer.len);
@@ -944,6 +948,8 @@ pub const ConnectionWrapper = struct {
                             }
                             return to_copy;
                         }
+
+                        if (self.tls_closed) return 0;
                     }
 
                     empty_reads += 1;
@@ -1069,6 +1075,7 @@ pub const Session = struct {
     tls_writer_info: ?struct { ptr: *anyopaque, size: usize, alignment: u29 },
     // BDAT/CHUNKING support
     bdat_session: ?chunking.BDATSession,
+    bdat_start_time: ?i64 = null,
     chunking_handler: chunking.ChunkingHandler,
     // Per-command rate limiting
     command_count: u32,
@@ -2132,13 +2139,8 @@ pub const Session = struct {
             return !drained;
         }
 
-        // Initialize BDAT session if not already started
-        if (self.bdat_session == null) {
-            self.bdat_session = chunking.BDATSession.init(self.allocator);
-            self.state = .Data;
-        }
-
-        // Check rate limit before accepting chunk
+        // Check rate limit before mutating session state so a rejection never
+        // leaves the session stuck in .Data with an initialized bdat_session.
         const allowed = self.chargeMessageQuota() catch {
             const drained = self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
             try self.sendResponse(writer, 451, "Internal error checking rate limit", null);
@@ -2150,6 +2152,23 @@ pub const Session = struct {
             const drained = self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
             try self.sendResponse(writer, 450, "Rate limit exceeded, try again later", null);
             return !drained;
+        }
+
+        const now = time_compat.timestamp();
+        if (self.bdat_start_time) |started| {
+            if (now - started > @as(i64, @intCast(self.config.data_timeout_seconds))) {
+                const drained = self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
+                try self.sendResponse(writer, 421, "4.4.2 DATA transfer timeout exceeded", null);
+                self.resetTransactionState();
+                return !drained or true;
+            }
+        }
+
+        // Initialize BDAT session if not already started
+        if (self.bdat_session == null) {
+            self.bdat_session = chunking.BDATSession.init(self.allocator);
+            self.bdat_start_time = now;
+            self.state = .Data;
         }
 
         // Process BDAT command
@@ -2301,6 +2320,7 @@ pub const Session = struct {
         self.message_quota_charged = false;
 
         // Reset BDAT session if active
+        self.bdat_start_time = null;
         if (self.bdat_session) |*session| {
             var s = session.*;
             s.deinit();
