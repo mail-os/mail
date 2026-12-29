@@ -247,7 +247,7 @@ export class MailAdminClient {
     this.requestFetch = options.fetch ?? fetch
   }
 
-  private headers(mutating = false, extra?: HeadersInit): Headers {
+  private headers(mutating = false, extra?: HeadersInit, csrfToken?: string): Headers {
     const headers = new Headers(extra)
     if (!headers.has('Accept')) headers.set('Accept', 'application/json')
     if (this.token) headers.set('Authorization', `Bearer ${this.token}`)
@@ -256,7 +256,7 @@ export class MailAdminClient {
       headers.set('Authorization', `Basic ${encoded}`)
     }
     if (mutating && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-    if (mutating && this.csrfToken) headers.set('X-CSRF-Token', this.csrfToken)
+    if (mutating && csrfToken) headers.set('X-CSRF-Token', csrfToken)
     return headers
   }
 
@@ -266,11 +266,17 @@ export class MailAdminClient {
     return undefined
   }
 
-  private async csrf(forceRefresh = false): Promise<string> {
-    if (!forceRefresh && this.csrfToken) return this.csrfToken
+  private async acquireCsrfToken(): Promise<string> {
+    if (this.csrfToken) {
+      const cached = this.csrfToken
+      this.csrfToken = undefined
+      return cached
+    }
     const response = await this.requestFetch(`${this.baseUrl}/api/csrf-token`, {
       headers: this.headers(),
       signal: this.signal(),
+      redirect: 'error',
+      cache: 'no-store',
     })
     const body = await this.readBody(response)
     if (!response.ok) throw new MailAdminError(response.status, 'Unable to acquire mail admin CSRF token', body)
@@ -279,8 +285,16 @@ export class MailAdminClient {
     const record = body as Record<string, unknown>
     const token = String(record.csrf_token ?? record.token ?? '')
     if (!token) throw new MailAdminError(response.status, 'Mail admin returned an empty CSRF token', body)
-    this.csrfToken = token
     return token
+  }
+
+  private isCsrfRejection(body: unknown): boolean {
+    const text = typeof body === 'string'
+      ? body
+      : typeof body === 'object' && body !== null
+        ? JSON.stringify(body)
+        : ''
+    return /csrf/i.test(text)
   }
 
   private async readBody(response: Response): Promise<unknown> {
@@ -293,18 +307,17 @@ export class MailAdminClient {
   private async request<T>(path: string, init: RequestInit = {}, retriedCsrf = false): Promise<T> {
     const method = String(init.method ?? 'GET').toUpperCase()
     const mutating = !['GET', 'HEAD'].includes(method)
-    if (mutating) await this.csrf()
+    const csrfToken = mutating ? await this.acquireCsrfToken() : undefined
     const response = await this.requestFetch(`${this.baseUrl}${path}`, {
       ...init,
-      headers: this.headers(mutating, init.headers),
+      headers: this.headers(mutating, init.headers, csrfToken),
       signal: this.signal(init.signal),
       redirect: 'error',
       cache: 'no-store',
     })
     const body = await this.readBody(response)
-    if (mutating && response.status === 403 && !retriedCsrf) {
+    if (mutating && response.status === 403 && !retriedCsrf && this.isCsrfRejection(body)) {
       this.csrfToken = undefined
-      await this.csrf(true)
       return this.request<T>(path, init, true)
     }
     if (!response.ok) {

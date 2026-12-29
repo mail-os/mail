@@ -103,6 +103,8 @@ export class MailTransactionalClient {
         headers: this.headers(true, request.idempotencyKey),
         body: JSON.stringify(payload),
         signal: controller.signal,
+        redirect: 'error',
+        cache: 'no-store',
       })
       const body = await this.parseJsonObject(response)
       if (!response.ok)
@@ -133,6 +135,8 @@ export class MailTransactionalClient {
         method: 'GET',
         headers: this.headers(false),
         signal: controller.signal,
+        redirect: 'error',
+        cache: 'no-store',
       })
       if (response.status === 404)
         return null
