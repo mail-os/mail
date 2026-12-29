@@ -60,7 +60,7 @@ pub fn parse(a: std.mem.Allocator, raw: []const u8) !Headers {
         if (line[0] != ' ' and line[0] != '\t') {
             field = .ignore;
             const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse continue;
-            const name = trimmed[0..colon];
+            const name = std.mem.trimEnd(u8, trimmed[0..colon], " \t");
             value = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
             if (std.ascii.eqlIgnoreCase(name, "Message-ID")) {
                 field = .own;
@@ -115,7 +115,7 @@ pub fn containsOwnId(raw: []const u8, target: []const u8) bool {
         if (line[0] != ' ' and line[0] != '\t') {
             in_id = false;
             const colon = std.mem.indexOfScalar(u8, value, ':') orelse continue;
-            in_id = std.ascii.eqlIgnoreCase(value[0..colon], "Message-ID");
+            in_id = std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, value[0..colon], " \t"), "Message-ID");
             ids.text = value[colon + 1 ..];
         }
         if (in_id) while (ids.next()) |id| {
