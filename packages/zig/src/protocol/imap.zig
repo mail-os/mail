@@ -63,7 +63,12 @@ fn isSafeMailboxName(raw: []const u8) bool {
 fn canonicalMailboxName(name: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(name, "INBOX")) return "INBOX";
     if (std.ascii.eqlIgnoreCase(name, "All Mail") or std.ascii.eqlIgnoreCase(name, "All")) return "All Mail";
+    if (std.ascii.eqlIgnoreCase(name, "Starred")) return "Starred";
     return name;
+}
+
+fn isVirtualMailboxName(canonical: []const u8) bool {
+    return std.mem.eql(u8, canonical, "All Mail") or std.mem.eql(u8, canonical, "Starred");
 }
 
 /// IMAP4rev1 Server Implementation (RFC 3501)
@@ -765,9 +770,18 @@ fn filenameInternalDate(filename: []const u8) ?i64 {
 }
 
 fn legacyInternalDate(header: []const u8, buf: *[64]u8) []const u8 {
-    const start = (std.mem.indexOf(u8, header, "Date: ") orelse return "01-Jan-2026 00:00:00 +0000") + 6;
-    const raw = header[start .. std.mem.indexOfAnyPos(u8, header, start, "\r\n") orelse header.len];
-    return parseAndFormatRfc2822Date(raw, buf) orelse raw;
+    var lines = std.mem.splitScalar(u8, header, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) break;
+        if (line[0] == ' ' or line[0] == '\t') continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..colon], "Date")) continue;
+        const raw = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (parseAndFormatRfc2822Date(raw, buf)) |formatted| return formatted;
+        break;
+    }
+    return "01-Jan-2026 00:00:00 +0000";
 }
 
 pub fn parseMessageSortKey(filename: []const u8) i64 {
@@ -1453,7 +1467,7 @@ pub const ImapSession = struct {
         }
     }
 
-    fn appendAggregateFolder(self: *ImapSession, entries: *std.ArrayList(AggregateMailboxEntry), dir_path: []const u8, folder_name: []const u8) !void {
+    fn appendAggregateFolder(self: *ImapSession, entries: *std.ArrayList(AggregateMailboxEntry), dir_path: []const u8, folder_name: []const u8, flagged_only: bool) !void {
         const files = fs_compat.listEmlFiles(self.allocator, dir_path) catch return;
         defer {
             for (files) |f| self.allocator.free(f);
@@ -1461,6 +1475,8 @@ pub const ImapSession = struct {
         }
 
         for (files) |filename| {
+            if (flagged_only and !MaildirFlags.fromFilename(filename).flagged) continue;
+
             const owned_filename = try self.allocator.dupe(u8, filename);
             errdefer self.allocator.free(owned_filename);
 
@@ -1480,7 +1496,7 @@ pub const ImapSession = struct {
         }
     }
 
-    fn loadAggregateMailboxFiles(self: *ImapSession, local_part: []const u8) !void {
+    fn loadAggregateMailboxFiles(self: *ImapSession, local_part: []const u8, flagged_only: bool) !void {
         var entries: std.ArrayList(AggregateMailboxEntry) = .empty;
         defer entries.deinit(self.allocator);
         errdefer self.freeAggregateEntries(entries.items);
@@ -1502,8 +1518,8 @@ pub const ImapSession = struct {
                 const folder_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ root, folder });
                 defer self.allocator.free(folder_path);
 
-                const display_folder = if (std.mem.eql(u8, folder, "new")) "INBOX" else folder;
-                try self.appendAggregateFolder(&entries, folder_path, display_folder);
+                const display_folder = if (std.mem.eql(u8, folder, "new") or std.mem.eql(u8, folder, "cur")) "INBOX" else folder;
+                try self.appendAggregateFolder(&entries, folder_path, display_folder, flagged_only);
             }
         }
 
@@ -1643,7 +1659,50 @@ pub const ImapSession = struct {
         };
 
         self.mailbox_uids = uids;
+        self.sortSelectedByUid();
         self.rebuildUidSeqMap() catch {};
+    }
+
+    /// Enforce RFC 3501 §2.3.1.1: sequence numbers must be ordered by strictly
+    /// ascending UID. If any file received an earlier UID than a predecessor
+    /// (e.g. across Maildir naming eras or folder migrations), reorder the
+    /// parallel session arrays in place so UID ranges and `*` stay exact.
+    fn sortSelectedByUid(self: *ImapSession) void {
+        const uids = self.mailbox_uids orelse return;
+        const files = self.mailbox_files orelse return;
+        if (uids.len < 2 or uids.len != files.len) return;
+
+        var ordered = true;
+        for (1..uids.len) |i| {
+            if (uids[i] < uids[i - 1]) {
+                ordered = false;
+                break;
+            }
+        }
+        if (ordered) return;
+
+        const m_files = @constCast(files);
+        const m_dirs: ?[][]const u8 = if (self.mailbox_file_dirs) |d| @constCast(d) else null;
+        const m_keys: ?[][]const u8 = if (self.mailbox_uid_keys) |k| @constCast(k) else null;
+
+        // Insertion sort keeps the common nearly-sorted case O(n) with zero allocations.
+        for (1..uids.len) |i| {
+            const key_uid = uids[i];
+            const key_file = m_files[i];
+            const key_dir = if (m_dirs) |d| d[i] else "";
+            const key_uk = if (m_keys) |k| k[i] else "";
+            var j = i;
+            while (j > 0 and uids[j - 1] > key_uid) : (j -= 1) {
+                uids[j] = uids[j - 1];
+                m_files[j] = m_files[j - 1];
+                if (m_dirs) |d| d[j] = d[j - 1];
+                if (m_keys) |k| k[j] = k[j - 1];
+            }
+            uids[j] = key_uid;
+            m_files[j] = key_file;
+            if (m_dirs) |d| d[j] = key_dir;
+            if (m_keys) |k| k[j] = key_uk;
+        }
     }
 
     /// Give every message in `mailbox` its UID without selecting it, listing
@@ -1682,7 +1741,9 @@ pub const ImapSession = struct {
         }
 
         if (std.mem.eql(u8, mailbox, "All Mail")) {
-            self.loadAggregateMailboxFiles(username) catch return;
+            self.loadAggregateMailboxFiles(username, false) catch return;
+        } else if (std.mem.eql(u8, mailbox, "Starred")) {
+            self.loadAggregateMailboxFiles(username, true) catch return;
         } else if (std.mem.eql(u8, mailbox, "INBOX")) {
             self.loadInboxFiles(username) catch return;
         } else {
@@ -1698,6 +1759,7 @@ pub const ImapSession = struct {
 
         const files = self.mailbox_files orelse return;
         const keys = self.mailbox_uid_keys orelse files;
+        db.removeStaleUids(username, mailbox, keys) catch {};
         const uids = db.syncMailboxUids(self.allocator, username, mailbox, keys) catch return;
         self.allocator.free(uids);
     }
@@ -1773,7 +1835,7 @@ pub const ImapSession = struct {
 
             // RFC 3501 §6.4.8: '*' represents the largest UID in use in the mailbox,
             // and reverse ranges (e.g. *:50 or 100:50) are equivalent to low:high.
-            const max_uid = uids[uids.len - 1];
+            const max_uid = std.mem.max(i64, uids);
             const start_is_star = std.mem.eql(u8, start_str, "*");
             const end_is_star = std.mem.eql(u8, end_str, "*");
 
@@ -1792,32 +1854,48 @@ pub const ImapSession = struct {
             const start_uid = @min(raw_start, raw_end);
             const end_uid = @max(raw_start, raw_end);
 
-            // Find min and max sequence numbers that fall in this UID range
-            var min_seq: ?usize = null;
-            var max_seq: ?usize = null;
+            // Emit exact contiguous sequence runs whose UIDs fall in [start_uid, end_uid].
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            var run_start: ?usize = null;
+            var run_end: usize = 0;
             for (uids, 0..) |u, i| {
+                const seq = i + 1;
                 if (u >= start_uid and u <= end_uid) {
-                    const seq = i + 1;
-                    if (min_seq == null or seq < min_seq.?) min_seq = seq;
-                    if (max_seq == null or seq > max_seq.?) max_seq = seq;
-                }
-            }
-
-            if (min_seq) |mn| {
-                if (max_seq) |mx| {
-                    if (mn == mx) {
-                        return try std.fmt.allocPrint(self.allocator, "{d}", .{mn});
+                    if (run_start == null) {
+                        run_start = seq;
                     }
-                    return try std.fmt.allocPrint(self.allocator, "{d}:{d}", .{ mn, mx });
+                    run_end = seq;
+                } else if (run_start) |rs| {
+                    if (out.items.len > 0) try out.append(self.allocator, ',');
+                    var seg_buf: [64]u8 = undefined;
+                    const seg = if (rs == run_end)
+                        std.fmt.bufPrint(&seg_buf, "{d}", .{rs}) catch continue
+                    else
+                        std.fmt.bufPrint(&seg_buf, "{d}:{d}", .{ rs, run_end }) catch continue;
+                    try out.appendSlice(self.allocator, seg);
+                    run_start = null;
                 }
             }
+            if (run_start) |rs| {
+                if (out.items.len > 0) try out.append(self.allocator, ',');
+                var seg_buf: [64]u8 = undefined;
+                const seg = if (rs == run_end)
+                    std.fmt.bufPrint(&seg_buf, "{d}", .{rs}) catch ""
+                else
+                    std.fmt.bufPrint(&seg_buf, "{d}:{d}", .{ rs, run_end }) catch "";
+                try out.appendSlice(self.allocator, seg);
+            }
+            if (out.items.len > 0) return try self.allocator.dupe(u8, out.items);
             // No matches — return "0:0" which won't match anything
             return try self.allocator.dupe(u8, "0:0");
         } else {
             // Single UID (or '*' for highest UID)
             if (std.mem.eql(u8, uid_set, "*")) {
                 if (uids.len == 0) return try self.allocator.dupe(u8, "0");
-                return try std.fmt.allocPrint(self.allocator, "{d}", .{uids.len});
+                const max_uid = std.mem.max(i64, uids);
+                const max_seq = self.getSeqForUid(max_uid) orelse uids.len;
+                return try std.fmt.allocPrint(self.allocator, "{d}", .{max_seq});
             }
             const target_uid = std.fmt.parseInt(i64, uid_set, 10) catch return try self.allocator.dupe(u8, "0");
             if (target_uid <= 0) return try self.allocator.dupe(u8, "0");
@@ -1834,6 +1912,11 @@ pub const ImapSession = struct {
         if (self.mailbox_is_virtual) {
             const full_username = self.username orelse return 0;
             const username = full_username;
+            if (self.mailbox_name) |mname| {
+                if (std.mem.eql(u8, mname, "Starred")) {
+                    return self.countFlaggedStats(username).messages;
+                }
+            }
 
             var root_buf: [512]u8 = undefined;
             const root = std.fmt.bufPrintSentinel(&root_buf, "mail/{s}", .{username}, 0) catch return 0;
@@ -2024,7 +2107,12 @@ pub const ImapSession = struct {
 
     fn reloadGroupedMessagesLocked(self: *ImapSession, user: []const u8) !void {
         self.freeSelectedMessageLists();
-        if (self.mailbox_is_virtual) try self.loadAggregateMailboxFiles(user) else try self.loadInboxFiles(user);
+        if (self.mailbox_is_virtual) {
+            const flagged_only = self.mailbox_name != null and std.mem.eql(u8, self.mailbox_name.?, "Starred");
+            try self.loadAggregateMailboxFiles(user, flagged_only);
+        } else {
+            try self.loadInboxFiles(user);
+        }
         self.syncUids() catch {};
     }
 
@@ -2333,8 +2421,29 @@ pub const ImapSession = struct {
 
     fn shouldIncludeInAggregate(folder: []const u8, include_excluded: bool) bool {
         if (folder.len == 0 or folder[0] == '.') return false;
-        if (std.mem.eql(u8, folder, "tmp") or std.mem.eql(u8, folder, "cur")) return false;
+        if (std.mem.eql(u8, folder, "tmp")) return false;
         if (!include_excluded and (std.ascii.eqlIgnoreCase(folder, "Trash") or std.ascii.eqlIgnoreCase(folder, "Junk"))) return false;
+        return true;
+    }
+
+    fn isStandardMailbox(self: *ImapSession, canonical: []const u8) bool {
+        if (std.mem.eql(u8, canonical, self.junk_folder)) return true;
+        for (GmailFolders) |folder_type| {
+            if (!self.gmail_labels_enabled and (folder_type.isVirtual() or switch (folder_type) {
+                .important, .social, .forums, .updates, .promotions => true,
+                else => false,
+            })) continue;
+            if (std.mem.eql(u8, folder_type.getName(), canonical)) return true;
+        }
+        return false;
+    }
+
+    fn mailboxExists(self: *ImapSession, username: []const u8, canonical: []const u8) bool {
+        if (self.isStandardMailbox(canonical)) return true;
+        var path_buf: [4097]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buf, "mail/{s}/{s}", .{ username, canonical }, 0) catch return false;
+        const dir = std.c.opendir(path.ptr) orelse return false;
+        _ = std.c.closedir(dir);
         return true;
     }
 
@@ -2667,12 +2776,41 @@ pub const ImapSession = struct {
             return;
         }
 
-        // Parse which status items are requested
-        const want_messages = std.mem.indexOf(u8, status_items, "MESSAGES") != null;
-        const want_recent = std.mem.indexOf(u8, status_items, "RECENT") != null;
-        const want_uidnext = std.mem.indexOf(u8, status_items, "UIDNEXT") != null;
-        const want_uidvalidity = std.mem.indexOf(u8, status_items, "UIDVALIDITY") != null;
-        const want_unseen = std.mem.indexOf(u8, status_items, "UNSEEN") != null;
+        // Parse which status items are requested (case-insensitive per RFC 3501 §9)
+        const trimmed_items = std.mem.trim(u8, status_items, " \t");
+        const inner_items = if (trimmed_items.len >= 2 and trimmed_items[0] == '(' and trimmed_items[trimmed_items.len - 1] == ')')
+            trimmed_items[1 .. trimmed_items.len - 1]
+        else
+            trimmed_items;
+
+        var want_messages = false;
+        var want_recent = false;
+        var want_uidnext = false;
+        var want_uidvalidity = false;
+        var want_unseen = false;
+        var item_count: usize = 0;
+        var item_iter = std.mem.tokenizeAny(u8, inner_items, " \t");
+        while (item_iter.next()) |item| {
+            if (std.ascii.eqlIgnoreCase(item, "MESSAGES")) {
+                want_messages = true;
+            } else if (std.ascii.eqlIgnoreCase(item, "RECENT")) {
+                want_recent = true;
+            } else if (std.ascii.eqlIgnoreCase(item, "UIDNEXT")) {
+                want_uidnext = true;
+            } else if (std.ascii.eqlIgnoreCase(item, "UIDVALIDITY")) {
+                want_uidvalidity = true;
+            } else if (std.ascii.eqlIgnoreCase(item, "UNSEEN")) {
+                want_unseen = true;
+            } else {
+                try self.sendResponse(tag, "BAD", "Invalid STATUS data item");
+                return;
+            }
+            item_count += 1;
+        }
+        if (item_count == 0) {
+            try self.sendResponse(tag, "BAD", "STATUS requires at least one data item");
+            return;
+        }
 
         // Build status response (would be populated from actual mailbox data)
         var buf: [1024]u8 = undefined;
@@ -2685,11 +2823,18 @@ pub const ImapSession = struct {
             return;
         }
 
+        const canonical_mailbox = canonicalMailboxName(clean_mailbox);
+        if (self.username) |user| {
+            if (!self.mailboxExists(user, canonical_mailbox)) {
+                try self.sendResponse(tag, "NO", "[NONEXISTENT] Mailbox does not exist");
+                return;
+            }
+        }
+
         // Derive UIDVALIDITY/UIDNEXT from the database so STATUS matches what
         // SELECT reports. If STATUS advertises different values than SELECT,
         // clients such as Apple Mail treat the mailbox as invalidated on every
         // poll, repeatedly discard their cache, and fail to show unread counts.
-        const canonical_mailbox = canonicalMailboxName(clean_mailbox);
         var stats: MailboxStats = undefined;
         var uidvalidity: i64 = 1;
         var uidnext: i64 = 1;
@@ -2740,7 +2885,7 @@ pub const ImapSession = struct {
         try writer.writeAll(")");
 
         const response = fbs.getWritten();
-        std.log.info("IMAP STATUS for {s}: {s}", .{ clean_mailbox, response });
+        std.log.debug("IMAP STATUS for {s}: {s}", .{ clean_mailbox, response });
         try self.sendUntagged(response);
         try self.sendResponse(tag, "OK", "STATUS completed");
     }
@@ -2946,8 +3091,12 @@ pub const ImapSession = struct {
             return;
         }
         const canonical = canonicalMailboxName(mailbox);
+        if (!self.mailboxExists(username, canonical)) {
+            try self.sendResponse(tag, "NO", "[NONEXISTENT] Mailbox does not exist");
+            return;
+        }
         self.mailbox_name = try self.allocator.dupe(u8, canonical);
-        self.mailbox_is_virtual = std.mem.eql(u8, canonical, "All Mail");
+        self.mailbox_is_virtual = isVirtualMailboxName(canonical);
         const is_inbox = std.mem.eql(u8, canonical, "INBOX");
         const dir = if (self.mailbox_is_virtual)
             try std.fmt.allocPrint(self.allocator, "mail/{s}", .{username})
@@ -2963,10 +3112,10 @@ pub const ImapSession = struct {
             db.lockMailboxes();
             defer db.unlockMailboxes();
             if (self.mailbox_is_virtual or is_inbox) {
-                // INBOX aggregates new and cur. All Mail scans the account.
+                // INBOX aggregates new and cur. Virtual mailboxes scan the account.
                 try self.reloadGroupedMessagesLocked(username);
             } else {
-                fs_compat.ensureDir(dir) catch {};
+                if (!self.mailbox_read_only) fs_compat.ensureDir(dir) catch {};
                 _ = self.reloadFolderMessagesLocked(dir, false) catch false;
             }
             count = if (self.mailbox_files) |files| files.len else 0;
@@ -5852,4 +6001,66 @@ test "cleartext pipelined behind STARTTLS never runs as a command" {
     try ImapTestHarness.expectContains(transcript.items, "a1 OK");
     try std.testing.expect(std.mem.indexOf(u8, transcript.items, "a2") == null);
     try std.testing.expect(std.mem.indexOf(u8, transcript.items, "BYE") == null);
+}
+
+test "All Mail and Starred include cur/ messages and agree between STATUS and SELECT" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+
+    try fs_compat.cwd().makePath("mail/" ++ ImapTestHarness.user ++ "/cur");
+    try h.writeFile("mail/" ++ ImapTestHarness.user ++ "/new/1000.eml", test_message);
+    try h.writeFile("mail/" ++ ImapTestHarness.user ++ "/cur/2000.eml:2,FS", test_message);
+
+    const status_all = try h.run("s1 STATUS \"All Mail\" (messages unseen uidnext)");
+    defer a.free(status_all);
+    try ImapTestHarness.expectContains(status_all, "MESSAGES 2 UIDNEXT 3 UNSEEN 1");
+    try ImapTestHarness.expectContains(status_all, "s1 OK");
+
+    const select_all = try h.run("s2 SELECT \"All Mail\"");
+    defer a.free(select_all);
+    try ImapTestHarness.expectContains(select_all, "* 2 EXISTS");
+    try ImapTestHarness.expectContains(select_all, "[UIDNEXT 3]");
+
+    const status_starred = try h.run("s3 STATUS Starred (MESSAGES UNSEEN UIDNEXT)");
+    defer a.free(status_starred);
+    try ImapTestHarness.expectContains(status_starred, "MESSAGES 1 UIDNEXT 2 UNSEEN 0");
+
+    const select_starred = try h.run("s4 SELECT Starred");
+    defer a.free(select_starred);
+    try ImapTestHarness.expectContains(select_starred, "* 1 EXISTS");
+    try ImapTestHarness.expectContains(select_starred, "[UIDNEXT 2]");
+}
+
+test "STATUS and SELECT reject nonexistent mailboxes without creating them" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+
+    const st = try h.run("s1 STATUS DoesNotExist (MESSAGES UNSEEN)");
+    defer a.free(st);
+    try ImapTestHarness.expectContains(st, "s1 NO [NONEXISTENT]");
+
+    const bad = try h.run("s2 STATUS INBOX (BOGUS)");
+    defer a.free(bad);
+    try ImapTestHarness.expectContains(bad, "s2 BAD");
+
+    const ex = try h.run("s3 EXAMINE DoesNotExist");
+    defer a.free(ex);
+    try ImapTestHarness.expectContains(ex, "s3 NO [NONEXISTENT]");
+    try std.testing.expect(!h.exists("mail/" ++ ImapTestHarness.user ++ "/DoesNotExist"));
+
+    const sel = try h.run("s4 SELECT DoesNotExist");
+    defer a.free(sel);
+    try ImapTestHarness.expectContains(sel, "s4 NO [NONEXISTENT]");
+    try std.testing.expect(!h.exists("mail/" ++ ImapTestHarness.user ++ "/DoesNotExist"));
+}
+
+test "legacyInternalDate ignores Resent-Date and never returns raw unvalidated text" {
+    var buf: [64]u8 = undefined;
+    const with_resent = "Resent-Date: Mon, 01 Jan 2024 00:00:00 +0000\r\nDate: Wed, 16 Sep 2026 08:16:30 -0700\r\n\r\n";
+    try std.testing.expectEqualStrings("16-Sep-2026 08:16:30 -0700", legacyInternalDate(with_resent, &buf));
+
+    const broken = "Date: not \"a\" valid date\r\n\r\n";
+    try std.testing.expectEqualStrings("01-Jan-2026 00:00:00 +0000", legacyInternalDate(broken, &buf));
 }
