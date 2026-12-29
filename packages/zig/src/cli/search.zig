@@ -1,7 +1,7 @@
 const std = @import("std");
 const cli = @import("zig-cli");
 const search_cli = @import("../search_cli.zig");
-const typesense = @import("../search/typesense.zig");
+const searchhq = @import("../search/searchhq.zig");
 const maildir_index = @import("../search/maildir_index.zig");
 const fs_compat = @import("../core/fs_compat.zig");
 
@@ -96,14 +96,14 @@ fn rebuildIndexAction(_: *cli.BaseCommand.ParseContext, engine: *search_cli.sear
     try search_cli.rebuildIndexCommand(engine);
 }
 
-/// Backfill the Typesense index from the Maildir tree: every message in
-/// mail/{user}/{folder} is parsed and upserted. new/ and cur/ map to
-/// INBOX, matching how the server names mailboxes at index time.
-fn typesenseReindexAction(ctx: *cli.BaseCommand.ParseContext) anyerror!void {
+/// Backfill the external SearchHQ / zig-search index from the Maildir tree:
+/// every message in mail/{user}/{folder} is parsed and upserted. new/ and
+/// cur/ map to INBOX, matching how the server names mailboxes at index time.
+fn searchIndexReindexAction(ctx: *cli.BaseCommand.ParseContext) anyerror!void {
     const allocator = ctx.allocator;
 
-    if (!typesense.enabled()) {
-        std.debug.print("Error: TYPESENSE_API_KEY is not set (TYPESENSE_HOST/TYPESENSE_PORT optional)\n", .{});
+    if (!searchhq.enabled()) {
+        std.debug.print("Error: SEARCHHQ_API_KEY (or ZIG_SEARCH_API_KEY / TYPESENSE_API_KEY) is not set\n", .{});
         return error.Disabled;
     }
 
@@ -113,7 +113,7 @@ fn typesenseReindexAction(ctx: *cli.BaseCommand.ParseContext) anyerror!void {
         var db = try search_cli.database.Database.init(allocator, db_path);
         defer db.deinit();
         const queued = try maildir_index.queueReindex(allocator, &db);
-        std.debug.print("Queued Typesense reindex for {d} mailboxes\n", .{queued});
+        std.debug.print("Queued search reindex for {d} mailboxes\n", .{queued});
         return;
     }
 
@@ -170,7 +170,7 @@ fn typesenseReindexAction(ctx: *cli.BaseCommand.ParseContext) anyerror!void {
                 };
                 defer allocator.free(content);
 
-                typesense.indexRawMessage(allocator, user, mailbox, filename, content) catch {
+                searchhq.indexRawMessage(allocator, user, mailbox, filename, content) catch {
                     failed += 1;
                     continue;
                 };
@@ -179,7 +179,7 @@ fn typesenseReindexAction(ctx: *cli.BaseCommand.ParseContext) anyerror!void {
         }
     }
 
-    std.debug.print("Typesense reindex complete: {d} indexed, {d} failed\n", .{ indexed, failed });
+    std.debug.print("Search reindex complete: {d} indexed, {d} failed\n", .{ indexed, failed });
     if (failed != 0) return error.PartialReindex;
 }
 
@@ -234,11 +234,11 @@ pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
     _ = rebuild_cmd.setAction(withSearchEngine(rebuildIndexAction));
     _ = try cmd.addCommand(rebuild_cmd);
 
-    // search reindex — backfill the Typesense index from the Maildir
-    const reindex_cmd = try cli.BaseCommand.init(allocator, "reindex", "Backfill the Typesense index from the Maildir");
+    // search reindex — backfill the SearchHQ / zig-search index from the Maildir
+    const reindex_cmd = try cli.BaseCommand.init(allocator, "reindex", "Backfill the SearchHQ / zig-search index from the Maildir");
     _ = try reindex_cmd.addOption(cli.Option.init("root", "root", "Maildir root (default: mail)", .string));
     _ = try reindex_cmd.addOption(cli.Option.init("queue", "queue", "Queue a live rebuild of the server's Maildir", .bool));
-    _ = reindex_cmd.setAction(typesenseReindexAction);
+    _ = reindex_cmd.setAction(searchIndexReindexAction);
     _ = try cmd.addCommand(reindex_cmd);
 
     return cmd;

@@ -1,11 +1,11 @@
-//! Durable reconciliation of Typesense documents after local Maildir writes.
+//! Durable reconciliation of SearchHQ / zig-search documents after local Maildir writes.
 const std = @import("std");
 const database = @import("../storage/database.zig");
 const message_refs = @import("../storage/message_refs.zig");
 const folders = @import("../storage/maildir_folders.zig");
 const io_compat = @import("../core/io_compat.zig");
 const path_rules = @import("../core/maildir_path.zig");
-const typesense = @import("typesense.zig");
+const searchhq = @import("searchhq.zig");
 
 const Allocator = std.mem.Allocator;
 const Database = database.Database;
@@ -15,7 +15,7 @@ const Dir = std.Io.Dir;
 /// location before writing. A failed or interrupted move is reconciled from
 /// the same filesystem as a completed move.
 pub fn markLocked(db: *Database, user: []const u8, short_root: bool, locations: []const message_refs.Location) !void {
-    if (!typesense.enabled() or locations.len == 0) return;
+    if (!searchhq.enabled() or locations.len == 0) return;
     var tx = try db.beginTransaction(.write);
     defer tx.deinit();
     const stmt = try tx.prepare(
@@ -35,7 +35,7 @@ pub fn markLocked(db: *Database, user: []const u8, short_root: bool, locations: 
 }
 
 pub fn markFolderEditLocked(a: Allocator, db: *Database, user: []const u8, short_root: bool, root: Dir, layout: folders.Layout, source: []const u8, destination: ?[]const u8) !void {
-    if (!typesense.enabled()) return;
+    if (!searchhq.enabled()) return;
     const io = io_compat.getIo();
     const physical = if (layout == .maildir_plus) try std.fmt.allocPrint(a, ".{s}", .{source}) else source;
     const folder = (try folders.open(io, root, physical)) orelse return error.FileNotFound;
@@ -65,7 +65,7 @@ fn markDirectory(a: Allocator, io: std.Io, dir: Dir, source: []const u8, destina
 /// Queue a live rebuild. Only the delivery-effects worker publishes documents,
 /// so rebuild work and ordinary mailbox mutations share the same checkpoints.
 pub fn queueReindex(allocator: Allocator, db: *Database) !usize {
-    if (!typesense.enabled()) return error.Disabled;
+    if (!searchhq.enabled()) return error.Disabled;
     const io = io_compat.getIo();
     const mail = (try folders.openRoot(io)) orelse return error.FileNotFound;
     defer mail.close(io);
@@ -190,9 +190,9 @@ pub fn reconcileOne(a: Allocator, db: *Database, now: i64) !bool {
 
 fn reconcile(a: Allocator, db: *Database, row: Pending) !void {
     if (try snapshot(a, db, row)) |raw| {
-        try typesense.indexRawMessage(a, row.user, row.folder, row.basename, raw);
+        try searchhq.indexRawMessage(a, row.user, row.folder, row.basename, raw);
     } else {
-        try typesense.deleteIndexedMessage(a, row.user, row.folder, row.basename);
+        try searchhq.deleteIndexedMessage(a, row.user, row.folder, row.basename);
     }
 }
 

@@ -670,24 +670,37 @@ echo "v=DKIM1; k=rsa; p=$(openssl rsa -in /opt/mail/dkim/example.private -pubout
 
 ---
 
-## Optional IMAP search index
+## Optional IMAP search index (SearchHQ / self-hosted `zig-search`)
 
-Set `TYPESENSE_API_KEY` to enable the external index for IMAP text search.
-`TYPESENSE_HOST` defaults to `127.0.0.1` and `TYPESENSE_PORT` defaults to `8108`.
+Set `SEARCHHQ_API_KEY` (hosted [SearchHQ](https://searchhq.org), defaults to
+`https://pool.searchhq.org`) or `ZIG_SEARCH_API_KEY` (self-hosted
+[`zig-search`](https://github.com/zig-utils/zig-search), defaults to
+`http://127.0.0.1:8108`) to enable the external index for IMAP text search.
+
+- **Hosted SearchHQ:** `SEARCHHQ_API_KEY` (optional `SEARCHHQ_URL` for a
+  dedicated cluster or self-hosted URL, optional `SEARCHHQ_NAMESPACE`).
+- **Self-hosted `zig-search`:** `ZIG_SEARCH_API_KEY` (optional
+  `ZIG_SEARCH_URL`, or `ZIG_SEARCH_HOST` / `ZIG_SEARCH_PORT` defaulting to
+  `127.0.0.1:8108`, optional `ZIG_SEARCH_NAMESPACE`).
+- **Legacy Typesense fallback:** `TYPESENSE_API_KEY` (`TYPESENSE_HOST` /
+  `TYPESENSE_PORT` default to `127.0.0.1:8108`) continues to work if neither
+  SearchHQ nor `zig-search` is configured.
+
 Mail records pending index changes in its SQLite database and publishes them
 from the delivery-effects worker. During a move or an index outage, text
 searches in the affected folder and aggregate mailbox read the current Maildir.
-Pending index updates survive a Mail restart and retry when Typesense recovers.
+Pending index updates survive a Mail restart and retry when SearchHQ or
+`zig-search` recovers.
 
-Mail writes decoded Subject, From, and To headers to `messages_v3`. The Typesense
+Mail writes decoded Subject, From, and To headers to `messages_v3`. The API
 key must allow Mail to create this collection and read and write its documents.
-From the Mail service working directory, with its database and Typesense
+From the Mail service working directory, with its database and search
 environment, run `mail search reindex --queue` to backfill existing mail while
 the service is running. The queued work is processed by the same worker as
 ordinary mailbox changes. Until every selected message is covered, IMAP
 searches read Maildir. Mail leaves earlier collections such as `messages` and
 `messages_v2` in place.
-If rolling back the binary, disable Typesense on the previous binary until
+If rolling back the binary, disable external search on the previous binary until
 its index has been rebuilt from the current spool.
 
 Use `mail search reindex` without `--queue` for a separate, quiescent spool.

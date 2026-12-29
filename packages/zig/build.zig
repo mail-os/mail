@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
     });
     const zig_mime_module = zig_mime_dep.module("mime");
 
-    // Add zig-search-engine dependency (Typesense-backed full-text search)
+    // Add zig-search-engine dependency (SearchHQ / zig-search full-text search)
     const search_engine_dep = b.dependency("search_engine", .{
         .target = target,
         .optimize = optimize,

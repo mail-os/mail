@@ -25,7 +25,7 @@ const durable_maildir = @import("../core/durable_maildir.zig");
 const fs_compat = @import("../core/fs_compat.zig");
 const database = @import("../storage/database.zig");
 const client_passwords = @import("../storage/client_passwords.zig");
-const typesense = @import("../search/typesense.zig");
+const searchhq = @import("../search/searchhq.zig");
 const maildir_index = @import("../search/maildir_index.zig");
 const draft_expunge = @import("../api/webmail_draft_expunge.zig");
 
@@ -3479,12 +3479,12 @@ pub const ImapSession = struct {
     /// so a stale document cannot stand in for a missing message.
     fn searchIndexCoversSelection(self: *ImapSession, a: std.mem.Allocator, ident: SearchIdentity) !bool {
         const files = self.mailbox_files orelse return false;
-        var coverage = try typesense.searchMessageIds(a, ident.username, ident.mailbox, "*", "subject");
+        var coverage = try searchhq.searchMessageIds(a, ident.username, ident.mailbox, "*", "subject");
         defer coverage.deinit(a);
         if (coverage.count() < files.len) return false;
         for (files, 0..) |filename, i| {
-            var id: typesense.MessageId = undefined;
-            _ = typesense.docId(&id, ident.username, self.sourceMailboxForIndex(i), MaildirFlags.baseName(filename));
+            var id: searchhq.MessageId = undefined;
+            _ = searchhq.docId(&id, ident.username, self.sourceMailboxForIndex(i), MaildirFlags.baseName(filename));
             if (!coverage.contains(id)) return false;
         }
         return true;
@@ -3503,8 +3503,8 @@ pub const ImapSession = struct {
         max_seq: i64,
         max_uid: i64,
         terms: []const search.Text,
-        indexed: []const ?typesense.MessageIds,
-        index_id: ?typesense.MessageId = null,
+        indexed: []const ?searchhq.MessageIds,
+        index_id: ?searchhq.MessageId = null,
         filename: ?[]const u8 = null,
         filepath: ?[]const u8 = null,
         content: ?[]const u8 = null,
@@ -3554,8 +3554,8 @@ pub const ImapSession = struct {
                     const user = self.session.username orelse return error.NoMailboxSelected;
                     const mailbox = self.session.sourceMailboxForIndex(self.seq - 1);
                     const base = MaildirFlags.baseName(try self.name());
-                    var message_id: typesense.MessageId = undefined;
-                    _ = typesense.docId(&message_id, user, mailbox, base);
+                    var message_id: searchhq.MessageId = undefined;
+                    _ = searchhq.docId(&message_id, user, mailbox, base);
                     self.index_id = message_id;
                 }
                 return hits.contains(self.index_id.?);
@@ -3648,10 +3648,10 @@ pub const ImapSession = struct {
                 break;
             }
         }
-        const identity = if (count > 0 and has_index_terms and typesense.enabled()) self.searchIdentity() else null;
+        const identity = if (count > 0 and has_index_terms and searchhq.enabled()) self.searchIdentity() else null;
         const db = self.auth_backend.db;
         const epoch: ?i64 = if (identity) |ident| maildir_index.searchEpoch(db, ident.username, ident.mailbox) catch null else null;
-        const indexed = try a.alloc(?typesense.MessageIds, query.text.len);
+        const indexed = try a.alloc(?searchhq.MessageIds, query.text.len);
         @memset(indexed, null);
         defer {
             for (indexed) |*hits| {
@@ -3663,7 +3663,7 @@ pub const ImapSession = struct {
             for (query.text, indexed) |term, *hits| {
                 const field = term.index_field orelse continue;
                 if (term.term.len == 0) continue;
-                hits.* = typesense.searchMessageIds(self.allocator, ident.username, ident.mailbox, term.term, field) catch null;
+                hits.* = searchhq.searchMessageIds(self.allocator, ident.username, ident.mailbox, term.term, field) catch null;
             }
             const current = maildir_index.searchEpoch(db, ident.username, ident.mailbox) catch null;
             if (current != epoch) {

@@ -1,6 +1,5 @@
 //! Reconcile one reserved mailbox's external search before draining its index work.
 const std = @import("std");
-const env = @import("../core/env.zig");
 const Database = @import("database.zig").Database;
 const local = @import("hosted_erasure_search.zig");
 const maildir = @import("hosted_erasure_maildir.zig");
@@ -98,21 +97,16 @@ pub fn requireVerified(a: Allocator, io: std.Io, tx: Database.Transaction, revie
     try row.bind(2, review.mailbox);
     try row.bind(3, review.request_id);
     const recent = try row.step();
-    const active = env.get("TYPESENSE_API_KEY") orelse "";
-    const has_config = active.len != 0 or env.get("TYPESENSE_HOST") != null or env.get("TYPESENSE_PORT") != null;
+    const has_config = typesense.Service.hasAnyConfig();
     if (!recent and !has_config) {
         try verifyWorkRemoved(tx, owner);
         return null;
     }
     if (!recent or row.columnIsNull(2)) return error.ErasureTypesensePending;
-    if (active.len == 0) return error.ErasureTypesenseUnavailable;
-    const endpoint: Endpoint = .{
-        .host = env.get("TYPESENSE_HOST") orelse "127.0.0.1",
-        .port = std.fmt.parseInt(u16, env.get("TYPESENSE_PORT") orelse "8108", 10) catch return error.ErasureTypesenseEndpointMismatch,
-    };
-    const origin = try std.fmt.allocPrint(a, "{s}:{d}", .{ endpoint.host, endpoint.port });
+    const endpoint = (try typesense.Service.configuredEndpoint(a)) orelse return error.ErasureTypesenseUnavailable;
+    const origin = try endpoint.formatOrigin(a);
     if (!std.mem.eql(u8, origin, row.columnText(0))) return error.ErasureTypesenseEndpointMismatch;
-    const service = try typesense.Service.reviewed(endpoint);
+    const service = try typesense.Service.reviewed(a, endpoint);
     try typesense.validateMailbox(review.mailbox);
     const recorded = try std.json.parseFromSliceLeaky(CollectionReceipt, a, row.columnText(1), .{});
     var client: std.http.Client = .{ .allocator = a, .io = io };
@@ -134,8 +128,8 @@ pub fn erase(a: Allocator, io: std.Io, db: *Database, review: review_store.Revie
     try review.validate();
     if (start_id < 1) return error.InvalidErasureStartAuditId;
     try typesense.validateMailbox(review.mailbox);
-    const service = try typesense.Service.reviewed(endpoint);
-    const origin = try std.fmt.allocPrint(a, "{s}:{d}", .{ endpoint.host, endpoint.port });
+    const service = try typesense.Service.reviewed(a, endpoint);
+    const origin = try endpoint.formatOrigin(a);
     var root = try maildir.openLockedRoot(a, io, mail_root);
     defer root.close(io);
 

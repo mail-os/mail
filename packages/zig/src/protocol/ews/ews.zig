@@ -1766,7 +1766,7 @@ fn createContactItem(ctx: *Context, el: []const u8) !Response {
 }
 
 /// Delete a Maildir message file (hard delete) under the mailbox lock and
-/// reconcile the Typesense index + message_refs table. Returns true on success.
+/// reconcile the SearchHQ / zig-search index + message_refs table. Returns true on success.
 fn deleteMailFile(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, basename: []const u8) bool {
     maildir_path.validate(basename) catch return false;
     ctx.db.lockMailboxes();

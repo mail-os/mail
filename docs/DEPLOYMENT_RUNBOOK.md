@@ -696,18 +696,24 @@ disposable installation. The fixture searches genuine SMTP-delivered mail
 in both accounts, forces rollback on a stale full-text index and an audit
 failure, then checks the peer's search and retry receipt after removal.
 
-### Reconcile active Typesense documents
+### Reconcile active SearchHQ / `zig-search` (or legacy Typesense) documents
 
-When the mailbox was indexed in Typesense, confirm the approved case identifies
-the live Typesense service and each separately operated copy. Keep every Mail
-writer connected to that service stopped. Run from the same working directory
-and SQLite database used by the earlier steps. Use the service's Typesense
-host and port and an operator credential with collection metadata, document
-export, and document deletion access. Supply the reviewed host and port from
-the private case to compare against the command environment.
+When the mailbox was indexed in SearchHQ (`https://pool.searchhq.org`), a
+self-hosted `zig-search` node, or a legacy Typesense instance, confirm the
+approved case identifies the live search service and each separately operated
+copy. Keep every Mail writer connected to that service stopped. Run from the
+same working directory and SQLite database used by the earlier steps. Supply
+the reviewed URL (for SearchHQ / `zig-search`) or host and port (for legacy
+Typesense) from the private case to compare against the command environment.
 
 ```bash
 umask 077
+# Hosted SearchHQ (or self-hosted zig-search URL):
+/opt/mail/mail-server user:local hosted-erasure-searchhq \
+  /private/exit-case-19/review.json 816 https://pool.searchhq.org \
+  > /private/exit-case-19/search-receipt.json
+
+# Legacy host/port form (self-hosted zig-search or Typesense):
 /opt/mail/mail-server user:local hosted-erasure-typesense \
   /private/exit-case-19/review.json 816 127.0.0.1 8108 \
   > /private/exit-case-19/typesense-receipt.json

@@ -208,7 +208,7 @@ def verify_subject_reindex(index, fixture, directory):
         try:
             command = [str(fixture.binary), "search", "reindex", "--queue"]
             result = subprocess.run(command, cwd=directory, env=fixture.env, capture_output=True, timeout=15, check=True)
-            assert b"Queued Typesense reindex for 2 mailboxes" in result.stderr, result
+            assert b"Queued search reindex for 2 mailboxes" in result.stderr, result
             wait_for(lambda: any(method == "POST" for method, _ in index.writes), "the worker did not attempt the rebuild")
             index.coverage_requests.clear()
             assert search(client, query) == uids

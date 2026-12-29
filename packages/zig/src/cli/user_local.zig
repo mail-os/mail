@@ -318,6 +318,13 @@ fn hostedErasureSearchAction(ctx: *cli.BaseCommand.ParseContext) !void {
     try hostedErasureApproval(ctx, .{ .search = audit_id });
 }
 
+fn hostedErasureSearchHQAction(ctx: *cli.BaseCommand.ParseContext) !void {
+    const audit = ctx.getArgument(1) orelse return error.MissingArgument;
+    const audit_id = std.fmt.parseInt(i64, audit, 10) catch return error.InvalidErasureStartAuditId;
+    const url = ctx.getArgument(2) orelse return error.MissingArgument;
+    try hostedErasureApproval(ctx, .{ .typesense = .{ .start_id = audit_id, .endpoint = .{ .url = url } } });
+}
+
 fn hostedErasureTypesenseAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const audit = ctx.getArgument(1) orelse return error.MissingArgument;
     const audit_id = std.fmt.parseInt(i64, audit, 10) catch return error.InvalidErasureStartAuditId;
@@ -706,7 +713,14 @@ pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
     _ = erasure_search_cmd.setAction(hostedErasureSearchAction);
     _ = try cmd.addCommand(erasure_search_cmd);
 
-    const erasure_typesense_cmd = try cli.BaseCommand.init(allocator, "hosted-erasure-typesense", "Erase verified Typesense documents after local search removal");
+    const erasure_searchhq_cmd = try cli.BaseCommand.init(allocator, "hosted-erasure-searchhq", "Erase verified SearchHQ or self-hosted zig-search documents after local search removal");
+    _ = try erasure_searchhq_cmd.addArgument(cli.Argument.init("review", "Private erasure review JSON file", .string).withRequired(true));
+    _ = try erasure_searchhq_cmd.addArgument(cli.Argument.init("start-audit-id", "Audit ID of the reserved erasure", .string).withRequired(true));
+    _ = try erasure_searchhq_cmd.addArgument(cli.Argument.init("url", "Reviewed SearchHQ or zig-search base URL (e.g. https://pool.searchhq.org)", .string).withRequired(true));
+    _ = erasure_searchhq_cmd.setAction(hostedErasureSearchHQAction);
+    _ = try cmd.addCommand(erasure_searchhq_cmd);
+
+    const erasure_typesense_cmd = try cli.BaseCommand.init(allocator, "hosted-erasure-typesense", "Erase verified external search documents by host and port (legacy alias)");
     _ = try erasure_typesense_cmd.addArgument(cli.Argument.init("review", "Private erasure review JSON file", .string).withRequired(true));
     _ = try erasure_typesense_cmd.addArgument(cli.Argument.init("start-audit-id", "Audit ID of the reserved erasure", .string).withRequired(true));
     _ = try erasure_typesense_cmd.addArgument(cli.Argument.init("host", "Reviewed Typesense host", .string).withRequired(true));
