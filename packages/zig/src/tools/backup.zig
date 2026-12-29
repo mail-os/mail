@@ -123,20 +123,58 @@ pub const BackupManager = struct {
         self.maildir_path = path;
     }
 
+    fn isSafeBackupName(name: []const u8) bool {
+        if (name.len == 0 or name.len > 128) return false;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+        for (name) |c| {
+            if (c < 0x20 or c == 0x7f or c == '/' or c == '\\') return false;
+        }
+        return true;
+    }
+
+    fn isSafeRelativeEntryPath(path: []const u8) bool {
+        if (path.len == 0 or path[0] == '/' or path[0] == '\\') return false;
+        var it = std.mem.splitAny(u8, path, "/\\");
+        while (it.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        }
+        return true;
+    }
+
+    fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
+    }
+
     /// Create a backup
     pub fn createBackup(self: *Self, backup_type: BackupType, name: ?[]const u8) ![]const u8 {
         const timestamp = time_compat.timestamp();
 
         // Generate backup name
         var backup_name_buf: [128]u8 = undefined;
-        const backup_name = if (name) |n|
-            n
-        else blk: {
-            const len = std.fmt.bufPrint(&backup_name_buf, "backup_{d}_{s}", .{
+        const backup_name = if (name) |n| blk: {
+            if (!isSafeBackupName(n)) return BackupError.InvalidBackup;
+            break :blk n;
+        } else blk: {
+            const formatted = std.fmt.bufPrint(&backup_name_buf, "backup_{d}_{s}", .{
                 timestamp,
                 backup_type.toString(),
             }) catch return BackupError.BackupFailed;
-            break :blk backup_name_buf[0..len];
+            break :blk formatted;
         };
 
         // Create backup directory
@@ -376,9 +414,13 @@ pub const BackupManager = struct {
 
         for (files.items, 0..) |entry, i| {
             try writer.print("    {{\n", .{});
-            try writer.print("      \"path\": \"{s}\",\n", .{entry.path});
+            try writer.writeAll("      \"path\": \"");
+            try writeJsonEscaped(writer, entry.path);
+            try writer.writeAll("\",\n");
             try writer.print("      \"size\": {d},\n", .{entry.size});
-            try writer.print("      \"checksum\": \"{s}\",\n", .{entry.checksum});
+            try writer.writeAll("      \"checksum\": \"");
+            try writeJsonEscaped(writer, entry.checksum);
+            try writer.writeAll("\",\n");
             try writer.print("      \"modified_at\": {d}\n", .{entry.modified_at});
             if (i < files.items.len - 1) {
                 try writer.print("    }},\n", .{});
@@ -447,26 +489,51 @@ pub const BackupManager = struct {
 
         _ = file.readAll(content) catch return error.InvalidBackup;
 
-        // Parse JSON (simplified - extract key fields)
+        const ManifestJson = struct {
+            version: []const u8 = BACKUP_VERSION,
+            created_at: i64 = 0,
+            backup_type: []const u8 = "full",
+            server_version: []const u8 = version_info.version,
+            total_size: u64 = 0,
+            files: []const struct {
+                path: []const u8,
+                size: u64 = 0,
+                checksum: []const u8,
+                modified_at: i64 = 0,
+            } = &.{},
+        };
+
+        const parsed = std.json.parseFromSlice(ManifestJson, self.allocator, content, .{
+            .ignore_unknown_fields = true,
+        }) catch return error.InvalidBackup;
+        defer parsed.deinit();
+
+        const data = parsed.value;
         var manifest = BackupManifest{
-            .version = try self.allocator.dupe(u8, BACKUP_VERSION),
-            .created_at = 0,
-            .backup_type = .full,
-            .server_version = try self.allocator.dupe(u8, version_info.version),
+            .version = try self.allocator.dupe(u8, data.version),
+            .created_at = data.created_at,
+            .backup_type = BackupType.fromString(data.backup_type) orelse return error.InvalidBackup,
+            .server_version = try self.allocator.dupe(u8, data.server_version),
             .hostname = try self.allocator.dupe(u8, "localhost"),
             .checksum = try self.allocator.dupe(u8, ""),
             .files = std.ArrayList(BackupManifest.FileEntry).init(self.allocator),
-            .total_size = 0,
+            .total_size = data.total_size,
             .compressed = false,
         };
+        errdefer manifest.deinit(self.allocator);
 
-        // Extract backup_type from JSON
-        if (std.mem.indexOf(u8, content, "\"backup_type\":")) |pos| {
-            const start = pos + 16; // Skip past "backup_type": "
-            if (std.mem.indexOfPos(u8, content, start, "\"")) |end| {
-                const type_str = content[start..end];
-                manifest.backup_type = BackupType.fromString(type_str) orelse .full;
-            }
+        for (data.files) |f| {
+            if (!isSafeRelativeEntryPath(f.path)) return error.InvalidBackup;
+            const path_copy = try self.allocator.dupe(u8, f.path);
+            errdefer self.allocator.free(path_copy);
+            const checksum_copy = try self.allocator.dupe(u8, f.checksum);
+            errdefer self.allocator.free(checksum_copy);
+            try manifest.files.append(.{
+                .path = path_copy,
+                .size = f.size,
+                .checksum = checksum_copy,
+                .modified_at = f.modified_at,
+            });
         }
 
         return manifest;
@@ -480,8 +547,13 @@ pub const BackupManager = struct {
             m.deinit(self.allocator);
         }
 
+        if (manifest.files.items.len == 0) {
+            return error.InvalidBackup;
+        }
+
         // Verify each file's checksum
         for (manifest.files.items) |entry| {
+            if (!isSafeRelativeEntryPath(entry.path)) return error.InvalidBackup;
             const file_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{
                 backup_path,
                 entry.path,

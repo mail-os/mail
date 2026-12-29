@@ -157,9 +157,11 @@ pub const FeatureExtractor = struct {
         var word_start: ?usize = null;
         var i: usize = 0;
 
-        while (i < text.len) : (i += 1) {
-            const c = text[i];
-            const is_alpha = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+        while (i <= text.len) : (i += 1) {
+            const is_alpha = if (i < text.len) blk: {
+                const c = text[i];
+                break :blk (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+            } else false;
 
             if (is_alpha) {
                 if (word_start == null) {
@@ -169,14 +171,16 @@ pub const FeatureExtractor = struct {
                 if (word_start) |start| {
                     const word = text[start..i];
                     if (word.len >= 3 and word.len <= 20) {
-                        // Convert to lowercase and check stop words
+                        // Use stack buffer only for stop-word check; store the
+                        // slice borrowed from `text` to avoid returning a dangling
+                        // pointer to `lower_buf`.
                         var lower_buf: [20]u8 = undefined;
                         const lower = self.toLower(word, &lower_buf);
 
                         if (!self.stop_words.contains(lower)) {
                             try features.append(.{
                                 .feature_type = .word,
-                                .name = lower,
+                                .name = word,
                                 .value = 1.0,
                             });
                         }
@@ -426,10 +430,19 @@ pub const NaiveBayesClassifier = struct {
 
         for (features) |feature| {
             if (feature.feature_type == .word) {
-                if (word_counts.getPtr(feature.name)) |count| {
+                var lower_buf: [64]u8 = undefined;
+                const key = blk: {
+                    if (feature.name.len <= lower_buf.len) {
+                        for (feature.name, 0..) |c, idx| lower_buf[idx] = std.ascii.toLower(c);
+                        break :blk lower_buf[0..feature.name.len];
+                    }
+                    break :blk feature.name;
+                };
+                if (word_counts.getPtr(key)) |count| {
                     count.* += 1;
                 } else {
-                    const owned_name = try self.allocator.dupe(u8, feature.name);
+                    const owned_name = try self.allocator.dupe(u8, key);
+                    errdefer self.allocator.free(owned_name);
                     try word_counts.put(owned_name, 1);
                     self.vocabulary_size += 1;
                 }
@@ -457,22 +470,32 @@ pub const NaiveBayesClassifier = struct {
             };
         }
 
-        // Prior probabilities
-        const p_spam = @as(f64, @floatFromInt(self.spam_messages)) / @as(f64, @floatFromInt(total_messages));
-        const p_ham = @as(f64, @floatFromInt(self.ham_messages)) / @as(f64, @floatFromInt(total_messages));
+        // Laplace-smoothed prior probabilities so a zero-count class never produces NaN
+        const p_spam = (@as(f64, @floatFromInt(self.spam_messages)) + 1.0) /
+            (@as(f64, @floatFromInt(total_messages)) + 2.0);
+        const p_ham = (@as(f64, @floatFromInt(self.ham_messages)) + 1.0) /
+            (@as(f64, @floatFromInt(total_messages)) + 2.0);
 
         // Log probabilities to avoid underflow
         var log_p_spam = @log(p_spam);
         var log_p_ham = @log(p_ham);
 
-        const vocab_size_f: f64 = @floatFromInt(self.vocabulary_size);
-        const alpha = self.config.smoothing_alpha;
+        const vocab_size_f: f64 = @max(@as(f64, @floatFromInt(self.vocabulary_size)), 1.0);
+        const alpha = @max(self.config.smoothing_alpha, 1e-9);
 
         for (features) |feature| {
             if (feature.feature_type == .word) {
+                var lower_buf: [64]u8 = undefined;
+                const key = blk: {
+                    if (feature.name.len <= lower_buf.len) {
+                        for (feature.name, 0..) |c, idx| lower_buf[idx] = std.ascii.toLower(c);
+                        break :blk lower_buf[0..feature.name.len];
+                    }
+                    break :blk feature.name;
+                };
                 // Laplace smoothing
-                const spam_count = self.spam_word_counts.get(feature.name) orelse 0;
-                const ham_count = self.ham_word_counts.get(feature.name) orelse 0;
+                const spam_count = self.spam_word_counts.get(key) orelse 0;
+                const ham_count = self.ham_word_counts.get(key) orelse 0;
 
                 const p_word_spam = (@as(f64, @floatFromInt(spam_count)) + alpha) /
                     (@as(f64, @floatFromInt(self.spam_total_words)) + alpha * vocab_size_f);
@@ -547,10 +570,12 @@ pub const NaiveBayesClassifier = struct {
 
         // Read and verify header
         var magic: [8]u8 = undefined;
-        _ = try reader.readAll(&magic);
-        if (!std.mem.eql(u8, &magic, "MLSPAM01")) {
+        if (try reader.readAll(&magic) != magic.len or !std.mem.eql(u8, &magic, "MLSPAM01")) {
             return error.InvalidModelFormat;
         }
+
+        const max_words: u64 = 1_000_000;
+        const max_word_len: u32 = 256;
 
         self.version = try reader.readInt(u32, .little);
         self.trained_at = try reader.readInt(i64, .little);
@@ -560,24 +585,36 @@ pub const NaiveBayesClassifier = struct {
 
         // Read spam word counts
         const spam_count = try reader.readInt(u64, .little);
+        if (spam_count > max_words) return error.InvalidModelFormat;
         var i: u64 = 0;
         while (i < spam_count) : (i += 1) {
             const word_len = try reader.readInt(u32, .little);
+            if (word_len == 0 or word_len > max_word_len) return error.InvalidModelFormat;
             const word = try self.allocator.alloc(u8, word_len);
-            _ = try reader.readAll(word);
+            errdefer self.allocator.free(word);
+            if (try reader.readAll(word) != word_len) return error.InvalidModelFormat;
             const count = try reader.readInt(u64, .little);
+            if (self.spam_word_counts.fetchRemove(word)) |old| {
+                self.allocator.free(old.key);
+            }
             try self.spam_word_counts.put(word, count);
             self.spam_total_words += count;
         }
 
         // Read ham word counts
         const ham_count = try reader.readInt(u64, .little);
+        if (ham_count > max_words) return error.InvalidModelFormat;
         i = 0;
         while (i < ham_count) : (i += 1) {
             const word_len = try reader.readInt(u32, .little);
+            if (word_len == 0 or word_len > max_word_len) return error.InvalidModelFormat;
             const word = try self.allocator.alloc(u8, word_len);
-            _ = try reader.readAll(word);
+            errdefer self.allocator.free(word);
+            if (try reader.readAll(word) != word_len) return error.InvalidModelFormat;
             const count = try reader.readInt(u64, .little);
+            if (self.ham_word_counts.fetchRemove(word)) |old| {
+                self.allocator.free(old.key);
+            }
             try self.ham_word_counts.put(word, count);
             self.ham_total_words += count;
         }
@@ -1065,10 +1102,15 @@ pub const TrainingDataset = struct {
     /// Split dataset into training and validation sets
     pub fn split(self: *TrainingDataset, train_ratio: f64) !struct { train: []LabeledSample, validation: []LabeledSample } {
         const total = self.samples.items.len;
-        const train_count = @as(usize, @intFromFloat(@as(f64, @floatFromInt(total)) * train_ratio));
+        if (total == 0) {
+            return .{ .train = &.{}, .validation = &.{} };
+        }
+        const ratio = std.math.clamp(train_ratio, 0.0, 1.0);
+        const train_count = @as(usize, @intFromFloat(@as(f64, @floatFromInt(total)) * ratio));
 
         // Shuffle first (simple Fisher-Yates)
-        var prng = std.Random.DefaultPrng.init(@intCast(std.time.timestamp()));
+        const seed: u64 = @bitCast(std.time.timestamp());
+        var prng = std.Random.DefaultPrng.init(seed);
         var random = prng.random();
 
         var i: usize = total - 1;
@@ -1123,6 +1165,9 @@ pub const CrossValidator = struct {
     /// Perform k-fold cross-validation
     pub fn validate(self: *CrossValidator, dataset: *TrainingDataset) !CrossValidationResult {
         const samples = dataset.samples.items;
+        if (self.k_folds == 0 or samples.len < self.k_folds) {
+            return error.InvalidFoldCount;
+        }
         const fold_size = samples.len / self.k_folds;
 
         var fold_results = std.ArrayList(FoldResult).init(self.allocator);

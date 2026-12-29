@@ -494,7 +494,10 @@ pub const MboxImporter = struct {
 
                     const out_file = fs.cwd().createFile(msg_filename, .{}) catch |err| {
                         std.log.warn("Could not create message file: {}", .{err});
+                        self.allocator.free(msg_filename);
+                        message_buf.clearRetainingCapacity();
                         stats.messages_failed += 1;
+                        in_message = true;
                         continue;
                     };
                     defer out_file.close();
@@ -644,7 +647,8 @@ pub const MigrationManager = struct {
 
         // Import mail from mail directory
         var maildir = MaildirImporter.init(self.allocator);
-        _ = try maildir.importMaildir(self.config.source_mail_path, &self.stats);
+        const imported = try maildir.importMaildir(self.config.source_mail_path, &self.stats);
+        self.freeImportedMessages(imported);
     }
 
     fn migrateDovecot(self: *MigrationManager) !void {
@@ -667,7 +671,8 @@ pub const MigrationManager = struct {
 
         // Import maildir
         var maildir = MaildirImporter.init(self.allocator);
-        _ = try maildir.importMaildir(mail_location, &self.stats);
+        const imported = try maildir.importMaildir(mail_location, &self.stats);
+        self.freeImportedMessages(imported);
     }
 
     fn migrateSendmail(self: *MigrationManager) !void {
@@ -679,17 +684,32 @@ pub const MigrationManager = struct {
 
         // Import mail
         var maildir = MaildirImporter.init(self.allocator);
-        _ = try maildir.importMaildir(self.config.source_mail_path, &self.stats);
+        const imported = try maildir.importMaildir(self.config.source_mail_path, &self.stats);
+        self.freeImportedMessages(imported);
     }
 
     fn migrateMaildir(self: *MigrationManager) !void {
         var maildir = MaildirImporter.init(self.allocator);
-        _ = try maildir.importMaildir(self.config.source_mail_path, &self.stats);
+        const imported = try maildir.importMaildir(self.config.source_mail_path, &self.stats);
+        self.freeImportedMessages(imported);
     }
 
     fn migrateMbox(self: *MigrationManager) !void {
+        if (self.config.dry_run) {
+            std.log.info("DRY RUN - skipping mbox write to {s}", .{self.config.target_path});
+            return;
+        }
         var mbox = MboxImporter.init(self.allocator);
-        _ = try mbox.importMbox(self.config.source_mail_path, self.config.target_path, &self.stats);
+        const imported = try mbox.importMbox(self.config.source_mail_path, self.config.target_path, &self.stats);
+        self.freeImportedMessages(imported);
+    }
+
+    fn freeImportedMessages(self: *MigrationManager, imported: []MigratedMessage) void {
+        for (imported) |*msg| {
+            var m = msg.*;
+            m.deinit(self.allocator);
+        }
+        self.allocator.free(imported);
     }
 
     fn printSummary(self: *MigrationManager) void {

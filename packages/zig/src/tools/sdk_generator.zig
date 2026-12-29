@@ -740,6 +740,7 @@ pub const python_sdk =
     \\from typing import Optional, List, Dict, Any
     \\from dataclasses import dataclass
     \\from datetime import datetime
+    \\from urllib.parse import quote
     \\import requests
     \\
     \\
@@ -908,7 +909,7 @@ pub const python_sdk =
     \\        return User(**data)
     \\
     \\    def get_user(self, user_id: str) -> User:
-    \\        data = self._request('GET', f'/users/{user_id}')
+    \\        data = self._request('GET', f'/users/{quote(str(user_id), safe="")}')
     \\        return User(**data)
     \\
     \\    def update_user(
@@ -925,11 +926,11 @@ pub const python_sdk =
     \\            payload['status'] = status
     \\        if storage_quota is not None:
     \\            payload['storage_quota'] = storage_quota
-    \\        data = self._request('PUT', f'/users/{user_id}', json=payload)
+    \\        data = self._request('PUT', f'/users/{quote(str(user_id), safe="")}', json=payload)
     \\        return User(**data)
     \\
     \\    def delete_user(self, user_id: str) -> None:
-    \\        self._request('DELETE', f'/users/{user_id}')
+    \\        self._request('DELETE', f'/users/{quote(str(user_id), safe="")}')
     \\
     \\    # Queue endpoints
     \\    def list_queue(
@@ -941,14 +942,22 @@ pub const python_sdk =
     \\        if status:
     \\            params['status'] = status
     \\        data = self._request('GET', '/queue', params=params)
-    \\        data['items'] = [QueueItem(**i) for i in data.get('items', [])]
+    \\        items = []
+    \\        for i in data.get('items', []):
+    \\            mapped = dict(i)
+    \\            if 'from' in mapped and 'from_addr' not in mapped:
+    \\                mapped['from_addr'] = mapped.pop('from')
+    \\            if 'to' in mapped and 'to_addr' not in mapped:
+    \\                mapped['to_addr'] = mapped.pop('to')
+    \\            items.append(QueueItem(**mapped))
+    \\        data['items'] = items
     \\        return QueueList(**data)
     \\
     \\    def flush_queue(self) -> None:
     \\        self._request('POST', '/queue/flush')
     \\
     \\    def delete_queue_item(self, item_id: str) -> None:
-    \\        self._request('DELETE', f'/queue/{item_id}')
+    \\        self._request('DELETE', f'/queue/{quote(str(item_id), safe="")}')
     \\
     \\    # Statistics endpoints
     \\    def get_stats(self, period: str = 'day') -> Statistics:
@@ -999,7 +1008,15 @@ pub const python_sdk =
     \\        if date_to:
     \\            payload['date_to'] = date_to
     \\        data = self._request('POST', '/archive/search', json=payload)
-    \\        data['results'] = [ArchivedMessage(**m) for m in data.get('results', [])]
+    \\        results = []
+    \\        for m in data.get('results', []):
+    \\            mapped = dict(m)
+    \\            if 'from' in mapped and 'from_addr' not in mapped:
+    \\                mapped['from_addr'] = mapped.pop('from')
+    \\            if 'to' in mapped and 'to_addrs' not in mapped:
+    \\                mapped['to_addrs'] = mapped.pop('to')
+    \\            results.append(ArchivedMessage(**mapped))
+    \\        data['results'] = results
     \\        return ArchiveSearchResults(**data)
     \\
     \\
@@ -1458,6 +1475,39 @@ pub const rust_sdk =
     \\        Ok(resp.json().await?)
     \\    }
     \\
+    \\    async fn request_empty(
+    \\        &self,
+    \\        method: reqwest::Method,
+    \\        path: &str,
+    \\        body: Option<impl Serialize>,
+    \\    ) -> Result<(), ApiError> {
+    \\        let url = format!("{}{}", self.base_url, path);
+    \\        let mut req = self.client.request(method, &url);
+    \\
+    \\        if let Some(key) = &self.api_key {
+    \\            req = req.header("X-API-Key", key);
+    \\        }
+    \\        if let Some(token) = &self.csrf_token {
+    \\            req = req.header("X-CSRF-Token", token);
+    \\        }
+    \\        if let Some(b) = body {
+    \\            req = req.json(&b);
+    \\        }
+    \\
+    \\        let resp = req.send().await?;
+    \\        let status = resp.status();
+    \\
+    \\        if !status.is_success() {
+    \\            let msg = resp.text().await.unwrap_or_default();
+    \\            return Err(ApiError::Api {
+    \\                status: status.as_u16(),
+    \\                message: msg,
+    \\            });
+    \\        }
+    \\
+    \\        Ok(())
+    \\    }
+    \\
     \\    pub async fn get_health(&self) -> Result<HealthStatus, ApiError> {
     \\        self.request(reqwest::Method::GET, "/health", None::<()>).await
     \\    }
@@ -1483,7 +1533,7 @@ pub const rust_sdk =
     \\
     \\    pub async fn delete_user(&self, id: &str) -> Result<(), ApiError> {
     \\        let path = format!("/users/{}", id);
-    \\        self.request(reqwest::Method::DELETE, &path, None::<()>).await
+    \\        self.request_empty(reqwest::Method::DELETE, &path, None::<()>).await
     \\    }
     \\
     \\    pub async fn get_queue(&self, limit: i32) -> Result<QueueList, ApiError> {
@@ -1492,7 +1542,7 @@ pub const rust_sdk =
     \\    }
     \\
     \\    pub async fn flush_queue(&self) -> Result<(), ApiError> {
-    \\        self.request(reqwest::Method::POST, "/queue/flush", None::<()>).await
+    \\        self.request_empty(reqwest::Method::POST, "/queue/flush", None::<()>).await
     \\    }
     \\
     \\    pub async fn get_stats(&self, period: &str) -> Result<Statistics, ApiError> {
