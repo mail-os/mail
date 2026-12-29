@@ -403,6 +403,32 @@ pub fn countEmlFiles(dir_path: []const u8) usize {
     return count;
 }
 
+/// Order-independent signature of `.eml` filenames (including `:2,FLAGS`
+/// suffixes) in a directory, without heap allocations or sorting. Changes
+/// whenever any file is added, removed, or renamed for a flag change.
+pub fn dirEmlSignature(dir_path: []const u8) u64 {
+    const path_z = toZ(dir_path) orelse return 0;
+    defer freeZ(path_z, dir_path.len);
+
+    const dir = std.c.opendir(path_z) orelse return 0;
+    defer _ = std.c.closedir(dir);
+
+    var acc: u64 = 0;
+    var count: u64 = 0;
+    var path_buf: [4097]u8 = undefined;
+    while (std.c.readdir(dir)) |entry| {
+        const name_ptr: [*:0]const u8 = @ptrCast(&entry.name);
+        const name = std.mem.sliceTo(name_ptr, 0);
+        if (isEmlFilename(name)) {
+            const full = std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ dir_path, name }, 0) catch continue;
+            if (isSymlink(full)) continue;
+            acc ^= std.hash.Wyhash.hash(0, name);
+            count += 1;
+        }
+    }
+    return acc ^ (count *% 0x9e3779b97f4a7c15);
+}
+
 /// Orders messages by filename timestamp, then by name. The caller owns the
 /// returned slice and each filename string.
 pub fn listEmlFiles(allocator: std.mem.Allocator, dir_path: []const u8) ![][]const u8 {

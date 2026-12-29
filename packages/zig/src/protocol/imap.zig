@@ -1261,8 +1261,9 @@ pub const ImapSession = struct {
     // Reverse index UID -> sequence number, rebuilt with mailbox_uids, so
     // UID FETCH/STORE on large mailboxes is O(1) per UID instead of O(n).
     uid_seq_map: std.AutoHashMapUnmanaged(i64, usize) = .empty,
-    // Cheap IDLE-poll signature: maildir entry count at the last poll.
-    idle_scan_count: ?usize = null,
+    // Cheap IDLE-poll signature: order-independent hash of maildir filenames
+    // (including flag suffixes) at the last poll.
+    idle_scan_sig: ?u64 = null,
     // inotify fd watching the selected mailbox's dirs during IDLE (Linux).
     // null = not set up yet, -1 = unavailable (non-Linux or setup failed,
     // fall back to timed polling).
@@ -1906,22 +1907,17 @@ pub const ImapSession = struct {
         }
     }
 
-    /// Count maildir entries across the same directories the mailbox loader
-    /// scans, without allocating, sorting, or touching the database.
-    fn currentMailboxEntryCount(self: *ImapSession) usize {
+    /// Order-independent signature of `.eml` filenames (including flag suffixes)
+    /// across the selected mailbox's directories, without allocating or touching
+    /// the database. Detects arrivals, expunges, simultaneous add+delete, and
+    /// flag renames.
+    fn currentMailboxSignature(self: *ImapSession) u64 {
         if (self.mailbox_is_virtual) {
-            const full_username = self.username orelse return 0;
-            const username = full_username;
-            if (self.mailbox_name) |mname| {
-                if (std.mem.eql(u8, mname, "Starred")) {
-                    return self.countFlaggedStats(username).messages;
-                }
-            }
-
+            const username = self.username orelse return 0;
             var root_buf: [512]u8 = undefined;
             const root = std.fmt.bufPrintSentinel(&root_buf, "mail/{s}", .{username}, 0) catch return 0;
 
-            var total: usize = 0;
+            var sig: u64 = 0;
             if (std.c.opendir(root.ptr)) |dir| {
                 defer _ = std.c.closedir(dir);
                 var folder_buf: [1024]u8 = undefined;
@@ -1930,27 +1926,25 @@ pub const ImapSession = struct {
                     const folder = std.mem.sliceTo(name_ptr, 0);
                     if (!shouldIncludeInAggregate(folder, false)) continue;
                     const folder_path = std.fmt.bufPrint(&folder_buf, "{s}/{s}", .{ root, folder }) catch continue;
-                    total += fs_compat.countEmlFiles(folder_path);
+                    sig ^= std.hash.Wyhash.hash(fs_compat.dirEmlSignature(folder_path), folder);
                 }
             }
-            return total;
+            return sig;
         }
 
         if (self.mailbox_name) |mname| {
             if (std.ascii.eqlIgnoreCase(mname, "INBOX")) {
-                const full_username = self.username orelse return 0;
-                const username = full_username;
+                const username = self.username orelse return 0;
                 var new_buf: [512]u8 = undefined;
                 var cur_buf: [512]u8 = undefined;
                 const new_dir = std.fmt.bufPrint(&new_buf, "mail/{s}/new", .{username}) catch return 0;
                 const cur_dir = std.fmt.bufPrint(&cur_buf, "mail/{s}/cur", .{username}) catch return 0;
-                const total = fs_compat.countEmlFiles(new_dir) + fs_compat.countEmlFiles(cur_dir);
-                return total;
+                return fs_compat.dirEmlSignature(new_dir) ^ std.math.rotl(u64, fs_compat.dirEmlSignature(cur_dir), 17);
             }
         }
 
         const dir = self.mailbox_dir orelse return 0;
-        return fs_compat.countEmlFiles(dir);
+        return fs_compat.dirEmlSignature(dir);
     }
 
     /// Set up inotify watches over the selected mailbox's directories so
@@ -2074,27 +2068,27 @@ pub const ImapSession = struct {
         const n = std.c.poll(&fds, 2, timeout);
         if (n <= 0) {
             // Timeout/EINTR: safety-net rescan in case an event was missed
-            if (self.state == .selected) self.idlePollRescan();
+            if (self.state == .selected) self.idlePollRescan(false);
             return false;
         }
         if (fds[1].revents != 0) {
             drainIdleWatch(wfd);
-            if (self.state == .selected) self.idlePollRescan();
+            if (self.state == .selected) self.idlePollRescan(true);
         }
         return fds[0].revents != 0;
     }
 
-    /// Cheap IDLE poll: run the full rescan (directory listing + sort + UID
-    /// sync) only when the maildir entry count actually changed. The full
-    /// rescan also only reports on count changes, so this is equivalent —
-    /// minus the per-poll allocations and database traffic.
-    fn idlePollRescan(self: *ImapSession) void {
+    /// Cheap IDLE poll: run the full diff rescan only when the maildir filename
+    /// signature changed (or when inotify explicitly signaled a change).
+    fn idlePollRescan(self: *ImapSession, force: bool) void {
         if (!(self.checkClientPassword() catch false)) return;
-        const count = self.currentMailboxEntryCount();
-        if (self.idle_scan_count) |last| {
-            if (count == last) return;
+        const sig = self.currentMailboxSignature();
+        if (!force) {
+            if (self.idle_scan_sig) |last| {
+                if (sig == last) return;
+            }
         }
-        self.idle_scan_count = count;
+        self.idle_scan_sig = sig;
         _ = self.rescanMailbox() catch {};
     }
 
@@ -2138,86 +2132,92 @@ pub const ImapSession = struct {
         return true;
     }
 
-    /// Re-scan the current mailbox for new messages.
-    /// If the message count changed, sends untagged EXISTS/RECENT responses
-    /// so the client knows to fetch new messages. Returns true if new mail found.
-    fn rescanMailbox(self: *ImapSession) !bool {
-        return self.rescanMailboxMode(true);
-    }
-
-    fn rescanMailboxForce(self: *ImapSession) !bool {
-        return self.rescanMailboxMode(false);
-    }
-
-    fn rescanMailboxMode(self: *ImapSession, only_if_count_changed: bool) !bool {
-        const old_count: usize = if (self.mailbox_files) |f| f.len else 0;
-
-        if (self.mailbox_is_virtual) {
-            const full_username = self.username orelse return false;
-            const username = full_username;
-
+    /// Reload the selected mailbox's cached file/UID lists without emitting
+    /// untagged updates (used after EXPUNGE/MOVE which already sent theirs).
+    fn reloadSelectedSilent(self: *ImapSession) !void {
+        if (self.mailbox_is_virtual or (self.mailbox_name != null and std.ascii.eqlIgnoreCase(self.mailbox_name.?, "INBOX"))) {
+            const username = self.username orelse return;
             try self.reloadGroupedMessages(username);
-
-            const new_count: usize = if (self.mailbox_files) |f| f.len else 0;
-            if (new_count != old_count) {
-                const exists_msg = try std.fmt.allocPrint(self.allocator, "{d} EXISTS", .{new_count});
-                defer self.allocator.free(exists_msg);
-                try self.sendUntagged(exists_msg);
-
-                const recent_count = if (new_count > old_count) new_count - old_count else 0;
-                const recent_msg = try std.fmt.allocPrint(self.allocator, "{d} RECENT", .{recent_count});
-                defer self.allocator.free(recent_msg);
-                try self.sendUntagged(recent_msg);
-
-                std.log.info("IMAP virtual mailbox rescan: {d} -> {d} messages ({d} new)", .{ old_count, new_count, recent_count });
-                return true;
-            }
-            return false;
+        } else if (self.mailbox_dir) |dir| {
+            _ = self.reloadFolderMessages(dir, false) catch false;
         }
+        self.idle_scan_sig = self.currentMailboxSignature();
+    }
 
-        // INBOX is backed by new/ + cur/ with per-message source dirs; reload it
-        // through the same loader SELECT used so the mapping stays consistent.
-        if (self.mailbox_name) |mname| {
-            if (std.ascii.eqlIgnoreCase(mname, "INBOX")) {
-                const full_username = self.username orelse return false;
-                const username = full_username;
-                try self.reloadGroupedMessages(username);
-                const new_count: usize = if (self.mailbox_files) |f| f.len else 0;
-                if (new_count != old_count) {
-                    const exists_msg = try std.fmt.allocPrint(self.allocator, "{d} EXISTS", .{new_count});
-                    defer self.allocator.free(exists_msg);
-                    try self.sendUntagged(exists_msg);
-                    const recent_count = if (new_count > old_count) new_count - old_count else 0;
-                    const recent_msg = try std.fmt.allocPrint(self.allocator, "{d} RECENT", .{recent_count});
-                    defer self.allocator.free(recent_msg);
-                    try self.sendUntagged(recent_msg);
-                    std.log.info("IMAP INBOX rescan: {d} -> {d} messages ({d} new)", .{ old_count, new_count, recent_count });
-                    return true;
-                }
-                return false;
+    /// Re-scan the selected mailbox and push RFC 3501 untagged updates for
+    /// expunges (`* seq EXPUNGE`), new arrivals (`* N EXISTS`), and external
+    /// flag changes (`* seq FETCH (UID u FLAGS (...))`).
+    fn rescanMailbox(self: *ImapSession) !bool {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+
+        const old_count: usize = if (self.mailbox_files) |f| f.len else 0;
+        const old_uids = try a.alloc(i64, old_count);
+        const old_flags = try a.alloc(MaildirFlags, old_count);
+        var old_uid_to_flags = std.AutoHashMapUnmanaged(i64, MaildirFlags).empty;
+        try old_uid_to_flags.ensureTotalCapacity(a, @intCast(old_count));
+        if (self.mailbox_files) |files| {
+            for (files, 0..) |fname, i| {
+                const uid = self.getUidForSeq(i + 1);
+                const fl = MaildirFlags.fromFilename(fname);
+                old_uids[i] = uid;
+                old_flags[i] = fl;
+                old_uid_to_flags.putAssumeCapacity(uid, fl);
             }
         }
 
-        const dir = self.mailbox_dir orelse return false;
+        try self.reloadSelectedSilent();
 
-        if (self.reloadFolderMessages(dir, only_if_count_changed) catch false) {
-            const new_count = if (self.mailbox_files) |files| files.len else 0;
+        const new_files = self.mailbox_files orelse &[_][]const u8{};
+        const new_count = new_files.len;
+        var changed = false;
 
-            // Notify client of new message count
-            const exists_msg = try std.fmt.allocPrint(self.allocator, "{d} EXISTS", .{new_count});
-            defer self.allocator.free(exists_msg);
+        // 1. RFC 3501 §7.4.1: emit EXPUNGE in descending sequence order for any
+        //    previously known UID that is no longer in the mailbox.
+        var old_seq = old_count;
+        while (old_seq > 0) : (old_seq -= 1) {
+            const uid = old_uids[old_seq - 1];
+            if (self.getSeqForUid(uid) == null) {
+                const exp_msg = try std.fmt.allocPrint(a, "{d} EXPUNGE", .{old_seq});
+                try self.sendUntagged(exp_msg);
+                changed = true;
+            }
+        }
+
+        // 2. Emit EXISTS only when new messages arrived (never decrease EXISTS
+        //    without EXPUNGE). Keep RECENT consistent with SELECT (0 RECENT).
+        var arrived: usize = 0;
+        for (0..new_count) |i| {
+            const uid = self.getUidForSeq(i + 1);
+            if (!old_uid_to_flags.contains(uid)) arrived += 1;
+        }
+        if (arrived > 0) {
+            const exists_msg = try std.fmt.allocPrint(a, "{d} EXISTS", .{new_count});
             try self.sendUntagged(exists_msg);
-
-            const recent_count = if (new_count > old_count) new_count - old_count else 0;
-            const recent_msg = try std.fmt.allocPrint(self.allocator, "{d} RECENT", .{recent_count});
-            defer self.allocator.free(recent_msg);
-            try self.sendUntagged(recent_msg);
-
-            std.log.info("IMAP mailbox rescan: {d} -> {d} messages ({d} new)", .{ old_count, new_count, recent_count });
-            return true;
+            try self.sendUntagged("0 RECENT");
+            changed = true;
         }
 
-        return false;
+        // 3. Emit untagged FETCH (UID u FLAGS (...)) for surviving messages
+        //    whose flags changed on disk (e.g. read on another device/webmail).
+        for (new_files, 0..) |fname, i| {
+            const uid = self.getUidForSeq(i + 1);
+            const before = old_uid_to_flags.get(uid) orelse continue;
+            const after = MaildirFlags.fromFilename(fname);
+            if (!std.meta.eql(before, after)) {
+                var flag_buf: [256]u8 = undefined;
+                const flag_str = try self.formatMessageFlags(a, i, after, &flag_buf);
+                const fetch_msg = try std.fmt.allocPrint(a, "{d} FETCH (UID {d} FLAGS ({s}))", .{ i + 1, uid, flag_str });
+                try self.sendUntagged(fetch_msg);
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            std.log.debug("IMAP mailbox rescan: {d} -> {d} messages ({d} arrived)", .{ old_count, new_count, arrived });
+        }
+        return changed;
     }
 
     /// Clean up pending APPEND state
@@ -3166,6 +3166,7 @@ pub const ImapSession = struct {
 
         try self.sendFlagCapabilities(true);
 
+        self.idle_scan_sig = self.currentMailboxSignature();
         self.state = .selected;
         try self.sendResponse(tag, "OK", if (self.mailbox_read_only) "[READ-ONLY] EXAMINE completed" else "[READ-WRITE] SELECT completed");
     }
@@ -3800,8 +3801,8 @@ pub const ImapSession = struct {
             self.sendUntagged(fbs.getWritten()) catch continue;
         }
 
-        // Refresh mailbox unconditionally (a concurrent delivery could keep count unchanged)
-        _ = self.rescanMailboxForce() catch {};
+        // Refresh mailbox silently (EXPUNGE lines were already sent above)
+        self.reloadSelectedSilent() catch {};
 
         if (failed) return self.sendResponse(tag, "NO", "MOVE failed for some messages");
         try self.sendResponse(tag, "OK", "MOVE completed");
@@ -4162,8 +4163,8 @@ pub const ImapSession = struct {
             std.log.info("IMAP EXPUNGE: Deleted {s}", .{filename});
         }
 
-        // Refresh mailbox file list unconditionally after deletions
-        _ = self.rescanMailboxForce() catch {};
+        // Refresh mailbox silently after deletions (EXPUNGE lines already sent)
+        self.reloadSelectedSilent() catch {};
 
         try self.sendResponse(tag, "OK", completed);
     }
@@ -4877,7 +4878,7 @@ pub const ImapServer = struct {
             const bytes_read = connection.read(input[input_len..]) catch |err| {
                 if (session.idle_mode and (err == error.WouldBlock or err == error.ConnectionTimedOut)) {
                     if (session.state == .selected) {
-                        session.idlePollRescan();
+                        session.idlePollRescan(false);
                     }
                     continue;
                 }
@@ -5083,7 +5084,7 @@ pub const ImapServer = struct {
                     // During IDLE, timeout is expected — poll for new mail
                     if (session.idle_mode and (err == error.WouldBlock or err == error.ConnectionTimedOut)) {
                         if (session.state == .selected) {
-                            session.idlePollRescan();
+                            session.idlePollRescan(false);
                         }
                         continue;
                     }
@@ -6063,4 +6064,39 @@ test "legacyInternalDate ignores Resent-Date and never returns raw unvalidated t
 
     const broken = "Date: not \"a\" valid date\r\n\r\n";
     try std.testing.expectEqualStrings("01-Jan-2026 00:00:00 +0000", legacyInternalDate(broken, &buf));
+}
+
+test "NOOP rescan pushes external flag changes, EXPUNGEs, and simultaneous add+delete" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+
+    const dir = "mail/" ++ ImapTestHarness.user ++ "/new";
+    try h.writeFile(dir ++ "/1000.eml", test_message);
+    try h.writeFile(dir ++ "/2000.eml", test_message);
+    a.free(try h.run("s1 SELECT INBOX"));
+
+    // 1. Another client/webmail marks message 1 as Seen -> NOOP must push FETCH FLAGS.
+    try std.testing.expect(renameFile(dir ++ "/1000.eml", dir ++ "/1000.eml:2,S"));
+    const flag_resp = try h.run("n1 NOOP");
+    defer a.free(flag_resp);
+    try ImapTestHarness.expectContains(flag_resp, "* 1 FETCH (UID 1 FLAGS (\\Seen))");
+    try std.testing.expect(std.mem.indexOf(u8, flag_resp, "EXISTS") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flag_resp, "EXPUNGE") == null);
+
+    // 2. Another client expunges message 2 -> NOOP must push * 2 EXPUNGE (not smaller EXISTS).
+    try fs_compat.cwd().deleteFile(dir ++ "/2000.eml");
+    const exp_resp = try h.run("n2 NOOP");
+    defer a.free(exp_resp);
+    try ImapTestHarness.expectContains(exp_resp, "* 2 EXPUNGE");
+    try std.testing.expect(std.mem.indexOf(u8, exp_resp, "EXISTS") == null);
+
+    // 3. Simultaneous delete of message 1 + arrival of message 3 (count stays 1!) ->
+    //    NOOP must push both * 1 EXPUNGE and * 1 EXISTS.
+    try fs_compat.cwd().deleteFile(dir ++ "/1000.eml:2,S");
+    try h.writeFile(dir ++ "/3000.eml", test_message);
+    const swap_resp = try h.run("n3 NOOP");
+    defer a.free(swap_resp);
+    try ImapTestHarness.expectContains(swap_resp, "* 1 EXPUNGE");
+    try ImapTestHarness.expectContains(swap_resp, "* 1 EXISTS");
 }
