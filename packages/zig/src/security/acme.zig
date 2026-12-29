@@ -528,14 +528,33 @@ pub const ACMEConfig = struct {
         // Basic email validation
         if (std.mem.indexOf(u8, self.email, "@") == null) return ACMEError.InvalidContact;
 
-        // Validate each domain
+        // Validate each domain (prevent path traversal when domain is joined with cert_dir)
         for (self.domains) |domain| {
-            if (domain.len == 0 or domain.len > 253) return ACMEError.UnsupportedIdentifier;
+            if (!isSafeDomainName(domain)) return ACMEError.UnsupportedIdentifier;
             // Must not be a wildcard unless DNS-01 is the preferred challenge
             if (std.mem.startsWith(u8, domain, "*.") and self.preferred_challenge != .dns01) {
                 return ACMEError.UnsupportedIdentifier;
             }
         }
+    }
+
+    fn isSafeDomainName(domain: []const u8) bool {
+        if (domain.len == 0 or domain.len > 253) return false;
+        const host = if (std.mem.startsWith(u8, domain, "*.")) domain[2..] else domain;
+        if (host.len == 0) return false;
+        var label_len: usize = 0;
+        for (host, 0..) |c, idx| {
+            if (c == '.') {
+                if (label_len == 0 or host[idx - 1] == '-') return false;
+                label_len = 0;
+                continue;
+            }
+            if (!(std.ascii.isAlphanumeric(c) or c == '-')) return false;
+            if (label_len == 0 and c == '-') return false;
+            label_len += 1;
+        }
+        if (label_len == 0 or host[host.len - 1] == '-') return false;
+        return true;
     }
 };
 
@@ -581,10 +600,11 @@ const NonceManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        const new_nonce = try self.allocator.dupe(u8, nonce);
         if (self.current_nonce) |old| {
             self.allocator.free(old);
         }
-        self.current_nonce = try self.allocator.dupe(u8, nonce);
+        self.current_nonce = new_nonce;
     }
 
     /// Consume the current nonce (returns it and clears the stored value)
@@ -706,14 +726,27 @@ pub const ACMEClient = struct {
         // Construct placeholder directory from the base URL
         const base = extractBaseUrl(dir_url);
 
-        self.directory = ACMEDirectory{
+        var new_dir = ACMEDirectory{
             .new_nonce_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/new-nonce", .{base}),
-            .new_account_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/new-acct", .{base}),
-            .new_order_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/new-order", .{base}),
-            .revoke_cert_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/revoke-cert", .{base}),
-            .key_change_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/key-change", .{base}),
-            .terms_of_service_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/terms", .{base}),
+            .new_account_url = undefined,
+            .new_order_url = undefined,
+            .revoke_cert_url = undefined,
+            .key_change_url = undefined,
+            .terms_of_service_url = null,
         };
+        errdefer self.allocator.free(new_dir.new_nonce_url);
+        new_dir.new_account_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/new-acct", .{base});
+        errdefer self.allocator.free(new_dir.new_account_url);
+        new_dir.new_order_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/new-order", .{base});
+        errdefer self.allocator.free(new_dir.new_order_url);
+        new_dir.revoke_cert_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/revoke-cert", .{base});
+        errdefer self.allocator.free(new_dir.revoke_cert_url);
+        new_dir.key_change_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/key-change", .{base});
+        errdefer self.allocator.free(new_dir.key_change_url);
+        new_dir.terms_of_service_url = try std.fmt.allocPrint(self.allocator, "{s}/acme/terms", .{base});
+
+        if (self.directory) |*old_dir| old_dir.deinit(self.allocator);
+        self.directory = new_dir;
     }
 
     /// Create an ACME account with the CA.
@@ -739,15 +772,24 @@ pub const ACMEClient = struct {
         // Response: 201 Created with account URL in Location header
 
         const contact_entry = try std.fmt.allocPrint(self.allocator, "mailto:{s}", .{email});
+        errdefer self.allocator.free(contact_entry);
         var contacts = try self.allocator.alloc([]const u8, 1);
+        errdefer self.allocator.free(contacts);
         contacts[0] = contact_entry;
 
+        const account_url = try self.allocator.dupe(u8, "https://acme-v02.api.letsencrypt.org/acme/acct/stub-id");
+        errdefer self.allocator.free(account_url);
+        const status = try self.allocator.dupe(u8, "valid");
+        errdefer self.allocator.free(status);
+        const key_id = try self.allocator.dupe(u8, "stub-key-id");
+
+        if (self.account) |*old_acct| old_acct.deinit(self.allocator);
         self.account = ACMEAccount{
-            .account_url = try self.allocator.dupe(u8, "https://acme-v02.api.letsencrypt.org/acme/acct/stub-id"),
-            .status = try self.allocator.dupe(u8, "valid"),
+            .account_url = account_url,
+            .status = status,
             .contact = contacts,
             .created_at = time_compat.timestamp(),
-            .key_id = try self.allocator.dupe(u8, "stub-key-id"),
+            .key_id = key_id,
         };
     }
 
@@ -816,15 +858,23 @@ pub const ACMEClient = struct {
             .not_after = null,
         };
 
+        // Free any previously stored order for this URL before overwriting
+        if (self.active_orders.fetchRemove(order_url_key)) |old_entry| {
+            var old_order = old_entry.value;
+            old_order.deinit(self.allocator);
+            self.allocator.free(old_entry.key);
+        }
         try self.active_orders.put(order_url_key, order);
 
         // Create a stub HTTP-01 challenge for this domain
         const challenge_token = try std.fmt.allocPrint(self.allocator, "token-{s}", .{domain});
+        errdefer self.allocator.free(challenge_token);
         const challenge_url = try std.fmt.allocPrint(
             self.allocator,
             "https://acme-v02.api.letsencrypt.org/acme/challenge/stub/{s}",
             .{domain},
         );
+        errdefer self.allocator.free(challenge_url);
 
         const challenge = ACMEChallenge.init(
             self.config.preferred_challenge,
@@ -834,6 +884,13 @@ pub const ACMEClient = struct {
         );
 
         const domain_key = try self.allocator.dupe(u8, domain);
+        errdefer self.allocator.free(domain_key);
+        // Free any previously stored challenge for this domain before overwriting
+        if (self.pending_challenges.fetchRemove(domain_key)) |old_entry| {
+            var old_challenge = old_entry.value;
+            old_challenge.deinit(self.allocator);
+            self.allocator.free(old_entry.key);
+        }
         try self.pending_challenges.put(domain_key, challenge);
 
         // Return a separate copy for the caller to own (order_url_key is owned by the hashmap)
@@ -999,7 +1056,9 @@ pub const ACMEClient = struct {
     }
 
     /// Get client statistics
-    pub fn getStats(self: *const ACMEClient) ACMEStats {
+    pub fn getStats(self: *ACMEClient) ACMEStats {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return self.stats;
     }
 
@@ -1434,11 +1493,15 @@ const JWSBuilder = struct {
 
         // Stubbed: In production, compute actual ECDSA signature over
         // base64url(protected).base64url(payload)
+        const protected_b64 = try Base64Url.encode(self.allocator, protected);
+        defer self.allocator.free(protected_b64);
+        const payload_b64 = try Base64Url.encode(self.allocator, payload);
+        defer self.allocator.free(payload_b64);
 
         return std.fmt.allocPrint(
             self.allocator,
             "{{\"protected\":\"{s}\",\"payload\":\"{s}\",\"signature\":\"stub-signature\"}}",
-            .{ protected, payload },
+            .{ protected_b64, payload_b64 },
         );
     }
 };
@@ -1472,8 +1535,9 @@ const CSRBuilder = struct {
     }
 
     pub fn setCommonName(self: *CSRBuilder, cn: []const u8) !void {
+        const new_cn = try self.allocator.dupe(u8, cn);
         if (self.common_name) |old| self.allocator.free(old);
-        self.common_name = try self.allocator.dupe(u8, cn);
+        self.common_name = new_cn;
     }
 
     pub fn addSAN(self: *CSRBuilder, domain: []const u8) !void {
@@ -1534,10 +1598,17 @@ pub const HTTP01Responder = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const token_copy = try self.allocator.dupe(u8, token);
-        errdefer self.allocator.free(token_copy);
         const ka_copy = try self.allocator.dupe(u8, key_authorization);
         errdefer self.allocator.free(ka_copy);
+
+        if (self.tokens.getPtr(token)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = ka_copy;
+            return;
+        }
+
+        const token_copy = try self.allocator.dupe(u8, token);
+        errdefer self.allocator.free(token_copy);
 
         try self.tokens.put(token_copy, ka_copy);
     }
@@ -1619,6 +1690,7 @@ const Base64Url = struct {
     /// Decode base64url to bytes
     pub fn decode(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
         if (encoded.len == 0) return try allocator.dupe(u8, "");
+        if (encoded.len % 4 == 1) return ACMEError.InvalidResponse;
 
         // Build decode table
         var decode_table: [256]u8 = undefined;
@@ -2333,4 +2405,30 @@ test "ACMEClient stats tracking" {
     try testing.expectEqual(@as(u64, 1), final_stats.challenges_completed);
     try testing.expect(final_stats.http_requests >= 4); // directory + account + order + challenge + cert
     try testing.expect(final_stats.last_order_time > 0);
+}
+
+test "ACME security regressions: domain traversal, Base64Url length, and overwrite cleanup" {
+    const testing = std.testing;
+
+    const bad_domains = [_][]const u8{"../../etc/passwd"};
+    const bad_cfg = ACMEConfig{
+        .email = "admin@example.com",
+        .domains = &bad_domains,
+    };
+    try testing.expectError(ACMEError.UnsupportedIdentifier, bad_cfg.validate());
+
+    try testing.expectError(ACMEError.InvalidResponse, Base64Url.decode(testing.allocator, "A"));
+    try testing.expectError(ACMEError.InvalidResponse, Base64Url.decode(testing.allocator, "AAAAA"));
+
+    var responder = HTTP01Responder.init(testing.allocator);
+    defer responder.deinit();
+    try responder.addChallenge("tok-1", "auth-v1");
+    try responder.addChallenge("tok-1", "auth-v2");
+    try testing.expectEqual(@as(u32, 1), responder.activeCount());
+    try testing.expectEqualStrings("auth-v2", responder.getResponse("tok-1").?);
+
+    var jws = JWSBuilder.init(testing.allocator);
+    const envelope = try jws.buildJWS("https://acme.test/order", "{\"hello\":\"world\"}");
+    defer testing.allocator.free(envelope);
+    try testing.expect(std.mem.indexOf(u8, envelope, "\"{\\\"hello") == null);
 }

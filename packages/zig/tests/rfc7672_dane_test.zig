@@ -239,8 +239,8 @@ test "RFC 7672 DANEResult shouldProceed" {
     // pass and no_tlsa should proceed
     try testing.expect(dane.DANEResult.pass.shouldProceed());
     try testing.expect(dane.DANEResult.no_tlsa.shouldProceed());
-    // temperror should proceed (fail-open per RFC 7672)
-    try testing.expect(dane.DANEResult.temperror.shouldProceed());
+    // temperror must defer delivery per RFC 7672 §2.2.1 (never fail open)
+    try testing.expect(!dane.DANEResult.temperror.shouldProceed());
     // fail and permerror should NOT proceed
     try testing.expect(!dane.DANEResult.fail.shouldProceed());
     try testing.expect(!dane.DANEResult.permerror.shouldProceed());
@@ -924,8 +924,8 @@ test "RFC 7672 edge case: DANEResult shouldProceed and requiresTLS are consisten
     // no_tlsa: proceed=true, tls=false -> deliver, TLS optional
     try testing.expect(dane.DANEResult.no_tlsa.shouldProceed() and !dane.DANEResult.no_tlsa.requiresTLS());
 
-    // temperror: proceed=true, tls=false -> deliver (fail-open)
-    try testing.expect(dane.DANEResult.temperror.shouldProceed() and !dane.DANEResult.temperror.requiresTLS());
+    // temperror: proceed=false, tls=false -> defer delivery per RFC 7672 §2.2.1
+    try testing.expect(!dane.DANEResult.temperror.shouldProceed() and !dane.DANEResult.temperror.requiresTLS());
 
     // permerror: proceed=false, tls=true -> abort
     try testing.expect(!dane.DANEResult.permerror.shouldProceed() and dane.DANEResult.permerror.requiresTLS());
