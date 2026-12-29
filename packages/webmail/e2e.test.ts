@@ -102,7 +102,8 @@ test.skipIf(!base || !username || !password)('webmail drafts, attachments, searc
   const subject = `Draft E2E ${crypto.randomUUID()} café`
   const attachment = { filename: 'verification.txt', contentType: 'application/octet-stream', data: 'AAEC/w==' }
   const draft = await json('/webmail/api/drafts', 'POST', { subject, text: 'Unaddressed draft', attachments: [attachment] })
-  const updated = await json('/webmail/api/drafts', 'POST', { draftUid: draft.uid, to: [username], bcc: [username], subject, text: 'Updated draft', attachments: [attachment] })
+  expect((await request('/webmail/api/drafts', 'POST', { draftUid: draft.uid, subject, text: 'Unidentified draft' })).status).toBe(409)
+  const updated = await json('/webmail/api/drafts', 'POST', { draftId: draft.draftId, draftUid: draft.uid, draftRevision: draft.revision, to: [username], bcc: [username], subject, text: 'Updated draft', attachments: [attachment] })
   expect(updated.uid).toBe(draft.uid)
   const drafts = await json(`/webmail/api/messages?folder=Drafts&q=${encodeURIComponent(subject)}`)
   expect(drafts.total).toBe(1)
