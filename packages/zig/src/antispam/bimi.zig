@@ -172,58 +172,55 @@ pub const DMARCPolicyLevel = enum {
 // URL Validation Helpers
 // =============================================================================
 
-/// Validates that a URL is a well-formed HTTPS URL pointing to an SVG resource.
-/// BIMI requires the indicator to be served over HTTPS and be an SVG file.
-pub fn validateSvgUrl(url: []const u8) bool {
-    // Must start with https://
+fn isSafeBimiUrl(url: []const u8, required_ext: []const u8) bool {
     if (!std.mem.startsWith(u8, url, "https://")) return false;
-
-    // Must have content after the scheme
+    for (url) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
     const after_scheme = url["https://".len..];
     if (after_scheme.len == 0) return false;
 
-    // Extract hostname (everything before the first '/')
-    const hostname = if (std.mem.indexOf(u8, after_scheme, "/")) |slash_pos|
-        after_scheme[0..slash_pos]
-    else
-        after_scheme;
+    const slash_pos = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return false;
+    const authority = after_scheme[0..slash_pos];
+    // Reject userinfo (`user@host`) and IPv6 brackets (`[::1]`).
+    if (authority.len == 0 or std.mem.indexOfScalar(u8, authority, '@') != null) return false;
+    if (std.mem.indexOfScalar(u8, authority, '[') != null or std.mem.indexOfScalar(u8, authority, ']') != null) return false;
 
-    // Must contain a dot in the hostname (valid FQDN)
-    if (std.mem.indexOf(u8, hostname, ".") == null) return false;
+    const host = if (std.mem.indexOfScalar(u8, authority, ':')) |colon| authority[0..colon] else authority;
+    if (host.len == 0 or std.mem.indexOfScalar(u8, host, '.') == null) return false;
+    if (host[0] == '.' or host[host.len - 1] == '.') return false;
 
-    // Must end with .svg (case-insensitive check)
-    if (url.len < 4) return false;
-    const ext = url[url.len - 4 ..];
-    if (!std.ascii.eqlIgnoreCase(ext, ".svg")) return false;
+    // Reject IPv4 literals (e.g. 127.0.0.1, 169.254.169.254) and local suffixes.
+    var all_digits_dots = true;
+    for (host) |c| {
+        if (!std.ascii.isDigit(c) and c != '.') {
+            all_digits_dots = false;
+            break;
+        }
+    }
+    if (all_digits_dots) return false;
+    if (std.ascii.endsWithIgnoreCase(host, ".local") or
+        std.ascii.endsWithIgnoreCase(host, ".internal") or
+        std.ascii.endsWithIgnoreCase(host, ".localhost")) return false;
 
-    return true;
+    // Check required extension on the path component (before any ?query or #fragment).
+    const rest = after_scheme[slash_pos..];
+    const path_end = std.mem.indexOfAny(u8, rest, "?#") orelse rest.len;
+    const path = rest[0..path_end];
+    if (path.len < required_ext.len) return false;
+    return std.ascii.eqlIgnoreCase(path[path.len - required_ext.len ..], required_ext);
+}
+
+/// Validates that a URL is a well-formed HTTPS URL pointing to an SVG resource.
+/// BIMI requires the indicator to be served over HTTPS and be an SVG file.
+pub fn validateSvgUrl(url: []const u8) bool {
+    return isSafeBimiUrl(url, ".svg");
 }
 
 /// Validates that a URL is a well-formed HTTPS URL pointing to a VMC certificate.
 /// VMC certificates are typically in PEM format.
 pub fn validateVmcUrl(url: []const u8) bool {
-    // Must start with https://
-    if (!std.mem.startsWith(u8, url, "https://")) return false;
-
-    // Must have content after the scheme
-    const after_scheme = url["https://".len..];
-    if (after_scheme.len == 0) return false;
-
-    // Extract hostname (everything before the first '/')
-    const hostname = if (std.mem.indexOf(u8, after_scheme, "/")) |slash_pos|
-        after_scheme[0..slash_pos]
-    else
-        after_scheme;
-
-    // Must contain a dot in the hostname (valid FQDN)
-    if (std.mem.indexOf(u8, hostname, ".") == null) return false;
-
-    // Must end with .pem (case-insensitive check)
-    if (url.len < 4) return false;
-    const ext = url[url.len - 4 ..];
-    if (!std.ascii.eqlIgnoreCase(ext, ".pem")) return false;
-
-    return true;
+    return isSafeBimiUrl(url, ".pem");
 }
 
 // =============================================================================
@@ -290,14 +287,20 @@ pub const BIMIValidator = struct {
             const tag_value = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
 
             if (std.mem.eql(u8, tag_name, "v")) {
-                record.version = try self.allocator.dupe(u8, tag_value);
+                const dup = try self.allocator.dupe(u8, tag_value);
+                if (record.version.len > 0) self.allocator.free(record.version);
+                record.version = dup;
             } else if (std.mem.eql(u8, tag_name, "l")) {
                 if (tag_value.len > 0) {
-                    record.location = try self.allocator.dupe(u8, tag_value);
+                    const dup = try self.allocator.dupe(u8, tag_value);
+                    if (record.location) |old| self.allocator.free(old);
+                    record.location = dup;
                 }
             } else if (std.mem.eql(u8, tag_name, "a")) {
                 if (tag_value.len > 0) {
-                    record.authority = try self.allocator.dupe(u8, tag_value);
+                    const dup = try self.allocator.dupe(u8, tag_value);
+                    if (record.authority) |old| self.allocator.free(old);
+                    record.authority = dup;
                 }
             }
         }
@@ -400,13 +403,19 @@ pub const BIMIValidator = struct {
 
         const has_vmc = record.authority != null;
 
+        const domain_dup = try self.allocator.dupe(u8, domain);
+        errdefer self.allocator.free(domain_dup);
+        const svg_dup = try self.allocator.dupe(u8, svg_url);
+        errdefer self.allocator.free(svg_dup);
+        const vmc_dup = if (record.authority) |auth|
+            try self.allocator.dupe(u8, auth)
+        else
+            null;
+
         return BIMIIndicator{
-            .domain = try self.allocator.dupe(u8, domain),
-            .svg_url = try self.allocator.dupe(u8, svg_url),
-            .vmc_url = if (record.authority) |auth|
-                try self.allocator.dupe(u8, auth)
-            else
-                null,
+            .domain = domain_dup,
+            .svg_url = svg_dup,
+            .vmc_url = vmc_dup,
             .verified = has_vmc,
             .dmarc_aligned = true,
             .fetched_at = time_compat.timestamp(),
@@ -442,9 +451,12 @@ pub const BIMIPolicy = struct {
         record: ?BIMIRecord,
         cache_ttl: i64,
     ) !BIMIPolicy {
+        const domain_dup = try allocator.dupe(u8, domain);
+        errdefer allocator.free(domain_dup);
+        const selector_dup = try allocator.dupe(u8, selector);
         return .{
-            .domain = try allocator.dupe(u8, domain),
-            .selector = try allocator.dupe(u8, selector),
+            .domain = domain_dup,
+            .selector = selector_dup,
             .record = record,
             .last_checked = time_compat.timestamp(),
             .cache_ttl = cache_ttl,
@@ -486,6 +498,8 @@ pub const BIMIPolicy = struct {
 pub const BIMIPolicyCache = struct {
     entries: std.StringHashMap(BIMIPolicy),
     allocator: std.mem.Allocator,
+    max_entries: usize = 4096,
+    mutex: @import("../core/mutex_compat.zig").Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator) BIMIPolicyCache {
         return .{
@@ -495,6 +509,8 @@ pub const BIMIPolicyCache = struct {
     }
 
     pub fn deinit(self: *BIMIPolicyCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         var it = self.entries.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -507,12 +523,16 @@ pub const BIMIPolicyCache = struct {
     /// Retrieve a cached policy for the given domain.
     /// Returns null if no entry exists.
     pub fn get(self: *BIMIPolicyCache, domain: []const u8) ?*BIMIPolicy {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return self.entries.getPtr(domain);
     }
 
     /// Insert or update a policy in the cache.
     /// The cache takes ownership of a duped copy of the domain key.
     pub fn put(self: *BIMIPolicyCache, policy: BIMIPolicy) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const key = try self.allocator.dupe(u8, policy.domain);
         errdefer self.allocator.free(key);
 
@@ -521,6 +541,24 @@ pub const BIMIPolicyCache = struct {
             self.allocator.free(existing.key);
             var old_policy = existing.value;
             old_policy.deinit();
+        } else if (self.entries.count() >= self.max_entries) {
+            // Evict one entry when at capacity to bound memory growth.
+            var evict_key: ?[]const u8 = null;
+            var it = self.entries.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.isExpired()) {
+                    evict_key = entry.key_ptr.*;
+                    break;
+                }
+                if (evict_key == null) evict_key = entry.key_ptr.*;
+            }
+            if (evict_key) |k| {
+                if (self.entries.fetchRemove(k)) |removed| {
+                    self.allocator.free(removed.key);
+                    var old_policy = removed.value;
+                    old_policy.deinit();
+                }
+            }
         }
 
         try self.entries.put(key, policy);
@@ -529,12 +567,16 @@ pub const BIMIPolicyCache = struct {
     /// Check whether the cached entry for a domain has expired.
     /// Returns true if the entry does not exist or its TTL has elapsed.
     pub fn isExpired(self: *BIMIPolicyCache, domain: []const u8) bool {
-        const policy = self.get(domain) orelse return true;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const policy = self.entries.getPtr(domain) orelse return true;
         return policy.isExpired();
     }
 
     /// Remove a cached entry for the given domain and free its resources.
     pub fn remove(self: *BIMIPolicyCache, domain: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         if (self.entries.fetchRemove(domain)) |existing| {
             self.allocator.free(existing.key);
             var old_policy = existing.value;
@@ -543,7 +585,9 @@ pub const BIMIPolicyCache = struct {
     }
 
     /// Return the number of entries currently in the cache.
-    pub fn count(self: *const BIMIPolicyCache) u32 {
+    pub fn count(self: *BIMIPolicyCache) u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return self.entries.count();
     }
 };

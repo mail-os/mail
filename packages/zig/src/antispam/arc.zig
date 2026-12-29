@@ -219,12 +219,13 @@ pub const ARCMessageSignature = struct {
             }
         }
 
-        // Validate required fields
+        // Validate required fields (RFC 8617 §4.1.2)
         if (ams.instance == 0 or ams.instance > MAX_ARC_INSTANCE) {
             return error.InvalidInstanceNumber;
         }
         if (ams.algorithm.len == 0 or ams.domain.len == 0 or
-            ams.selector.len == 0 or ams.signature.len == 0)
+            ams.selector.len == 0 or ams.signature.len == 0 or
+            ams.headers.len == 0 or ams.body_hash.len == 0)
         {
             return error.InvalidAMSHeader;
         }
@@ -301,6 +302,7 @@ pub const ARCSeal = struct {
         }
 
         // Parse tag=value pairs separated by semicolons
+        var saw_cv = false;
         var tags = std.mem.splitScalar(u8, header_value, ';');
         while (tags.next()) |tag| {
             const trimmed = std.mem.trim(u8, tag, " \t\r\n");
@@ -323,16 +325,26 @@ pub const ARCSeal = struct {
             } else if (std.mem.eql(u8, tag_name, "b")) {
                 try replaceDupedField(allocator, &seal.signature, tag_value);
             } else if (std.mem.eql(u8, tag_name, "cv")) {
-                seal.chain_validation = ARCChainValidation.fromString(tag_value);
+                if (std.ascii.eqlIgnoreCase(tag_value, "none")) {
+                    seal.chain_validation = .none;
+                } else if (std.ascii.eqlIgnoreCase(tag_value, "pass")) {
+                    seal.chain_validation = .pass;
+                } else if (std.ascii.eqlIgnoreCase(tag_value, "fail")) {
+                    seal.chain_validation = .fail;
+                } else {
+                    return error.InvalidASSeal;
+                }
+                saw_cv = true;
             } else if (std.mem.eql(u8, tag_name, "t")) {
                 seal.timestamp = std.fmt.parseInt(i64, tag_value, 10) catch null;
             }
         }
 
-        // Validate required fields
+        // Validate required fields (RFC 8617 §4.1.3)
         if (seal.instance == 0 or seal.instance > MAX_ARC_INSTANCE) {
             return error.InvalidInstanceNumber;
         }
+        if (!saw_cv) return error.InvalidASSeal;
         if (seal.algorithm.len == 0 or seal.domain.len == 0 or
             seal.selector.len == 0 or seal.signature.len == 0)
         {
@@ -542,6 +554,9 @@ pub const ARCValidator = struct {
                 error.InvalidAMSHeader,
                 error.InvalidASSeal,
                 => .permerror,
+                error.IncompleteARCSet,
+                error.DuplicateARCHeader,
+                => .fail,
                 error.OutOfMemory => .temperror,
             };
         };
@@ -709,21 +724,15 @@ pub const ARCValidator = struct {
             return error.InvalidInstanceNumber;
         }
 
-        // Build complete ARC sets
+        // Build complete ARC sets. RFC 8617 §5.1.1: missing members or
+        // duplicate headers for any instance invalidate the ARC chain.
         var i: u32 = 1;
         while (i <= max_instance) : (i += 1) {
-            var aar = self.findAndRemoveAAR(&aars, i) orelse continue;
+            var aar = self.findAndRemoveAAR(&aars, i) orelse return error.IncompleteARCSet;
             errdefer aar.deinit();
-            var ams = self.findAndRemoveAMS(&amss, i) orelse {
-                aar.deinit();
-                continue;
-            };
+            var ams = self.findAndRemoveAMS(&amss, i) orelse return error.IncompleteARCSet;
             errdefer ams.deinit();
-            var seal = self.findAndRemoveSeal(&seals, i) orelse {
-                aar.deinit();
-                ams.deinit();
-                continue;
-            };
+            var seal = self.findAndRemoveSeal(&seals, i) orelse return error.IncompleteARCSet;
             errdefer seal.deinit();
 
             try chain.addSet(.{
@@ -732,6 +741,9 @@ pub const ARCValidator = struct {
                 .ams = ams,
                 .seal = seal,
             });
+        }
+        if (aars.items.len != 0 or amss.items.len != 0 or seals.items.len != 0) {
+            return error.DuplicateARCHeader;
         }
 
         return chain;
@@ -922,6 +934,9 @@ pub const ARCSealer = struct {
         instance: u32,
         results: []const u8,
     ) ![]u8 {
+        if (std.mem.indexOfAny(u8, results, "\r\n") != null) {
+            return error.InvalidHeaderValue;
+        }
         return std.fmt.allocPrint(
             self.allocator,
             "ARC-Authentication-Results: i={d}; {s}",

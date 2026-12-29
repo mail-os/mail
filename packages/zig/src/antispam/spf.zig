@@ -24,12 +24,15 @@ pub const DnsError = error{
     DNSFormatError,
     DNSNameError, // NXDOMAIN
     DNSNoAnswer,
+    MultipleRecords,
+    LookupLimitExceeded,
     OutOfMemory,
 };
 
 const DNS_TYPE_A: u16 = 1;
-const DNS_TYPE_TXT: u16 = 16;
 const DNS_TYPE_MX: u16 = 15;
+const DNS_TYPE_TXT: u16 = 16;
+const DNS_TYPE_AAAA: u16 = 28;
 const DNS_CLASS_IN: u16 = 1;
 
 /// Read the first nameserver from /etc/resolv.conf into `buf`.
@@ -95,6 +98,8 @@ pub fn parseIp6(s: []const u8) ?[16]u8 {
 fn parseIp6Groups(s: []const u8) ?[16]u8 {
     var out: [16]u8 = std.mem.zeroes([16]u8);
     if (std.mem.indexOf(u8, s, "::")) |pos| {
+        // RFC 4291: "::" may appear at most once in an IPv6 literal.
+        if (std.mem.indexOf(u8, s[pos + 2 ..], "::") != null) return null;
         var head: [8]u16 = undefined;
         var hn: usize = 0;
         var tail: [8]u16 = undefined;
@@ -102,7 +107,7 @@ fn parseIp6Groups(s: []const u8) ?[16]u8 {
         if (pos > 0) {
             var it = std.mem.splitScalar(u8, s[0..pos], ':');
             while (it.next()) |g| {
-                if (g.len == 0) continue;
+                if (g.len == 0) return null;
                 if (hn >= 8) return null;
                 head[hn] = std.fmt.parseInt(u16, g, 16) catch return null;
                 hn += 1;
@@ -112,7 +117,7 @@ fn parseIp6Groups(s: []const u8) ?[16]u8 {
         if (tpart.len > 0) {
             var it = std.mem.splitScalar(u8, tpart, ':');
             while (it.next()) |g| {
-                if (g.len == 0) continue;
+                if (g.len == 0) return null;
                 if (tn >= 8) return null;
                 tail[tn] = std.fmt.parseInt(u16, g, 16) catch return null;
                 tn += 1;
@@ -216,6 +221,9 @@ fn skipName(msg: []const u8, start: usize) !usize {
             if (pos + 2 > msg.len) return error.DNSFormatError;
             return pos + 2;
         }
+        // RFC 1035 §4.1.4: label types 0x40 and 0x80 are reserved/invalid.
+        if ((len & 0xC0) != 0) return error.DNSFormatError;
+        if (pos + 1 + len > msg.len) return error.DNSFormatError;
         pos += 1 + len;
     }
 }
@@ -316,13 +324,14 @@ fn dnsQuery(
         pos = skipName(msg, pos) catch return error.DNSFormatError;
         if (pos + 10 > msg.len) return error.DNSFormatError;
         const rr_type = std.mem.readInt(u16, msg[pos..][0..2], .big);
+        const rr_class = std.mem.readInt(u16, msg[pos + 2 ..][0..2], .big);
         const rdlength = std.mem.readInt(u16, msg[pos + 8 ..][0..2], .big);
         pos += 10;
         if (pos + rdlength > msg.len) return error.DNSFormatError;
         const rdata = msg[pos .. pos + rdlength];
         pos += rdlength;
 
-        if (rr_type == qtype) {
+        if (rr_type == qtype and rr_class == DNS_CLASS_IN) {
             handler(ctx, msg, rdata) catch return error.DNSFormatError;
         }
     }
@@ -344,8 +353,13 @@ pub fn dnsQueryTxt(
     name: []const u8,
     prefix: []const u8,
 ) DnsError!?[]const u8 {
+    var lower_buf: [256]u8 = undefined;
+    const norm_name = if (name.len <= lower_buf.len)
+        std.ascii.lowerString(lower_buf[0..name.len], name)
+    else
+        name;
     var key_buf: [512]u8 = undefined;
-    const cache_key: ?[]const u8 = std.fmt.bufPrint(&key_buf, "txt:{s}:{s}", .{ name, prefix }) catch null;
+    const cache_key: ?[]const u8 = std.fmt.bufPrint(&key_buf, "txt:{s}:{s}", .{ norm_name, prefix }) catch null;
 
     if (cache_key) |key| {
         switch (dns_cache.get(allocator, key)) {
@@ -356,7 +370,7 @@ pub fn dnsQueryTxt(
     }
 
     const result = dnsQueryTxtUncached(allocator, name, prefix) catch |err| {
-        // Don't cache transient failures — retry on the next message.
+        // Don't cache transient failures or multi-record permerrors.
         return err;
     };
     if (cache_key) |key| {
@@ -374,10 +388,10 @@ fn dnsQueryTxtUncached(
         allocator: std.mem.Allocator,
         prefix: []const u8,
         result: ?[]const u8 = null,
+        match_count: usize = 0,
 
         fn onRr(self: *@This(), msg: []const u8, rdata: []const u8) anyerror!void {
             _ = msg;
-            if (self.result != null) return;
             // TXT RDATA is one or more <len><bytes> character-strings; concat them.
             var combined: std.ArrayList(u8) = .empty;
             defer combined.deinit(self.allocator);
@@ -389,15 +403,23 @@ fn dnsQueryTxtUncached(
                 try combined.appendSlice(self.allocator, rdata[i .. i + seg_len]);
                 i += seg_len;
             }
+            const is_spf = std.ascii.eqlIgnoreCase(self.prefix, "v=spf1");
+            const is_dmarc = std.mem.eql(u8, self.prefix, "v=DMARC1");
             const matches = if (self.prefix.len == 0)
                 true
-            else if (std.ascii.eqlIgnoreCase(self.prefix, "v=spf1"))
+            else if (is_spf)
                 std.ascii.startsWithIgnoreCase(combined.items, "v=spf1") and
                     (combined.items.len == 6 or combined.items[6] == ' ')
+            else if (is_dmarc)
+                std.mem.startsWith(u8, combined.items, "v=DMARC1") and
+                    (combined.items.len == 8 or combined.items[8] == ';' or combined.items[8] == ' ' or combined.items[8] == '\t')
             else
                 std.mem.startsWith(u8, combined.items, self.prefix);
             if (matches) {
-                self.result = try self.allocator.dupe(u8, combined.items);
+                self.match_count += 1;
+                if (self.result == null) {
+                    self.result = try self.allocator.dupe(u8, combined.items);
+                }
             }
         }
     };
@@ -407,10 +429,49 @@ fn dnsQueryTxtUncached(
 
     var collector = Collector{ .allocator = allocator, .prefix = prefix };
     dnsQuery(name, DNS_TYPE_TXT, ns, *Collector, &collector, Collector.onRr) catch |err| switch (err) {
-        error.DNSNameError, error.DNSNoAnswer => return null,
+        error.DNSNameError, error.DNSNoAnswer => {
+            if (collector.result) |r| allocator.free(r);
+            return null;
+        },
+        else => {
+            if (collector.result) |r| allocator.free(r);
+            return err;
+        },
+    };
+    // RFC 7208 §4.5 (SPF) and RFC 7489 §6.6.3 (DMARC): multiple matching
+    // policy TXT records are invalid.
+    if (collector.match_count > 1 and
+        (std.ascii.eqlIgnoreCase(prefix, "v=spf1") or std.mem.eql(u8, prefix, "v=DMARC1")))
+    {
+        if (collector.result) |r| allocator.free(r);
+        return error.MultipleRecords;
+    }
+    return collector.result;
+}
+
+/// Query AAAA records, collecting IPv6 addresses into `out`.
+fn dnsQueryAAAA(name: []const u8, out: *std.ArrayList([16]u8), allocator: std.mem.Allocator) DnsError!void {
+    const Collector = struct {
+        list: *std.ArrayList([16]u8),
+        allocator: std.mem.Allocator,
+
+        fn onRr(self: *@This(), msg: []const u8, rdata: []const u8) anyerror!void {
+            _ = msg;
+            if (rdata.len != 16) return;
+            var ip: [16]u8 = undefined;
+            @memcpy(&ip, rdata[0..16]);
+            try self.list.append(self.allocator, ip);
+        }
+    };
+
+    var ns_buf: [64]u8 = undefined;
+    const ns = pickNameserver(&ns_buf);
+
+    var collector = Collector{ .list = out, .allocator = allocator };
+    dnsQuery(name, DNS_TYPE_AAAA, ns, *Collector, &collector, Collector.onRr) catch |err| switch (err) {
+        error.DNSNameError, error.DNSNoAnswer => {},
         else => return err,
     };
-    return collector.result;
 }
 
 /// Query A records, collecting IPv4 addresses (as u32 big-endian-host values)
@@ -456,6 +517,9 @@ fn readNameInto(msg: []const u8, start: usize, out: []u8) !usize {
             guard += 1;
             if (guard > 128) return error.DNSFormatError;
             continue;
+        } else if ((len & 0xC0) != 0) {
+            // RFC 1035 §4.1.4: label types 0x40 and 0x80 are reserved/invalid.
+            return error.DNSFormatError;
         } else {
             if (out_pos != 0) {
                 if (out_pos + 1 > out.len) return error.DNSFormatError;
@@ -558,8 +622,26 @@ fn dnsQueryMxAddrs(name: []const u8, out: *std.ArrayList([4]u8), allocator: std.
         else => return err,
     };
 
+    // RFC 7208 §4.6.4: a single `mx` mechanism MUST NOT cause more than 10
+    // address lookups; exceeding 10 MX records returns permerror.
+    if (collector.hosts.items.len > 10) return error.LookupLimitExceeded;
+
     for (collector.hosts.items) |host| {
         dnsQueryA(host, out, allocator) catch continue;
+    }
+}
+
+/// Query MX records and resolve each exchange host's AAAA records (capped at 10
+/// exchanges per RFC 7208 §4.6.4).
+fn dnsQueryMxAddrs6(name: []const u8, out: *std.ArrayList([16]u8), allocator: std.mem.Allocator) DnsError!void {
+    const records = try dnsQueryMxRecords(allocator, name);
+    defer {
+        for (records) |r| allocator.free(r.host);
+        allocator.free(records);
+    }
+    if (records.len > 10) return error.LookupLimitExceeded;
+    for (records) |rec| {
+        dnsQueryAAAA(rec.host, out, allocator) catch continue;
     }
 }
 
@@ -673,9 +755,10 @@ pub const SPFValidator = struct {
             break :blk helo_domain;
         };
 
-        // DNS lookup budget (RFC 7208 §4.6.4): max 10 mechanism lookups.
+        // DNS lookup budget (RFC 7208 §4.6.4): max 10 mechanism lookups, max 2 void lookups.
         var lookups: u32 = 0;
-        return self.checkHost(domain, ip_addr, &lookups) catch |err| switch (err) {
+        var void_lookups: u32 = 0;
+        return self.checkHost(domain, ip_addr, &lookups, &void_lookups) catch |err| switch (err) {
             error.DNSTemporaryFailure => .temperror,
             else => .permerror, // InvalidSPF, LookupLimitExceeded, OOM, etc.
         };
@@ -683,18 +766,23 @@ pub const SPFValidator = struct {
 
     /// check_host() per RFC 7208 §4: query the SPF record for `domain` and
     /// evaluate its mechanisms against `ip_addr`.
-    fn checkHost(self: *SPFValidator, domain: []const u8, ip_addr: []const u8, lookups: *u32) !SPFResult {
+    fn checkHost(self: *SPFValidator, domain: []const u8, ip_addr: []const u8, lookups: *u32, void_lookups: *u32) !SPFResult {
         const spf_record = dnsQueryTxt(self.allocator, domain, "v=spf1") catch |err| switch (err) {
-            // Genuine DNS transient failures => SPF temperror; anything else
-            // (NXDOMAIN, malformed answer, etc.) => treat as "no SPF record".
+            // Genuine DNS transient failures => SPF temperror; multiple SPF
+            // records => permerror (RFC 7208 §4.5); NXDOMAIN/no answer => none.
             error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
+            error.MultipleRecords => return error.InvalidSPF,
             else => return .none,
         };
         defer if (spf_record) |record| self.allocator.free(record);
 
-        if (spf_record == null) return .none;
+        if (spf_record == null) {
+            void_lookups.* += 1;
+            if (void_lookups.* > 2) return error.LookupLimitExceeded;
+            return .none;
+        }
 
-        return self.evaluateSPF(spf_record.?, ip_addr, domain, lookups);
+        return self.evaluateSPF(spf_record.?, ip_addr, domain, lookups, void_lookups);
     }
 
     fn extractDomain(self: *SPFValidator, email: []const u8) ?[]const u8 {
@@ -704,7 +792,7 @@ pub const SPFValidator = struct {
         return email[at_pos + 1 ..];
     }
 
-    fn evaluateSPF(self: *SPFValidator, record: []const u8, ip_addr: []const u8, domain: []const u8, lookups: *u32) anyerror!SPFResult {
+    fn evaluateSPF(self: *SPFValidator, record: []const u8, ip_addr: []const u8, domain: []const u8, lookups: *u32, void_lookups: *u32) anyerror!SPFResult {
         // Parse SPF mechanisms
         var mechanisms = std.mem.splitScalar(u8, record, ' ');
 
@@ -738,7 +826,7 @@ pub const SPFValidator = struct {
                 }
             }
 
-            if (try self.evaluateMechanism(trimmed, ip_addr, domain, lookups, &saw_all)) |result| {
+            if (try self.evaluateMechanism(trimmed, ip_addr, domain, lookups, void_lookups, &saw_all)) |result| {
                 return result;
             }
         }
@@ -747,7 +835,7 @@ pub const SPFValidator = struct {
             if (redirect_target) |target| {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
-                const redir = try self.checkHost(target, ip_addr, lookups);
+                const redir = try self.checkHost(target, ip_addr, lookups, void_lookups);
                 // RFC 7208 §6.1: if the redirect target has no SPF record, return permerror.
                 return if (redir == .none) .permerror else redir;
             }
@@ -766,6 +854,7 @@ pub const SPFValidator = struct {
         ip_addr: []const u8,
         domain: []const u8,
         lookups: *u32,
+        void_lookups: *u32,
         saw_all: *bool,
     ) anyerror!?SPFResult {
         if (trimmed.len == 0) return null;
@@ -785,22 +874,22 @@ pub const SPFValidator = struct {
                 saw_all.* = true;
                 break :blk true;
             } else if (std.ascii.startsWithIgnoreCase(mech, "ip4:")) {
-                break :blk self.matchIPv4(ip_addr, mech[4..]);
+                break :blk try self.matchIPv4Strict(ip_addr, mech[4..]);
             } else if (std.ascii.startsWithIgnoreCase(mech, "ip6:")) {
-                break :blk self.matchIPv6(ip_addr, mech[4..]);
+                break :blk try self.matchIPv6Strict(ip_addr, mech[4..]);
             } else if (std.ascii.eqlIgnoreCase(mech, "a") or std.ascii.startsWithIgnoreCase(mech, "a:") or std.ascii.startsWithIgnoreCase(mech, "a/")) {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
-                break :blk try self.matchA(mech, ip_addr, domain);
+                break :blk try self.matchA(mech, ip_addr, domain, void_lookups);
             } else if (std.ascii.eqlIgnoreCase(mech, "mx") or std.ascii.startsWithIgnoreCase(mech, "mx:") or std.ascii.startsWithIgnoreCase(mech, "mx/")) {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
-                break :blk try self.matchMX(mech, ip_addr, domain);
+                break :blk try self.matchMX(mech, ip_addr, domain, void_lookups);
             } else if (std.ascii.startsWithIgnoreCase(mech, "include:")) {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
                 const inc_domain = mech["include:".len..];
-                const inc_result = try self.checkHost(inc_domain, ip_addr, lookups);
+                const inc_result = try self.checkHost(inc_domain, ip_addr, lookups, void_lookups);
                 // RFC 7208 §5.2: propagate temperror/permerror/none; only pass matches.
                 switch (inc_result) {
                     .pass => break :blk true,
@@ -808,9 +897,14 @@ pub const SPFValidator = struct {
                     .permerror, .none => return error.InvalidSPF,
                     .fail, .softfail, .neutral => break :blk false,
                 }
-            } else {
-                // Unknown mechanism — ignore (do not match).
+            } else if (std.ascii.eqlIgnoreCase(mech, "ptr") or std.ascii.startsWithIgnoreCase(mech, "ptr:") or std.ascii.startsWithIgnoreCase(mech, "exists:")) {
+                // Recognized RFC 7208 mechanisms not supported locally (count toward lookup limit).
+                lookups.* += 1;
+                if (lookups.* > 10) return error.LookupLimitExceeded;
                 break :blk false;
+            } else {
+                // RFC 7208 §4.6.1: unknown mechanisms are a syntax error (permerror).
+                return error.InvalidSPF;
             }
         };
 
@@ -828,26 +922,48 @@ pub const SPFValidator = struct {
         };
     }
 
-    /// Parse an optional `/cidr` suffix and the target domain from an a/mx
-    /// mechanism. Returns the (domain, prefix_len) where prefix_len is 32 if
-    /// none specified. The `default_domain` is used when no explicit domain.
-    fn parseDomainSpec(mech: []const u8, kind_len: usize, default_domain: []const u8) struct { domain: []const u8, prefix: u8 } {
-        // mech examples: "a", "a:example.com", "a/24", "a:example.com/24"
+    /// Parse optional `/v4`, `//v6`, or `/v4//v6` dual-CIDR suffixes and target
+    /// domain from an a/mx mechanism per RFC 7208 §5.3/§5.4.
+    fn parseDomainSpec(mech: []const u8, kind_len: usize, default_domain: []const u8) !struct { domain: []const u8, prefix4: u8, prefix6: u8 } {
         var rest = mech[kind_len..];
-        var prefix: u8 = 32;
+        var prefix4: u8 = 32;
+        var prefix6: u8 = 128;
+        if (std.mem.indexOf(u8, rest, "//")) |dslash| {
+            const p6 = std.fmt.parseInt(u8, rest[dslash + 2 ..], 10) catch return error.InvalidSPF;
+            if (p6 > 128) return error.InvalidSPF;
+            prefix6 = p6;
+            rest = rest[0..dslash];
+        }
         if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-            prefix = std.fmt.parseInt(u8, rest[slash + 1 ..], 10) catch 32;
+            const p4 = std.fmt.parseInt(u8, rest[slash + 1 ..], 10) catch return error.InvalidSPF;
+            if (p4 > 32) return error.InvalidSPF;
+            prefix4 = p4;
             rest = rest[0..slash];
         }
         var dom = default_domain;
-        if (rest.len > 0 and rest[0] == ':') {
+        if (rest.len > 0) {
+            if (rest[0] != ':' or rest.len == 1) return error.InvalidSPF;
             dom = rest[1..];
         }
-        return .{ .domain = dom, .prefix = prefix };
+        return .{ .domain = dom, .prefix4 = prefix4, .prefix6 = prefix6 };
     }
 
-    fn matchA(self: *SPFValidator, mech: []const u8, ip_addr: []const u8, domain: []const u8) !bool {
-        const spec = parseDomainSpec(mech, 1, domain); // "a".len == 1
+    fn matchA(self: *SPFValidator, mech: []const u8, ip_addr: []const u8, domain: []const u8, void_lookups: *u32) !bool {
+        const spec = try parseDomainSpec(mech, 1, domain); // "a".len == 1
+        if (parseIp6(ip_addr)) |client6| {
+            var addrs6: std.ArrayList([16]u8) = .empty;
+            defer addrs6.deinit(self.allocator);
+            dnsQueryAAAA(spec.domain, &addrs6, self.allocator) catch |err| switch (err) {
+                error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            if (addrs6.items.len == 0) {
+                void_lookups.* += 1;
+                if (void_lookups.* > 2) return error.LookupLimitExceeded;
+            }
+            return matchAnyAddr6(client6, addrs6.items, spec.prefix6);
+        }
         var addrs: std.ArrayList([4]u8) = .empty;
         defer addrs.deinit(self.allocator);
         dnsQueryA(spec.domain, &addrs, self.allocator) catch |err| switch (err) {
@@ -855,19 +971,70 @@ pub const SPFValidator = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
-        return self.matchAnyAddr(ip_addr, addrs.items, spec.prefix);
+        if (addrs.items.len == 0) {
+            void_lookups.* += 1;
+            if (void_lookups.* > 2) return error.LookupLimitExceeded;
+        }
+        return self.matchAnyAddr(ip_addr, addrs.items, spec.prefix4);
     }
 
-    fn matchMX(self: *SPFValidator, mech: []const u8, ip_addr: []const u8, domain: []const u8) !bool {
-        const spec = parseDomainSpec(mech, 2, domain); // "mx".len == 2
+    fn matchMX(self: *SPFValidator, mech: []const u8, ip_addr: []const u8, domain: []const u8, void_lookups: *u32) !bool {
+        const spec = try parseDomainSpec(mech, 2, domain); // "mx".len == 2
+        if (parseIp6(ip_addr)) |client6| {
+            var addrs6: std.ArrayList([16]u8) = .empty;
+            defer addrs6.deinit(self.allocator);
+            dnsQueryMxAddrs6(spec.domain, &addrs6, self.allocator) catch |err| switch (err) {
+                error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
+                error.LookupLimitExceeded => return error.LookupLimitExceeded,
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            if (addrs6.items.len == 0) {
+                void_lookups.* += 1;
+                if (void_lookups.* > 2) return error.LookupLimitExceeded;
+            }
+            return matchAnyAddr6(client6, addrs6.items, spec.prefix6);
+        }
         var addrs: std.ArrayList([4]u8) = .empty;
         defer addrs.deinit(self.allocator);
         dnsQueryMxAddrs(spec.domain, &addrs, self.allocator) catch |err| switch (err) {
             error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
+            error.LookupLimitExceeded => return error.LookupLimitExceeded,
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
-        return self.matchAnyAddr(ip_addr, addrs.items, spec.prefix);
+        if (addrs.items.len == 0) {
+            void_lookups.* += 1;
+            if (void_lookups.* > 2) return error.LookupLimitExceeded;
+        }
+        return self.matchAnyAddr(ip_addr, addrs.items, spec.prefix4);
+    }
+
+    fn matchAnyAddr6(addr_bytes: [16]u8, nets: []const [16]u8, prefix_len: u8) bool {
+        for (nets) |net_bytes| {
+            var bits_left: u16 = prefix_len;
+            var i: usize = 0;
+            var matched = true;
+            while (i < 16) : (i += 1) {
+                if (bits_left == 0) break;
+                if (bits_left >= 8) {
+                    if (addr_bytes[i] != net_bytes[i]) {
+                        matched = false;
+                        break;
+                    }
+                    bits_left -= 8;
+                } else {
+                    const mask: u8 = @as(u8, 0xFF) << @intCast(8 - bits_left);
+                    if ((addr_bytes[i] & mask) != (net_bytes[i] & mask)) {
+                        matched = false;
+                        break;
+                    }
+                    bits_left = 0;
+                }
+            }
+            if (matched) return true;
+        }
+        return false;
     }
 
     fn matchAnyAddr(self: *SPFValidator, ip_addr: []const u8, addrs: []const [4]u8, prefix: u8) bool {
@@ -879,46 +1046,38 @@ pub const SPFValidator = struct {
         return false;
     }
 
-    fn matchIPv6(self: *SPFValidator, ip_addr: []const u8, ip_spec: []const u8) bool {
+    fn matchIPv6Strict(self: *SPFValidator, ip_addr: []const u8, ip_spec: []const u8) !bool {
         _ = self;
         var prefix_len: u8 = 128;
         var network = ip_spec;
         if (std.mem.indexOfScalar(u8, ip_spec, '/')) |slash_pos| {
             network = ip_spec[0..slash_pos];
-            prefix_len = std.fmt.parseInt(u8, ip_spec[slash_pos + 1 ..], 10) catch return false;
+            prefix_len = std.fmt.parseInt(u8, ip_spec[slash_pos + 1 ..], 10) catch return error.InvalidSPF;
+            if (prefix_len > 128) return error.InvalidSPF;
         }
-
+        const net_bytes: [16]u8 = parseIp6(network) orelse return error.InvalidSPF;
         const addr_bytes: [16]u8 = parseIp6(ip_addr) orelse return false;
-        const net_bytes: [16]u8 = parseIp6(network) orelse return false;
+        return matchAnyAddr6(addr_bytes, &.{net_bytes}, prefix_len);
+    }
 
-        var bits_left: u16 = prefix_len;
-        var i: usize = 0;
-        while (i < 16) : (i += 1) {
-            if (bits_left == 0) break;
-            if (bits_left >= 8) {
-                if (addr_bytes[i] != net_bytes[i]) return false;
-                bits_left -= 8;
-            } else {
-                const mask: u8 = @as(u8, 0xFF) << @intCast(8 - bits_left);
-                if ((addr_bytes[i] & mask) != (net_bytes[i] & mask)) return false;
-                bits_left = 0;
-            }
+    fn matchIPv4Strict(self: *SPFValidator, ip_addr: []const u8, ip_spec: []const u8) !bool {
+        var prefix_len: u8 = 32;
+        var network = ip_spec;
+        if (std.mem.indexOfScalar(u8, ip_spec, '/')) |slash_pos| {
+            network = ip_spec[0..slash_pos];
+            prefix_len = std.fmt.parseInt(u8, ip_spec[slash_pos + 1 ..], 10) catch return error.InvalidSPF;
+            if (prefix_len > 32) return error.InvalidSPF;
         }
-        return true;
+        if (parseIp4(network) == null) return error.InvalidSPF;
+        return self.matchCIDR(ip_addr, network, prefix_len);
+    }
+
+    fn matchIPv6(self: *SPFValidator, ip_addr: []const u8, ip_spec: []const u8) bool {
+        return self.matchIPv6Strict(ip_addr, ip_spec) catch false;
     }
 
     fn matchIPv4(self: *SPFValidator, ip_addr: []const u8, ip_spec: []const u8) bool {
-        // Handle CIDR notation (e.g., 192.168.1.0/24)
-        if (std.mem.indexOf(u8, ip_spec, "/")) |slash_pos| {
-            const network = ip_spec[0..slash_pos];
-            const prefix_len_str = ip_spec[slash_pos + 1 ..];
-            const prefix_len = std.fmt.parseInt(u8, prefix_len_str, 10) catch return false;
-
-            return self.matchCIDR(ip_addr, network, prefix_len);
-        }
-
-        // Exact match
-        return std.mem.eql(u8, ip_addr, ip_spec);
+        return self.matchIPv4Strict(ip_addr, ip_spec) catch false;
     }
 
     fn matchCIDR(self: *SPFValidator, ip_addr: []const u8, network: []const u8, prefix_len: u8) bool {
@@ -1054,20 +1213,29 @@ test "SPF neutral qualifier, case-insensitive mechanisms, and deferred redirect"
 
     // ? qualifier must return .neutral immediately instead of falling through to -all
     var lookups: u32 = 0;
-    const neutral_res = try validator.evaluateSPF("v=spf1 ?ip4:192.0.2.1 -all", "192.0.2.1", "example.com", &lookups);
+    var voids: u32 = 0;
+    const neutral_res = try validator.evaluateSPF("v=spf1 ?ip4:192.0.2.1 -all", "192.0.2.1", "example.com", &lookups, &voids);
     try testing.expectEqual(SPFResult.neutral, neutral_res);
 
     // Case-insensitive version and mechanism names
     lookups = 0;
-    const upper_res = try validator.evaluateSPF("V=SPF1 IP4:192.0.2.0/24 -ALL", "192.0.2.42", "example.com", &lookups);
+    voids = 0;
+    const upper_res = try validator.evaluateSPF("V=SPF1 IP4:192.0.2.0/24 -ALL", "192.0.2.42", "example.com", &lookups, &voids);
     try testing.expectEqual(SPFResult.pass, upper_res);
 
     // redirect= before a matching mechanism is ignored (RFC 7208 §6.1)
     lookups = 0;
-    const redir_ignored = try validator.evaluateSPF("v=spf1 redirect=nonexistent.invalid ip4:192.0.2.1 -all", "192.0.2.1", "example.com", &lookups);
+    voids = 0;
+    const redir_ignored = try validator.evaluateSPF("v=spf1 redirect=nonexistent.invalid ip4:192.0.2.1 -all", "192.0.2.1", "example.com", &lookups, &voids);
     try testing.expectEqual(SPFResult.pass, redir_ignored);
 
-    // Duplicate redirect= is a permerror (InvalidSPF)
+    // Duplicate redirect=, unknown mechanism, and invalid CIDRs are permerror (InvalidSPF)
     lookups = 0;
-    try testing.expectError(error.InvalidSPF, validator.evaluateSPF("v=spf1 redirect=a.example redirect=b.example", "192.0.2.1", "example.com", &lookups));
+    voids = 0;
+    try testing.expectError(error.InvalidSPF, validator.evaluateSPF("v=spf1 redirect=a.example redirect=b.example", "192.0.2.1", "example.com", &lookups, &voids));
+    try testing.expectError(error.InvalidSPF, validator.evaluateSPF("v=spf1 bogusmech -all", "192.0.2.1", "example.com", &lookups, &voids));
+    try testing.expectError(error.InvalidSPF, validator.evaluateSPF("v=spf1 ip4:192.0.2.1/33 -all", "192.0.2.1", "example.com", &lookups, &voids));
+    try testing.expectError(error.InvalidSPF, validator.evaluateSPF("v=spf1 ip6:2001::db8::1 -all", "2001:db8::1", "example.com", &lookups, &voids));
+    try testing.expect(parseIp6("2001::db8::1") == null);
+    try testing.expectError(error.DNSFormatError, skipName(&[_]u8{ 0x40, 'a', 0 }, 0));
 }

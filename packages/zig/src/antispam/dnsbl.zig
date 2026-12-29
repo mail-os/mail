@@ -162,8 +162,12 @@ pub const DnsblChecker = struct {
     /// 127/8 -- MUST NOT be treated as a hit, otherwise a DNSBL that returns a
     /// catch-all address would cause every IP to be flagged as blacklisted.
     fn lookupDns(self: *DnsblChecker, hostname: []const u8) !bool {
-        // Add null terminator for C string
-        const hostname_z = try self.allocator.dupeSentinel(u8, hostname, 0);
+        // Append trailing '.' to force FQDN resolution and avoid /etc/resolv.conf
+        // search-domain expansion on every NXDOMAIN.
+        const hostname_z = if (hostname.len > 0 and hostname[hostname.len - 1] == '.')
+            try self.allocator.dupeSentinel(u8, hostname, 0)
+        else
+            try std.fmt.allocPrintSentinel(self.allocator, "{s}.", .{hostname}, 0);
         defer self.allocator.free(hostname_z);
 
         // Try to resolve the hostname (A records only)
@@ -176,7 +180,9 @@ pub const DnsblChecker = struct {
         const rc = std.c.getaddrinfo(hostname_z.ptr, null, &hints, &result);
         defer if (result) |r| std.c.freeaddrinfo(r);
 
-        // rc != 0 means the name did not resolve (NXDOMAIN etc.) => not listed.
+        // Transient DNS failures must not be cached as "clean" for 5 minutes.
+        if (rc == .AGAIN) return error.TransientDnsFailure;
+        // Other non-zero codes (e.g. NONAME / NXDOMAIN) mean not listed.
         if (@backingInt(rc) != 0) return false;
 
         // Walk the result list and look for an A record in 127.0.0.0/8.

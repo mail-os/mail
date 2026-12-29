@@ -235,6 +235,14 @@ pub const MTASTSPolicyCache = struct {
         });
     }
 
+    pub fn getMode(self: *MTASTSPolicyCache, domain: []const u8) ?MTASTSMode {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.entries.getPtr(domain) orelse return null;
+        if (entry.policy.isExpired()) return null;
+        return entry.policy.mode;
+    }
+
     pub fn get(self: *MTASTSPolicyCache, domain: []const u8) ?*const MTASTSPolicy {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -439,6 +447,7 @@ pub const MTASTSValidator = struct {
         var policy = MTASTSPolicy.init(self.allocator);
         errdefer policy.deinit();
 
+        var saw_mode = false;
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");
@@ -453,6 +462,7 @@ pub const MTASTSValidator = struct {
                 policy.version = dup;
             } else if (std.mem.eql(u8, key, "mode")) {
                 policy.mode = MTASTSMode.fromString(val) orelse return error.InvalidPolicyMode;
+                saw_mode = true;
             } else if (std.mem.eql(u8, key, "mx")) {
                 if (!isValidMxPattern(val)) return error.InvalidMxPattern;
                 const dup = try self.allocator.dupe(u8, val);
@@ -466,6 +476,8 @@ pub const MTASTSValidator = struct {
 
         if (policy.version.len == 0 or !std.mem.eql(u8, policy.version, "STSv1"))
             return error.InvalidPolicyVersion;
+        if (!saw_mode)
+            return error.InvalidPolicyMode;
         if (policy.mode != .none and policy.mx_patterns.items.len == 0)
             return error.MissingMxPatterns;
         if (policy.max_age == 0 and policy.mode != .none)
@@ -486,7 +498,7 @@ pub const MTASTSValidator = struct {
 
     /// Returns whether TLS should be required for delivery to this domain
     pub fn shouldEnforceTLS(self: *MTASTSValidator, domain: []const u8) !bool {
-        if (self.cache.get(domain)) |cached| return cached.mode == .enforce;
+        if (self.cache.getMode(domain)) |mode| return mode == .enforce;
         const maybe = self.checkPolicy(domain) catch return false;
         if (maybe) |p| {
             var policy = p;
@@ -530,15 +542,7 @@ pub const MTASTSValidator = struct {
     }
 
     fn clonePolicy(self: *MTASTSValidator, src: *const MTASTSPolicy) !MTASTSPolicy {
-        var p = MTASTSPolicy.init(self.allocator);
-        errdefer p.deinit();
-        p.version = try self.allocator.dupe(u8, src.version);
-        p.mode = src.mode;
-        p.max_age = src.max_age;
-        p.policy_id = try self.allocator.dupe(u8, src.policy_id);
-        p.fetched_at = src.fetched_at;
-        for (src.mx_patterns.items) |pat| try p.mx_patterns.append(self.allocator, try self.allocator.dupe(u8, pat));
-        return p;
+        return clonePolicyWith(self.allocator, src);
     }
 };
 
@@ -547,8 +551,10 @@ pub const MTASTSValidator = struct {
 // =============================================================================
 
 /// Match MX hostname against a pattern. Wildcards (*.example.com) match exactly
-/// one DNS label prefix. Case-insensitive.
-pub fn matchesMxPattern(hostname: []const u8, pattern: []const u8) bool {
+/// one DNS label prefix. Case-insensitive, tolerating FQDN trailing dots.
+pub fn matchesMxPattern(raw_hostname: []const u8, raw_pattern: []const u8) bool {
+    const hostname = std.mem.trimEnd(u8, raw_hostname, ".");
+    const pattern = std.mem.trimEnd(u8, raw_pattern, ".");
     if (hostname.len == 0 or pattern.len == 0) return false;
     if (std.ascii.eqlIgnoreCase(hostname, pattern)) return true;
 

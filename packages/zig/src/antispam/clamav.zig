@@ -188,7 +188,7 @@ pub const ScanStats = struct {
 pub const ClamAVScanner = struct {
     allocator: std.mem.Allocator,
     config: Config,
-    enabled: bool = true,
+    enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     stats: ScanStats = .{},
     mutex: mutex_compat.Mutex = .{},
 
@@ -228,7 +228,7 @@ pub const ClamAVScanner = struct {
     /// Scan a message. The only error is running out of memory for the signature
     /// name; every scanner failure is a `Verdict`. Free the verdict with `deinit`.
     pub fn scanMessage(self: *ClamAVScanner, message: []const u8) std.mem.Allocator.Error!Verdict {
-        if (!self.enabled) return .skipped;
+        if (!self.enabled.load(.acquire)) return .skipped;
         const verdict = try self.scan(message);
         self.record(verdict);
         switch (verdict) {
@@ -341,7 +341,7 @@ pub const ClamAVScanner = struct {
     }
 
     pub fn setEnabled(self: *ClamAVScanner, enabled: bool) void {
-        self.enabled = enabled;
+        self.enabled.store(enabled, .release);
     }
 };
 
@@ -371,7 +371,7 @@ pub fn parseScanReply(allocator: std.mem.Allocator, reply: []const u8) std.mem.A
     const error_suffix = " ERROR";
     if (std.mem.endsWith(u8, reply, found_suffix)) {
         const body = reply[0 .. reply.len - found_suffix.len];
-        const separator = std.mem.lastIndexOf(u8, body, ": ") orelse return .{ .unavailable = .protocol_error };
+        const separator = std.mem.indexOf(u8, body, ": ") orelse return .{ .unavailable = .protocol_error };
         const name = std.mem.trim(u8, body[separator + 2 ..], " ");
         if (name.len == 0) return .{ .unavailable = .protocol_error };
         return .{ .infected = try allocator.dupe(u8, name) };
