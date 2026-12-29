@@ -146,24 +146,12 @@ const Collector = struct {
         }
     }
 
-    const preview_body_cap: usize = 16 * 1024;
-
     fn body(self: *Collector, b: mime.lib.Body) !void {
         if (b.raw or b.region != .content) return;
         const slot = &self.slots[b.part.depth];
         if (slot.skipped or b.part.kind != .leaf) return;
         const has_file = slot.file != null and self.mode == .full;
         if (!has_file and slot.display == .none and slot.method == null and !slot.encoded_multipart) return;
-        // Metadata mode needs no display body bytes; preview mode only needs a bounded prefix.
-        if (!has_file and slot.method == null and !slot.encoded_multipart and slot.display != .none) {
-            if (self.mode == .metadata) return;
-            if (self.mode == .preview) {
-                if (slot.bytes.items.len >= preview_body_cap) return;
-                const take = @min(b.bytes.len, preview_body_cap - slot.bytes.items.len);
-                try slot.bytes.appendSlice(self.a, b.bytes[0..take]);
-                return;
-            }
-        }
         // Calendar delivery reads only bounded calendar payloads. The walker
         // can continue counting larger files without retaining their content.
         if (!has_file and slot.display == .none and !slot.encoded_multipart and
@@ -275,4 +263,19 @@ test "named multipart stays opaque at a closing delimiter without a final newlin
     const metadata = try extract(arena.allocator(), message, .metadata);
     try std.testing.expectEqual(attachment_body.len, metadata.attachments[0].size);
     try std.testing.expectEqualStrings("", metadata.attachments[0].data);
+}
+
+test "search and clip modes keep the complete display text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // The search index reads metadata mode. IMAP search and private clips read
+    // preview mode. Text past any prefix still has to be found and quoted.
+    var message: std.ArrayList(u8) = .empty;
+    try message.appendSlice(arena.allocator(), "Content-Type: text/plain; charset=utf-8\r\n\r\n");
+    for (0..1024) |_| try message.appendSlice(arena.allocator(), "Notes for the next meeting.\r\n");
+    try message.appendSlice(arena.allocator(), "The rare planning memo.\r\n");
+    for ([_]Mode{ .metadata, .preview, .full }) |mode| {
+        const parts = try extract(arena.allocator(), message.items, mode);
+        try std.testing.expect(std.mem.indexOf(u8, parts.text, "rare planning memo") != null);
+    }
 }
