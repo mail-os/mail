@@ -15,6 +15,8 @@ describe('reset links', () => {
 
   test('explain failures without telling anything about the mailbox', () => {
     expect(resetErrorMessage(400)).toContain('invalid, already used or expired')
+    expect(resetErrorMessage(400, 'fallback', 'invalid_token')).toContain('invalid, already used or expired')
+    expect(resetErrorMessage(400, 'Password is too long.', 'bad_request')).toBe('Password is too long.')
     expect(resetErrorMessage(429)).toContain('wait')
     expect(resetErrorMessage(500, 'fallback')).toBe('fallback')
   })
@@ -25,6 +27,7 @@ describe('new password', () => {
     expect(newPasswordProblem('short', 'short')).toContain('12')
     expect(newPasswordProblem('long-enough-pass', 'different-pass!')).toContain('do not match')
     expect(newPasswordProblem('x'.repeat(1025), 'x'.repeat(1025))).toContain('1024')
+    expect(newPasswordProblem('é'.repeat(513), 'é'.repeat(513))).toContain('1024')
     expect(newPasswordProblem('long-enough-pass', 'long-enough-pass')).toBe('')
   })
 })

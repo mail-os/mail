@@ -9,7 +9,12 @@ let pageReads = new AbortController()
 export function cancelMailReads(event: Event): void {
   // WebKit cancels outstanding fetches before pagehide. If the page asked
   // the browser to confirm leaving, wait until it actually leaves.
-  if (!event.defaultPrevented) pageReads.abort()
+  if (event.defaultPrevented) return
+  pageReads.abort()
+  // Rotate immediately so cancelled navigations, attachment downloads, or
+  // external protocol links (which fire beforeunload without pagehide) never
+  // leave subsequent GET/HEAD requests permanently attached to an aborted signal.
+  pageReads = new AbortController()
 }
 
 export function restoreMailReads(event: PageTransitionEvent): void {

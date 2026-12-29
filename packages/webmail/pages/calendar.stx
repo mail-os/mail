@@ -195,7 +195,7 @@ onUnmounted(() => { destroy(); destroyReminders() })
         <button :if="!selectedShare" type="button" class="wm-action" :aria-expanded="taskPanelOpen" aria-controls="calendar-tasks" :disabled="taskBusy || toolsBusy" @click="changeTasksPanel()"><span class="mail-icon" data-icon="checklist" aria-hidden="true"></span>Tasks</button>
         <button :if="!selectedShare" type="button" class="wm-action" :aria-expanded="toolsOpen" aria-controls="calendar-tools" :disabled="toolsBusy || taskBusy" @click="changeToolsPanel()"><span class="mail-icon" data-icon="bookmark" aria-hidden="true"></span>Personal tools</button>
         <button :if="canCreateEvent" class="wm-action calendar-primary calendar-header-create-desktop" @click="openNewEvent()"><span class="mail-icon" data-icon="plus" aria-hidden="true"></span>New event</button>
-        <a :if="calendarExport" class="wm-action" :href="calendarExport"><span class="mail-icon" data-icon="download" aria-hidden="true"></span>Download .ics</a>
+        <a :if="calendarExport" class="wm-action" :href="calendarExport" download="calendar.ics"><span class="mail-icon" data-icon="download" aria-hidden="true"></span>Download .ics</a>
       </div>
     </div>
   </header>

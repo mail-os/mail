@@ -129,6 +129,8 @@ export function useDraftAutosave(options: Options) {
     schedule(0)
   }
 
+  function cancel(): void { clearTimeout(timer) }
+
   function destroy(): void { destroyed = true; clearTimeout(timer); stopEffect() }
-  return { id, uid, revision, status, error, conflict, dirty, saving, savedAt, flush, flushAll, restore, saveCopy, schedule, destroy }
+  return { id, uid, revision, status, error, conflict, dirty, saving, savedAt, flush, flushAll, restore, saveCopy, schedule, cancel, destroy }
 }

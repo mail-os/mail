@@ -68,7 +68,7 @@ async function choosePassword() {
   try {
     const { ok, status, result } = await post('/webmail/auth/reset', { token: token(), password: password() })
     if (ok) { password.set(''); confirmation.set(''); account.set(result.account || account()); mode.set('done'); return }
-    error.set(resetErrorMessage(status, result.message || 'The password could not be changed. Please try again.'))
+    error.set(resetErrorMessage(status, result.message || 'The password could not be changed. Please try again.', result.code))
     if (status === 400 && result.code === 'invalid_token') mode.set('invalid')
   }
   catch { error.set('Could not reach the server. Please try again.') }
