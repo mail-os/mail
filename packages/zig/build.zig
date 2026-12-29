@@ -146,6 +146,7 @@ pub fn build(b: *std.Build) void {
     // The coverage job runs the test programs itself: tracing `zig build test`
     // would measure the build runner rather than the tests it starts.
     const test_bins_step = b.step("test-bins", "Install the unit and RFC test programs to zig-out/test-bin");
+    const test_llvm = b.option(bool, "test-llvm", "Compile the unit and RFC tests with LLVM");
 
     // Add tests for each module
     const test_files = [_][]const u8{
@@ -216,6 +217,7 @@ pub fn build(b: *std.Build) void {
         linkVendoredSqlite(b, test_module, sqlite_lib);
 
         const unit_tests = b.addTest(.{
+            .use_llvm = test_llvm,
             .root_module = test_module,
             .filters = if (test_filter) |filter| &.{filter} else if (std.mem.eql(u8, test_file, "src/security_regression_test.zig")) &.{"security:"} else &.{},
         });
@@ -256,6 +258,7 @@ pub fn build(b: *std.Build) void {
         test_module.addImport("mail", mail_test_module);
 
         const compliance_tests = b.addTest(.{
+            .use_llvm = test_llvm,
             .root_module = test_module,
         });
 
