@@ -173,7 +173,9 @@ pub fn isValidFolderName(name: []const u8) bool {
     if (name[0] == '.') return false;
     if (std.ascii.eqlIgnoreCase(name, "new") or
         std.ascii.eqlIgnoreCase(name, "cur") or
-        std.ascii.eqlIgnoreCase(name, "tmp")) return false;
+        std.ascii.eqlIgnoreCase(name, "tmp") or
+        std.ascii.eqlIgnoreCase(name, "Screening") or
+        std.ascii.eqlIgnoreCase(name, "Declined")) return false;
     return true;
 }
 
@@ -1451,6 +1453,17 @@ pub fn moveMessage(
 
 pub fn moveMessageLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, src_folder: []const u8, uid: i64, dst_folder: []const u8) !i64 {
     return moveWithFeedbackLocked(allocator, db, user, src_folder, uid, dst_folder, null);
+}
+
+pub fn moveReviewMessageLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, src_folder: []const u8, uid: i64, dst_folder: []const u8) !i64 {
+    const valid_src = std.mem.eql(u8, src_folder, "Screening") or std.mem.eql(u8, src_folder, "Declined");
+    const valid_dst = std.mem.eql(u8, dst_folder, "INBOX") or std.mem.eql(u8, dst_folder, "Declined") or std.mem.eql(u8, dst_folder, "Trash");
+    if (!valid_src or !valid_dst) return MaildirError.InvalidFolderName;
+    if (std.mem.eql(u8, src_folder, dst_folder)) return uid;
+    _ = db.getOrCreateMailbox(user, src_folder) catch {};
+    _ = db.getOrCreateMailbox(user, dst_folder) catch {};
+    const ref = (try findByUid(allocator, db, user, src_folder, uid)) orelse return MaildirError.MessageNotFound;
+    return moveFileLocked(allocator, db, user, src_folder, ref, dst_folder, null);
 }
 
 pub fn moveWithFeedbackLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, src_folder: []const u8, uid: i64, dst_folder: []const u8, junk: ?message_refs.JunkChange) !i64 {

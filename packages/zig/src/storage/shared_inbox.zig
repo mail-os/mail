@@ -80,6 +80,7 @@ const selectInboxes =
     \\JOIN users viewer ON viewer.id IN (source.id,teammate.id) AND viewer.enabled=1
     \\JOIN mail_team_members m ON m.team_id=g.team_id AND m.user_id=viewer.id
     \\WHERE viewer.username=?1 AND g.scope='mailbox' AND g.resource=''
+    \\AND NOT EXISTS (SELECT 1 FROM provisioned_mailboxes p WHERE p.user_id=source.id AND p.mailbox=source.username AND p.read_until<=unixepoch())
 ;
 pub const Inbox = struct { team: []const u8, name: []const u8, id: []const u8, address: []const u8 };
 pub const Source = struct { username: []const u8, address: []const u8, can_manage: bool };

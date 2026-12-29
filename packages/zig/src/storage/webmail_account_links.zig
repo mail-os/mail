@@ -31,10 +31,11 @@ const available =
     \\SELECT l.id,u.username,u.email,l.source_session
     \\FROM webmail_account_links l
     \\JOIN webmail_sessions root ON root.session_id=l.owner_session
-    \\JOIN users owner ON owner.username=root.username AND owner.enabled=1
+    \\JOIN users owner ON owner.username=root.username AND owner.enabled=1 AND owner.password_change_required=0
     \\JOIN webmail_sessions source ON source.session_id=l.source_session
-    \\JOIN users u ON u.id=l.source_user_id AND u.username=source.username AND u.enabled=1
+    \\JOIN users u ON u.id=l.source_user_id AND u.username=source.username AND u.enabled=1 AND u.password_change_required=0
     \\WHERE root.expires_at>?1 AND source.expires_at>?1
+    \\AND root.created_at+2592000>?1 AND source.created_at+2592000>?1
     \\AND NOT EXISTS (SELECT 1 FROM provisioned_mailboxes p WHERE p.user_id=owner.id AND p.mailbox=owner.username AND p.read_until<=?1)
     \\AND NOT EXISTS (SELECT 1 FROM provisioned_mailboxes p WHERE p.user_id=u.id AND p.mailbox=u.username AND p.read_until<=?1)
 ;
