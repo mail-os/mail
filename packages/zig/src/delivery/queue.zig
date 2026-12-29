@@ -343,11 +343,22 @@ pub const MessageQueue = struct {
 
         const i = self.index.get(id) orelse return error.MessageNotFound;
         const msg = self.messages.items[i];
+        // Delete from database before mutating in-memory terminal state so a
+        // transient SQLITE_BUSY never strands a `.delivered` entry in memory.
+        var db_err: ?anyerror = null;
+        for (0..3) |attempt| {
+            self.deleteFromDB(id, true) catch |err| {
+                db_err = err;
+                if (attempt < 2) time_compat.sleepMs(25);
+                continue;
+            };
+            db_err = null;
+            break;
+        }
+        if (db_err) |err| return err;
+
         msg.status = .delivered;
         msg.updated_at = time_compat.timestamp();
-
-        // Delete from database
-        try self.deleteFromDB(id, true);
 
         // Remove from queue after successful delivery
         self.removeAt(i);
@@ -372,10 +383,20 @@ pub const MessageQueue = struct {
         const now = time_compat.timestamp();
 
         if (msg.attempts >= msg.max_attempts) {
-            // Permanent failure: never re-queue as `.retry` if DB cleanup fails.
+            // Permanent failure: delete from DB before removing from memory.
+            var db_err: ?anyerror = null;
+            for (0..3) |attempt| {
+                self.deleteFromDB(id, false) catch |err| {
+                    db_err = err;
+                    if (attempt < 2) time_compat.sleepMs(25);
+                    continue;
+                };
+                db_err = null;
+                break;
+            }
+            if (db_err) |err| return err;
             msg.status = .failed;
             msg.updated_at = now;
-            try self.deleteFromDB(id, false);
             self.removeAt(i);
             return .permanent;
         }

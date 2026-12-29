@@ -447,7 +447,11 @@ fn listEmlFilesInternal(allocator: std.mem.Allocator, dir_path: []const u8, comp
 
     const dir = std.c.opendir(path_z) orelse {
         const code: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
-        return if (code == .NOENT) error.FileNotFound else error.DirectoryReadFailed;
+        return switch (code) {
+            .NOENT => error.FileNotFound,
+            .NOTDIR => error.NotDir,
+            else => error.DirectoryReadFailed,
+        };
     };
     defer _ = std.c.closedir(dir);
 

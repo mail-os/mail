@@ -45,7 +45,7 @@ pub fn source(a: Allocator, db: *Database, user: []const u8, parent: []const u8,
         const tmp = scratch.allocator();
         const subdir = try std.fmt.allocPrint(tmp, "{s}/{s}", .{ root, dir });
         const files = fs.listEmlFiles(tmp, subdir) catch |err| {
-            if (entry.type == std.c.DT.UNKNOWN and err == error.FileNotFound) continue;
+            if (entry.type == std.c.DT.UNKNOWN and (err == error.FileNotFound or err == error.NotDir)) continue;
             return err;
         };
         for (files) |filename| {

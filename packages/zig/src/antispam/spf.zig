@@ -556,8 +556,9 @@ pub fn dnsQueryMxRecords(allocator: std.mem.Allocator, name: []const u8) DnsErro
             const rdata_off = @intFromPtr(rdata.ptr) - @intFromPtr(msg.ptr);
             var namebuf: [256]u8 = undefined;
             const nlen = readNameInto(msg, rdata_off + 2, &namebuf) catch return;
-            if (nlen == 0) return;
-            const host = try self.allocator.dupe(u8, namebuf[0..nlen]);
+            // RFC 7505 Null MX (`MX 0 .`) decodes to length 0; preserve "." so
+            // outbound callers can distinguish Null MX from missing MX records.
+            const host = try self.allocator.dupe(u8, if (nlen == 0) "." else namebuf[0..nlen]);
             errdefer self.allocator.free(host);
             try self.list.append(self.allocator, .{ .preference = pref, .host = host });
         }

@@ -211,6 +211,9 @@ pub fn dispatchExternal(a: std.mem.Allocator, cfg: Delivery, provider: smtp_prov
     });
     var notice: ?[]const u8 = null;
     smtp_provider.submit(a, provider, .{ .db = db, .delivery_id = id }, cfg.hostname, from, recipients, raw) catch |err| {
+        // Transition any targets that never reached DATA out of remote_unattempted
+        // so failed submissions cannot permanently stall hosted account erasure.
+        db.failAllUnattemptedInteractiveRecipients(id) catch {};
         notice = switch (err) {
             error.ProviderUnavailable => "The external SMTP provider did not complete this submission.",
             error.ProviderTlsUnavailable => "The external SMTP provider could not be verified over TLS.",

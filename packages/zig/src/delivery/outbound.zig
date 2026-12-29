@@ -321,6 +321,71 @@ fn deliverDirect(
     };
 }
 
+/// Reject private, loopback, link-local, CGNAT, multicast, and unspecified
+/// IPv4 addresses for outbound direct SMTP to prevent SSRF and self-delivery
+/// loops when recipient domains publish hostile MX/A records.
+fn isBlockedOutboundIpv4(ip: [4]u8) bool {
+    if (std.c.getenv("SMTP_ALLOW_PRIVATE_MX")) |v| {
+        if (std.mem.eql(u8, std.mem.sliceTo(v, 0), "1")) return false;
+    }
+    return ip[0] == 0 or // 0.0.0.0/8 unspecified
+        ip[0] == 10 or // 10.0.0.0/8 RFC 1918
+        ip[0] == 127 or // 127.0.0.0/8 loopback
+        (ip[0] == 100 and (ip[1] & 0xC0) == 64) or // 100.64.0.0/10 CGNAT
+        (ip[0] == 169 and ip[1] == 254) or // 169.254.0.0/16 link-local / IMDS
+        (ip[0] == 172 and ip[1] >= 16 and ip[1] <= 31) or // 172.16.0.0/12 RFC 1918
+        (ip[0] == 192 and ip[1] == 168) or // 192.168.0.0/16 RFC 1918
+        ip[0] >= 224; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+}
+
+fn connectOutboundMx(mx_host_z: [:0]const u8, mx_host: []const u8) !std.posix.socket_t {
+    const hints = std.mem.zeroInit(std.c.addrinfo, .{
+        .family = std.posix.AF.INET,
+        .socktype = std.posix.SOCK.STREAM,
+    });
+
+    var result: ?*std.c.addrinfo = null;
+    const gai_ret = std.c.getaddrinfo(mx_host_z.ptr, "25", &hints, &result);
+    if (@backingInt(gai_ret) != 0 or result == null) {
+        std.log.err("Failed to resolve MX host {s}", .{mx_host});
+        return error.MxResolutionFailed;
+    }
+    defer std.c.freeaddrinfo(result.?);
+
+    var saw_address = false;
+    var saw_allowed = false;
+    var cur = result;
+    while (cur) |entry| : (cur = entry.next) {
+        const addr = entry.addr orelse continue;
+        if (entry.family != std.posix.AF.INET or entry.addrlen < @sizeOf(std.posix.sockaddr.in)) continue;
+        saw_address = true;
+        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(addr));
+        const ip: [4]u8 = @bitCast(sin.addr);
+        if (isBlockedOutboundIpv4(ip)) {
+            std.log.warn("Skipping private/loopback MX IP {d}.{d}.{d}.{d} for {s}", .{ ip[0], ip[1], ip[2], ip[3], mx_host });
+            continue;
+        }
+        saw_allowed = true;
+
+        const sock = try socket_compat.openOutboundIpv4();
+        const tv: std.posix.timeval = .{ .sec = 30, .usec = 0 };
+        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+
+        if (std.c.connect(sock, addr, entry.addrlen) == 0) {
+            return sock;
+        }
+        _ = std.c.close(sock);
+    }
+
+    if (saw_address and !saw_allowed) {
+        std.log.err("Refusing delivery to {s}: all resolved MX addresses are private or loopback", .{mx_host});
+        return error.MxResolutionFailed;
+    }
+    std.log.err("Failed to connect to MX host {s}:25", .{mx_host});
+    return error.MxConnectFailed;
+}
+
 /// One delivery attempt to `mx_host` on port 25. When `attempt_tls` is set and
 /// the server advertises STARTTLS, the connection is upgraded before MAIL FROM.
 /// Returns error.TlsHandshakeFallback when STARTTLS was negotiated (server said
@@ -338,32 +403,8 @@ fn deliverOnce(
     const mx_host_z = try allocator.dupeSentinel(u8, mx_host, 0);
     defer allocator.free(mx_host_z);
 
-    // Resolve hostname to IP using getaddrinfo
-    const hints = std.mem.zeroInit(std.c.addrinfo, .{
-        .family = std.posix.AF.INET,
-        .socktype = std.posix.SOCK.STREAM,
-    });
-
-    var result: ?*std.c.addrinfo = null;
-    const gai_ret = std.c.getaddrinfo(mx_host_z.ptr, "25", &hints, &result);
-    if (@backingInt(gai_ret) != 0 or result == null) {
-        std.log.err("Failed to resolve MX host {s}", .{mx_host});
-        return error.MxResolutionFailed;
-    }
-    defer std.c.freeaddrinfo(result.?);
-
-    const sock = try socket_compat.openOutboundIpv4();
+    const sock = try connectOutboundMx(mx_host_z, mx_host);
     defer _ = std.c.close(sock);
-
-    // Set socket timeout (30 seconds)
-    const tv: std.posix.timeval = .{ .sec = 30, .usec = 0 };
-    std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-    std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
-
-    if (std.c.connect(sock, result.?.addr.?, result.?.addrlen) < 0) {
-        std.log.err("Failed to connect to MX host {s}:25", .{mx_host});
-        return error.MxConnectFailed;
-    }
 
     if (!isSafeEnvelopeFrom(from) or !isSafeAddress(to) or !isSafeHostname(our_hostname)) {
         return error.InvalidAddress;
@@ -546,8 +587,17 @@ fn lookupMx(allocator: std.mem.Allocator, domain: []const u8) ![]u8 {
         return try allocator.dupe(u8, domain);
     }
 
-    if (cache_key) |key| dns_cache.put(key, records[0].host, dns_cache.positive_ttl);
-    return try allocator.dupe(u8, records[0].host);
+    // RFC 7505 Null MX (`MX 0 .`) explicitly signals that the domain accepts
+    // no email; never fall back to the domain's A record.
+    if (records.len == 1 and records[0].preference == 0 and std.mem.eql(u8, records[0].host, ".")) {
+        return error.SmtpRecipientRejected;
+    }
+    for (records) |rec| {
+        if (std.mem.eql(u8, rec.host, ".")) continue;
+        if (cache_key) |key| dns_cache.put(key, rec.host, dns_cache.positive_ttl);
+        return try allocator.dupe(u8, rec.host);
+    }
+    return error.SmtpRecipientRejected;
 }
 
 /// Deliver an email via AWS SES.

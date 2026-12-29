@@ -2832,6 +2832,46 @@ pub const Database = struct {
         try tx.commit();
     }
 
+    /// Transition specific recipients that were rejected before DATA (e.g. RCPT TO 4xx/5xx)
+    /// from `remote_unattempted` to `remote_failed` so they do not stall erasure checks.
+    pub fn failUnattemptedInteractiveRecipients(self: *Database, id: []const u8, recipients: []const []const u8) !void {
+        if (recipients.len == 0) return;
+        var tx = try self.beginTransaction(.write);
+        defer tx.deinit();
+        {
+            const stmt = try tx.prepare(
+                \\UPDATE accepted_mail_targets SET outcome='remote_failed'
+                \\WHERE delivery_id=?1 AND recipient=?2 AND outcome='remote_unattempted'
+            );
+            defer stmt.finalize();
+            for (recipients) |recipient| {
+                try stmt.bind(1, id);
+                try stmt.bind(2, recipient);
+                _ = try stmt.step();
+                try stmt.reset();
+            }
+        }
+        try tx.commit();
+    }
+
+    /// Transition any remaining `remote_unattempted` recipients of `id` to
+    /// `remote_failed` after a failed provider attempt (leaving `remote_unknown`
+    /// and `remote_delivered` untouched).
+    pub fn failAllUnattemptedInteractiveRecipients(self: *Database, id: []const u8) !void {
+        var tx = try self.beginTransaction(.write);
+        defer tx.deinit();
+        {
+            const stmt = try tx.prepare(
+                \\UPDATE accepted_mail_targets SET outcome='remote_failed'
+                \\WHERE delivery_id=?1 AND outcome='remote_unattempted'
+            );
+            defer stmt.finalize();
+            try stmt.bind(1, id);
+            _ = try stmt.step();
+        }
+        try tx.commit();
+    }
+
     fn checkpointRecipient(stmt: Statement, id: []const u8, recipient: []const u8, phase: InteractivePhase) !void {
         try stmt.bind(1, id);
         try stmt.bind(2, recipient);

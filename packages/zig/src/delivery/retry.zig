@@ -102,6 +102,17 @@ pub fn start(
     }
     for (&s.threads) |*thread| thread.* = try std.Thread.spawn(.{}, workerLoop, .{s});
     state_mutex.lock();
+    if (state != null) {
+        state_mutex.unlock();
+        s.running.store(false, .release);
+        for (s.threads) |thread| if (thread) |worker| worker.join();
+        s.queue.deinit();
+        s.allocator.free(s.hostname);
+        if (s.extra_local_domains) |domains| s.allocator.free(domains);
+        s.allocator.free(s.ses_region);
+        s.allocator.destroy(s);
+        return;
+    }
     state = s;
     state_mutex.unlock();
 }
@@ -232,7 +243,9 @@ fn workerLoop(s: *State) void {
             continue;
         };
 
-        s.queue.markDelivered(msg.id) catch {};
+        s.queue.markDelivered(msg.id) catch |err| {
+            std.log.err("failed to mark queued delivery {s} as delivered: {}", .{ msg.id, err });
+        };
         if (to_copy) |t| std.log.info("queued delivery to {s} succeeded on retry", .{t});
     }
 }

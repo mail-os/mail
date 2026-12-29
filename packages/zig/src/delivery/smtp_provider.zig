@@ -65,13 +65,18 @@ pub fn submit(a: std.mem.Allocator, cfg: Config, journal: RecipientJournal, host
     if ((try command(&stream, &reply_buffer, mail_from)).code != 250) return error.ProviderEnvelopeRejected;
     var accepted: std.ArrayList([]const u8) = .empty;
     defer accepted.deinit(a);
+    var rejected: std.ArrayList([]const u8) = .empty;
+    defer rejected.deinit(a);
     for (recipients) |recipient| {
         const rcpt = try std.fmt.bufPrint(&address_command, "RCPT TO:<{s}>\r\n", .{recipient});
         switch ((try command(&stream, &reply_buffer, rcpt)).code) {
             250, 251, 252 => try accepted.append(a, recipient),
-            400...599 => {},
+            400...599 => try rejected.append(a, recipient),
             else => return error.ProviderUnavailable,
         }
+    }
+    if (rejected.items.len > 0) {
+        journal.db.failUnattemptedInteractiveRecipients(journal.delivery_id, rejected.items) catch {};
     }
     if (accepted.items.len == 0) return error.ProviderEnvelopeRejected;
     if ((try command(&stream, &reply_buffer, "DATA\r\n")).code != 354) return error.ProviderMessageRejected;
