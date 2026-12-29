@@ -2015,20 +2015,19 @@ pub const Session = struct {
         const spf_res = spf_v.validate(self.remote_addr, mail_from, helo) catch spf_mod.SPFResult.temperror;
 
         var dkim_v = dkim_mod.DKIMValidator.init(self.allocator);
-        const dkim_check = dkim_v.validateWithDomain(headers, body) catch
-            dkim_mod.DKIMValidator.DKIMCheck{ .result = .temperror, .domain = null };
+        var dkim_check = dkim_v.validateAllDomains(headers, body) catch
+            dkim_mod.DKIMValidator.DKIMAllCheck{ .result = .temperror, .domains = &.{} };
         const dkim_res = dkim_check.result;
-        defer if (dkim_check.domain) |d| self.allocator.free(d);
+        defer dkim_check.deinit(self.allocator);
 
         var arc_v = arc_mod.ARCValidator.init(self.allocator);
         const arc_res = arc_v.validateChain(headers) catch arc_mod.ARCResult.temperror;
 
-        // DMARC's DKIM alignment must compare the header-From domain against
-        // the signature's REAL d= domain (RFC 7489 §3.1.1) — previously the
-        // From domain was passed for both sides, making alignment vacuous.
-        const dkim_domain = dkim_check.domain orelse from_domain;
+        // DMARC's DKIM alignment checks EVERY verified d= signing domain
+        // (RFC 7489 §3.1.1) so dual-signed ESP mail passes when any valid
+        // signature aligns with Header-From.
         var dmarc_v = dmarc_mod.DMARCValidator.init(self.allocator);
-        const dmarc_eval = dmarc_v.validateWithPolicy(from_domain, spf_res, spf_domain, dkim_res, dkim_domain) catch
+        const dmarc_eval = dmarc_v.validateWithPolicyDomains(from_domain, spf_res, spf_domain, dkim_res, dkim_check.domains) catch
             dmarc_mod.DMARCValidator.DMARCEval{ .result = .temperror };
         const dmarc_res = dmarc_eval.result;
 

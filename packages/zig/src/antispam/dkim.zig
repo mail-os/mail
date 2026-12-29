@@ -163,6 +163,102 @@ pub const DKIMValidator = struct {
     /// body canonicalization is byte-exact. We reconstruct the CRLF form before
     /// hashing so simple-canon signatures (e.g. Stripe's `c=relaxed/simple`)
     /// verify instead of always failing the body hash.
+    pub const DKIMAllCheck = struct {
+        result: DKIMResult,
+        /// Owned list of every verified `d=` signing domain (deduplicated
+        /// case-insensitively). Allows DMARC alignment to succeed on dual-signed
+        /// ESP mail when the second signature aligns with Header-From.
+        domains: [][]u8,
+
+        pub fn deinit(self: *DKIMAllCheck, allocator: std.mem.Allocator) void {
+            for (self.domains) |d| allocator.free(d);
+            allocator.free(self.domains);
+        }
+    };
+
+    /// Verify ALL DKIM-Signature headers and return every verified `d=` domain.
+    pub fn validateAllDomains(self: *DKIMValidator, headers: []const u8, body: []const u8) !DKIMAllCheck {
+        const cr_headers = try crlfNormalize(self.allocator, headers);
+        defer self.allocator.free(cr_headers);
+        const cr_body = try crlfNormalize(self.allocator, body);
+        defer self.allocator.free(cr_body);
+
+        var spans = try collectHeaders(self.allocator, cr_headers);
+        defer spans.deinit(self.allocator);
+
+        var best: DKIMResult = .neutral;
+        var passing_domains: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (passing_domains.items) |d| self.allocator.free(d);
+            passing_domains.deinit(self.allocator);
+        }
+
+        for (spans.items) |span| {
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, span.name, " \t"), "DKIM-Signature")) continue;
+
+            var signature = DKIMSignature.parse(self.allocator, span.value) catch {
+                best = strongerResult(best, .permerror);
+                continue;
+            };
+            defer signature.deinit();
+
+            if (!std.mem.eql(u8, signature.version, "1")) {
+                best = strongerResult(best, .permerror);
+                continue;
+            }
+            if (!std.ascii.eqlIgnoreCase(signature.algorithm, "rsa-sha256")) {
+                best = strongerResult(best, .permerror);
+                continue;
+            }
+            if (signature.expiration) |exp| {
+                if (time_compat.timestamp() > exp) {
+                    best = strongerResult(best, .fail);
+                    continue;
+                }
+            }
+
+            const public_key = self.queryPublicKey(signature.domain, signature.selector) catch {
+                best = strongerResult(best, .temperror);
+                continue;
+            };
+            defer if (public_key) |key| self.allocator.free(key);
+            if (public_key == null) {
+                best = strongerResult(best, .permerror);
+                continue;
+            }
+
+            const body_ok = self.verifyBodyHash(&signature, cr_body) catch false;
+            if (!body_ok) {
+                best = strongerResult(best, .fail);
+                continue;
+            }
+            const sig_ok = self.verifySignature(&signature, cr_headers, span.full, public_key.?) catch false;
+            if (!sig_ok) {
+                best = strongerResult(best, .fail);
+                continue;
+            }
+
+            if (signature.domain.len > 0) {
+                var dup_found = false;
+                for (passing_domains.items) |existing| {
+                    if (std.ascii.eqlIgnoreCase(existing, signature.domain)) {
+                        dup_found = true;
+                        break;
+                    }
+                }
+                if (!dup_found) {
+                    try passing_domains.append(self.allocator, try self.allocator.dupe(u8, signature.domain));
+                }
+            }
+            best = .pass;
+        }
+
+        return .{
+            .result = best,
+            .domains = try passing_domains.toOwnedSlice(self.allocator),
+        };
+    }
+
     fn validateInternal(self: *DKIMValidator, headers: []const u8, body: []const u8, want_domain: bool) !DKIMCheck {
         const cr_headers = try crlfNormalize(self.allocator, headers);
         defer self.allocator.free(cr_headers);
@@ -283,6 +379,20 @@ pub const DKIMValidator = struct {
         const txt = (spf.dnsQueryTxt(self.allocator, name, "") catch return error.TempError) orelse return null;
         defer self.allocator.free(txt);
 
+        // RFC 6376 §3.6.1 key record tag checks.
+        if (dkimTag(txt, "v")) |v| {
+            if (!std.mem.eql(u8, v, "DKIM1")) return null;
+        }
+        if (dkimTag(txt, "k")) |k| {
+            if (!std.ascii.eqlIgnoreCase(k, "rsa")) return null;
+        }
+        if (dkimTag(txt, "h")) |h| {
+            if (!colonListContains(h, "sha256")) return null;
+        }
+        if (dkimTag(txt, "s")) |s| {
+            if (!colonListContains(s, "*") and !colonListContains(s, "email")) return null;
+        }
+
         const p_raw = dkimTag(txt, "p") orelse return null;
         var p_clean = std.ArrayList(u8).empty;
         defer p_clean.deinit(self.allocator);
@@ -317,7 +427,16 @@ pub const DKIMValidator = struct {
         Sha256.hash(cbody.items, &digest, .{});
         var bh: [B64.Encoder.calcSize(Sha256.digest_length)]u8 = undefined;
         _ = B64.Encoder.encode(&bh, &digest);
-        return std.mem.eql(u8, std.mem.trim(u8, signature.body_hash, " \t\r\n"), &bh);
+        // RFC 6376 §3.5: FWS may appear anywhere inside bh= base64 value.
+        var bh_clean: [128]u8 = undefined;
+        var bh_len: usize = 0;
+        for (signature.body_hash) |c| {
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') continue;
+            if (bh_len >= bh_clean.len) return false;
+            bh_clean[bh_len] = c;
+            bh_len += 1;
+        }
+        return std.mem.eql(u8, bh_clean[0..bh_len], &bh);
     }
 
     fn verifySignature(self: *DKIMValidator, signature: *const DKIMSignature, headers: []const u8, dkim_sig_full: []const u8, public_key: []const u8) !bool {
@@ -385,6 +504,8 @@ pub const DKIMValidator = struct {
             try b_clean.append(self.allocator, c);
         }
         const sig_len = B64.Decoder.calcSizeForSlice(b_clean.items) catch return false;
+        // RFC 8301 §3.2: RSA keys shorter than 1024 bits (128 bytes) MUST NOT verify.
+        if (sig_len < 128) return false;
         const sig_bytes = try self.allocator.alloc(u8, sig_len);
         defer self.allocator.free(sig_bytes);
         B64.Decoder.decode(sig_bytes, b_clean.items) catch return false;
@@ -525,25 +646,52 @@ fn collectHeaders(allocator: std.mem.Allocator, headers: []const u8) !std.ArrayL
     return list;
 }
 
+fn colonListContains(list: []const u8, needle: []const u8) bool {
+    var it = std.mem.splitScalar(u8, list, ':');
+    while (it.next()) |item| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, item, " \t\r\n"), needle)) return true;
+    }
+    return false;
+}
+
 /// Copy of a raw DKIM-Signature header with the b= tag value emptied (keep
-/// `b=`), as required before verifying. Caller frees.
+/// `b=`), as required before verifying. Scans proper tag boundaries (after `:`
+/// and after `;`) so `b=` inside another tag's value is never altered and
+/// `DKIM-Signature:b=...` is handled. Caller frees.
 fn stripBTag(allocator: std.mem.Allocator, hdr: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
+    // Copy through the header field name and ':' if present.
     var i: usize = 0;
+    if (std.mem.indexOfScalar(u8, hdr, ':')) |colon| {
+        try out.appendSlice(allocator, hdr[0 .. colon + 1]);
+        i = colon + 1;
+    }
+    var at_tag_start = true;
     while (i < hdr.len) {
-        if (hdr[i] == 'b' and (i == 0 or hdr[i - 1] == ';' or hdr[i - 1] == ' ' or hdr[i - 1] == '\t' or hdr[i - 1] == '\n' or hdr[i - 1] == '\r')) {
-            var k = i + 1;
-            while (k < hdr.len and (hdr[k] == ' ' or hdr[k] == '\t')) k += 1;
-            if (k < hdr.len and hdr[k] == '=') {
-                try out.appendSlice(allocator, hdr[i .. k + 1]); // "b="
-                var m = k + 1;
-                while (m < hdr.len and hdr[m] != ';') m += 1;
-                i = m;
-                continue;
+        if (at_tag_start) {
+            // Preserve leading FWS before tag name.
+            while (i < hdr.len and (hdr[i] == ' ' or hdr[i] == '\t' or hdr[i] == '\r' or hdr[i] == '\n')) : (i += 1) {
+                try out.append(allocator, hdr[i]);
             }
+            if (i >= hdr.len) break;
+            if (hdr[i] == 'b') {
+                var k = i + 1;
+                while (k < hdr.len and (hdr[k] == ' ' or hdr[k] == '\t' or hdr[k] == '\r' or hdr[k] == '\n')) : (k += 1) {}
+                if (k < hdr.len and hdr[k] == '=') {
+                    try out.appendSlice(allocator, hdr[i .. k + 1]); // "b="
+                    var m = k + 1;
+                    while (m < hdr.len and hdr[m] != ';') : (m += 1) {}
+                    i = m;
+                    at_tag_start = false;
+                    continue;
+                }
+            }
+            at_tag_start = false;
         }
-        try out.append(allocator, hdr[i]);
+        const c = hdr[i];
+        try out.append(allocator, c);
+        if (c == ';') at_tag_start = true;
         i += 1;
     }
     return out.toOwnedSlice(allocator);
@@ -770,7 +918,7 @@ pub const DKIMKeyPair = struct {
         self.allocator.free(self.selector);
         self.allocator.free(self.public_key);
         // Securely zero private key before freeing
-        @memset(@as([]u8, @constCast(self.private_key)), 0);
+        std.crypto.secureZero(u8, @constCast(self.private_key));
         self.allocator.free(self.private_key);
     }
 

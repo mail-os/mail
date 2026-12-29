@@ -56,6 +56,8 @@ pub const Signer = struct {
         _ = Encoder.encode(&bh_b64, &bh_raw);
 
         // --- signed headers (relaxed), in order, only those present ---
+        // RFC 6376 §5.4: From MUST be signed.
+        if (findHeaderValue(header_block, "from") == null) return error.MissingFromHeader;
         const want = [_][]const u8{ "from", "to", "cc", "subject", "date", "message-id", "mime-version", "content-type" };
         var h_list = std.ArrayList(u8).empty;
         defer h_list.deinit(allocator);
@@ -140,42 +142,37 @@ fn splitHeaderBody(msg: []const u8) Split {
     return .{ .header_end = msg.len, .body_start = msg.len };
 }
 
-/// Find a header's raw value (including folded continuation lines) by
-/// case-insensitive name. Returns the bytes after the colon, or null.
+/// Find the bottom-most header's raw value (including folded continuation lines)
+/// by case-insensitive name per RFC 6376 §5.4.2 (duplicate headers are matched
+/// bottom-up during signing and verification). Returns bytes after ':', or null.
 fn findHeaderValue(header_block: []const u8, name: []const u8) ?[]const u8 {
+    var result: ?[]const u8 = null;
     var i: usize = 0;
     while (i < header_block.len) {
-        // start of a header line
         const line_start = i;
-        // is this line "name:"? (case-insensitive, must be at column 0)
-        if (line_start + name.len + 1 <= header_block.len and
+        // Extend across folded continuation lines (next line begins with WSP)
+        var j = line_start;
+        var next_i: usize = header_block.len;
+        var vend: usize = header_block.len;
+        while (true) {
+            const nl = std.mem.indexOfScalarPos(u8, header_block, j, '\n') orelse break;
+            if (nl + 1 < header_block.len and (header_block[nl + 1] == ' ' or header_block[nl + 1] == '\t')) {
+                j = nl + 1;
+            } else {
+                vend = if (nl > line_start and header_block[nl - 1] == '\r') nl - 1 else nl;
+                next_i = nl + 1;
+                break;
+            }
+        }
+        if (line_start + name.len + 1 <= vend and
             std.ascii.eqlIgnoreCase(header_block[line_start .. line_start + name.len], name) and
             header_block[line_start + name.len] == ':')
         {
-            const vstart = line_start + name.len + 1;
-            // extend over continuation lines (next line begins with WSP)
-            var j = vstart;
-            while (true) {
-                const nl = std.mem.indexOfScalarPos(u8, header_block, j, '\n') orelse {
-                    return header_block[vstart..];
-                };
-                // peek next line's first char
-                if (nl + 1 < header_block.len and (header_block[nl + 1] == ' ' or header_block[nl + 1] == '\t')) {
-                    j = nl + 1; // folded; continue
-                } else {
-                    // Value up to (not incl) the line's CRLF. Exclude the trailing
-                    // '\r' too, so the returned value is the header value proper.
-                    var vend = nl;
-                    if (vend > vstart and header_block[vend - 1] == '\r') vend -= 1;
-                    return header_block[vstart..vend];
-                }
-            }
+            result = header_block[line_start + name.len + 1 .. vend];
         }
-        // advance to next line
-        const nl = std.mem.indexOfScalarPos(u8, header_block, i, '\n') orelse return null;
-        i = nl + 1;
+        i = next_i;
     }
-    return null;
+    return result;
 }
 
 /// Append `name:value` with relaxed value canonicalization (no trailing CRLF).
@@ -257,8 +254,8 @@ test "relaxed header canon collapses folds + wsp" {
     try std.testing.expectEqualStrings("subject:Hello World folded", out.items);
 }
 
-test "findHeaderValue handles folding + case" {
-    const hb = "From: a@b\r\nSubject: hi\r\n there\r\nDate: x\r\n";
+test "findHeaderValue handles folding, case, and bottom-up duplicate selection" {
+    const hb = "From: a@b\r\nSubject: top\r\nSubject: hi\r\n there\r\nDate: x\r\n";
     const v = findHeaderValue(hb, "subject").?;
     try std.testing.expectEqualStrings(" hi\r\n there", v);
 }
