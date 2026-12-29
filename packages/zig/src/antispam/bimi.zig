@@ -203,12 +203,11 @@ fn isSafeBimiUrl(url: []const u8, required_ext: []const u8) bool {
         std.ascii.endsWithIgnoreCase(host, ".internal") or
         std.ascii.endsWithIgnoreCase(host, ".localhost")) return false;
 
-    // Check required extension on the path component (before any ?query or #fragment).
+    // Reject query strings and fragments, and require the extension on the path.
     const rest = after_scheme[slash_pos..];
-    const path_end = std.mem.indexOfAny(u8, rest, "?#") orelse rest.len;
-    const path = rest[0..path_end];
-    if (path.len < required_ext.len) return false;
-    return std.ascii.eqlIgnoreCase(path[path.len - required_ext.len ..], required_ext);
+    if (std.mem.indexOfAny(u8, rest, "?#") != null) return false;
+    if (rest.len < required_ext.len) return false;
+    return std.ascii.eqlIgnoreCase(rest[rest.len - required_ext.len ..], required_ext);
 }
 
 /// Validates that a URL is a well-formed HTTPS URL pointing to an SVG resource.

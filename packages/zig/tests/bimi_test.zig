@@ -414,21 +414,13 @@ test "BIMI Edge Case: Record with v=BIMI2 (wrong version) fails" {
 }
 
 test "BIMI Edge Case: SVG URL with IP address instead of hostname should fail" {
-    // IP addresses do not contain dots in a valid FQDN pattern (no TLD).
-    // However, IPv4 addresses like 192.168.1.1 do contain dots.
-    // The validator checks for a dot in the hostname, so 192.168.1.1 passes the dot check
-    // but is still technically an IP. Let's verify the behavior:
-    // With an IP like 192.168.1.1, the hostname has dots, so the dot check alone won't reject it.
-    // This documents the current behavior -- IPs with dots pass the hostname check.
-    const ip_url = "https://192.168.1.1/logo.svg";
-    // The current validator only checks for a dot in the hostname,
-    // so IP addresses with dots will pass the hostname check.
-    // This test documents that behavior.
-    const result = bimi.validateSvgUrl(ip_url);
-    // 192.168.1.1 contains a dot, so it passes the hostname validation.
-    try testing.expect(result == true);
+    // IP addresses (including IPv4 literals with dots like 192.168.1.1 and
+    // loopback/metadata addresses) are rejected to prevent SSRF and enforce FQDN hosts.
+    try testing.expect(!bimi.validateSvgUrl("https://192.168.1.1/logo.svg"));
+    try testing.expect(!bimi.validateSvgUrl("https://169.254.169.254/logo.svg"));
+    try testing.expect(!bimi.validateSvgUrl("https://[::1]/logo.svg"));
 
-    // But localhost (no dot) should fail
+    // Localhost (no dot) should also fail
     try testing.expect(!bimi.validateSvgUrl("https://localhost/logo.svg"));
 }
 

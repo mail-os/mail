@@ -749,12 +749,12 @@ test "RFC 8461 edge case: missing mode line" {
     var v = mta_sts.MTASTSValidator.init(testing.allocator);
     defer v.deinit();
 
-    // Without a mode line, the default mode is none. Since mode is none and
-    // max_age is non-zero, there should be no error for missing mx patterns.
-    // However the mode will be .none which does not require mx patterns.
-    var p = try v.parsePolicy("version: STSv1\nmx: mail.example.com\nmax_age: 86400\n");
-    defer p.deinit();
-    try testing.expectEqual(mta_sts.MTASTSMode.none, p.mode);
+    // RFC 8461 section 3.2 requires a mode field; omitting it must fail
+    // rather than silently downgrading to mode=none.
+    try testing.expectError(
+        error.InvalidPolicyMode,
+        v.parsePolicy("version: STSv1\nmx: mail.example.com\nmax_age: 86400\n"),
+    );
 }
 
 test "RFC 8461 edge case: invalid mode string" {
@@ -772,14 +772,12 @@ test "RFC 8461 edge case: invalid mode string" {
 // ============================================================================
 
 test "RFC 8461 edge case: matchesMxPattern hostname has trailing dot" {
-    // DNS names can have a trailing dot; matching should still work for exact
-    // Note: the current implementation does strict comparison, so trailing dots
-    // cause a mismatch. This documents the current behavior.
-    try testing.expect(!mta_sts.matchesMxPattern("mail.example.com.", "mail.example.com"));
+    // DNS FQDNs may carry a trailing root dot and must match identically.
+    try testing.expect(mta_sts.matchesMxPattern("mail.example.com.", "mail.example.com"));
 }
 
 test "RFC 8461 edge case: matchesMxPattern pattern has trailing dot" {
-    try testing.expect(!mta_sts.matchesMxPattern("mail.example.com", "mail.example.com."));
+    try testing.expect(mta_sts.matchesMxPattern("mail.example.com", "mail.example.com."));
 }
 
 test "RFC 8461 edge case: matchesMxPattern single character hostname" {
