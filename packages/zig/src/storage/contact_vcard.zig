@@ -152,6 +152,9 @@ pub fn apply(a: Allocator, raw: []const u8, id: []const u8, updated: Fields) ![]
         try std.fmt.allocPrint(a, "urn:uuid:{s}", .{id})
     else
         id;
+    try rejectLineBreaks(version);
+    try rejectLineBreaks(uid);
+    for (updated.members) |member| try rejectLineBreaks(member);
     try output.appendSlice(a, "BEGIN:VCARD\r\n");
     try appendFolded(a, &output, try std.fmt.allocPrint(a, "VERSION:{s}", .{version}));
     try appendFolded(a, &output, try std.fmt.allocPrint(a, "UID:{s}", .{uid}));
@@ -173,6 +176,12 @@ pub fn apply(a: Allocator, raw: []const u8, id: []const u8, updated: Fields) ![]
     for (updated.members) |member| try appendFolded(a, &output, try std.fmt.allocPrint(a, "{s}:{s}", .{ member_key, member }));
     try output.appendSlice(a, "END:VCARD\r\n");
     return output.toOwnedSlice(a);
+}
+
+fn rejectLineBreaks(value: []const u8) !void {
+    for (value) |byte| {
+        if (byte == '\r' or byte == '\n' or byte == 0) return error.InvalidVCardValue;
+    }
 }
 
 pub fn uuid(a: Allocator, random: *[16]u8) ![]const u8 {
