@@ -1284,6 +1284,7 @@ pub const ImapSession = struct {
     command_buffer: std.ArrayList(u8),
     idle_mode: bool = false,
     idle_tag: ?[]const u8 = null,
+    idle_started_at: i64 = 0,
     mailbox_read_only: bool = false,
     auth_backend: *auth.AuthBackend,
     client_password_id: ?i64 = null,
@@ -4559,6 +4560,7 @@ pub const ImapSession = struct {
                 }
                 // RFC 2177: IDLE - enter idle mode and wait for DONE
                 self.idle_mode = true;
+                self.idle_started_at = time_compat.timestamp();
                 // Save the tag so we can respond when DONE arrives
                 if (self.idle_tag) |old_tag| {
                     self.allocator.free(old_tag);
@@ -4840,12 +4842,24 @@ pub const ImapServer = struct {
     ssl_listener: ?socket.Server = null,
     sessions: std.ArrayList(*ImapSession),
     running: std.atomic.Value(bool),
+    active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     mutex: mutex_compat.Mutex = .{},
     ssl_thread: ?std.Thread = null,
     auth_backend: *auth.AuthBackend,
     db: ?*database.Database = null,
     tls_context: ?*tls_mod.TlsContext = null,
     cert_key_pair: ?tls.config.CertKeyPair = null,
+
+    fn tryReserveConnection(self: *ImapServer) bool {
+        const limit = @max(self.config.max_connections, 1);
+        while (true) {
+            const current = self.active_connections.load(.monotonic);
+            if (current >= limit) return false;
+            if (self.active_connections.cmpxchgWeak(current, current + 1, .monotonic, .monotonic) == null) {
+                return true;
+            }
+        }
+    }
 
     pub fn init(allocator: std.mem.Allocator, config: ImapConfig, auth_backend: *auth.AuthBackend, db: ?*database.Database) ImapServer {
         var server = ImapServer{
@@ -4925,10 +4939,17 @@ pub const ImapServer = struct {
                 continue;
             };
 
+            if (!self.tryReserveConnection()) {
+                _ = connection.write("* BYE Too many connections\r\n") catch {};
+                connection.close();
+                continue;
+            }
+
             // Handle connection in a new thread for concurrent processing
             const ctx = ImapConnCtx{ .server = self, .connection = connection, .is_ssl = false };
             const thread = std.Thread.spawn(.{}, handleConnectionThread, .{ctx}) catch |err| {
                 logger.err("Failed to spawn IMAP handler: {}", .{err});
+                _ = self.active_connections.fetchSub(1, .monotonic);
                 connection.close();
                 continue;
             };
@@ -4954,6 +4975,15 @@ pub const ImapServer = struct {
             return;
         };
 
+        defer {
+            self.mutex.lock();
+            if (self.ssl_listener) |*l| {
+                l.close();
+                self.ssl_listener = null;
+            }
+            self.mutex.unlock();
+        }
+
         logger.info("IMAPS server listening on port {d} (SSL/TLS)", .{self.config.ssl_port});
 
         while (self.running.load(.monotonic)) {
@@ -4968,10 +4998,16 @@ pub const ImapServer = struct {
                 continue;
             };
 
+            if (!self.tryReserveConnection()) {
+                connection.close();
+                continue;
+            }
+
             // Handle SSL connection in a new thread for concurrent processing
             const ctx = ImapConnCtx{ .server = self, .connection = connection, .is_ssl = true };
             const thread = std.Thread.spawn(.{}, handleConnectionThread, .{ctx}) catch |err| {
                 logger.err("Failed to spawn IMAPS handler: {}", .{err});
+                _ = self.active_connections.fetchSub(1, .monotonic);
                 connection.close();
                 continue;
             };
@@ -4986,14 +5022,15 @@ pub const ImapServer = struct {
             listener.close();
             self.listener = null;
         }
-        if (self.ssl_listener) |*ssl_listener| {
-            ssl_listener.close();
+        self.mutex.lock();
+        if (self.ssl_listener) |ssl_listener| {
+            _ = std.c.shutdown(ssl_listener.fd, std.c.SHUT.RDWR);
         }
+        self.mutex.unlock();
         if (self.ssl_thread) |thread| {
             thread.join();
             self.ssl_thread = null;
         }
-        self.ssl_listener = null;
     }
 
     const ImapConnCtx = struct {
@@ -5003,11 +5040,39 @@ pub const ImapServer = struct {
     };
 
     fn handleConnectionThread(ctx: ImapConnCtx) void {
+        defer _ = ctx.server.active_connections.fetchSub(1, .monotonic);
         defer ctx.connection.close();
         ctx.server.handleConnection(ctx.connection, ctx.is_ssl) catch |err| {
             const label = if (ctx.is_ssl) "IMAPS" else "IMAP";
-            logger.err("{s} connection error: {}", .{ label, err });
+            const peer = if (ctx.connection.peerIp().len > 0) ctx.connection.peerIp() else "client";
+            if (err == error.ConnectionClosed) {
+                // Pre-ClientHello TCP health probes close without sending bytes.
+                logger.debug("{s} connection closed during handshake from {s}", .{ label, peer });
+            } else {
+                logger.err("{s} connection error from {s}: {}", .{ label, peer, err });
+            }
         };
+    }
+
+    fn applyConnectionTimeouts(self: *ImapServer, fd: std.posix.socket_t) void {
+        const rcv_secs: i64 = @intCast(@max(self.config.connection_timeout_seconds, 1));
+        const rcv_tv: std.posix.timeval = .{ .sec = @intCast(rcv_secs), .usec = 0 };
+        const snd_tv: std.posix.timeval = .{ .sec = 60, .usec = 0 };
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+    }
+
+    fn checkIdleTimeout(self: *ImapServer, session: *ImapSession) bool {
+        if (!session.idle_mode) return false;
+        const limit: i64 = @intCast(@max(self.config.idle_timeout_seconds, 1));
+        if (time_compat.timestamp() - session.idle_started_at >= limit) {
+            session.idle_mode = false;
+            session.closeIdleWatch();
+            session.sendUntagged("BYE Autologout; idle for too long") catch {};
+            session.state = .logout;
+            return true;
+        }
+        return false;
     }
 
     /// Handle a client connection
@@ -5015,6 +5080,7 @@ pub const ImapServer = struct {
         // The listener is non-blocking, and on BSD/macOS an accepted socket
         // inherits that. Every read below expects to block.
         connection.setBlocking();
+        self.applyConnectionTimeouts(connection.fd);
         var session = try self.allocator.create(ImapSession);
         session.* = ImapSession.init(self.allocator, connection, self.auth_backend, self.db, self.config.enable_gmail_labels);
         session.junk_folder = self.config.junk_folder;
@@ -5032,11 +5098,11 @@ pub const ImapServer = struct {
                 return error.TlsNotConfigured;
             }
 
-            logger.info("Starting TLS handshake for IMAPS connection", .{});
+            logger.debug("Starting TLS handshake for IMAPS connection", .{});
             var recv_buf: [tls.input_buffer_len]u8 = undefined;
             const handshake = try self.tlsHandshake(connection, &recv_buf, &.{});
-            logger.info("IMAPS TLS handshake completed successfully", .{});
-            runTlsSession(session, connection, handshake.cipher, recv_buf[0..handshake.leftover_len], .implicit);
+            logger.debug("IMAPS TLS handshake completed successfully", .{});
+            self.runTlsSession(session, connection, handshake.cipher, recv_buf[0..handshake.leftover_len], .implicit);
             return;
         }
 
@@ -5049,8 +5115,9 @@ pub const ImapServer = struct {
         var input: [16384]u8 = undefined;
         var input_len: usize = 0;
         while (session.state != .logout and !session.starttls_requested) {
-            // During IDLE: set a short socket timeout so we can poll for new mail
+            // During IDLE: enforce idle timeout and poll for new mail/flag changes
             if (session.idle_mode) {
+                if (self.checkIdleTimeout(session)) break;
                 if (!session.idleWaitReadable(connection.fd)) continue;
             }
 
@@ -5060,6 +5127,7 @@ pub const ImapServer = struct {
             }
             const bytes_read = connection.read(input[input_len..]) catch |err| {
                 if (session.idle_mode and (err == error.WouldBlock or err == error.ConnectionTimedOut)) {
+                    if (self.checkIdleTimeout(session)) break;
                     if (session.state == .selected) {
                         session.idlePollRescan(false);
                     }
@@ -5070,10 +5138,9 @@ pub const ImapServer = struct {
             if (bytes_read == 0) break;
             input_len += bytes_read;
 
-            // Restore normal timeout when leaving IDLE
+            // Restore configured connection timeout when leaving IDLE (never infinite 0)
             if (!session.idle_mode) {
-                const no_tv: std.posix.timeval = .{ .sec = 0, .usec = 0 };
-                std.posix.setsockopt(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&no_tv)) catch {};
+                self.applyConnectionTimeouts(connection.fd);
             }
 
             const processed = processInput(session, input[0..input_len]);
@@ -5090,12 +5157,12 @@ pub const ImapServer = struct {
         // never to the session as commands: cleartext injected ahead of the
         // handshake cannot reach the encrypted session.
         if (session.starttls_requested and self.cert_key_pair != null) {
-            logger.info("Starting STARTTLS upgrade on port 143", .{});
+            logger.debug("Starting STARTTLS upgrade on port 143", .{});
             var recv_buf: [tls.input_buffer_len]u8 = undefined;
             const handshake = self.tlsHandshake(connection, &recv_buf, input[0..input_len]) catch return;
-            logger.info("STARTTLS handshake completed successfully", .{});
+            logger.debug("STARTTLS handshake completed successfully", .{});
             session.starttls_requested = false;
-            runTlsSession(session, connection, handshake.cipher, recv_buf[0..handshake.leftover_len], .starttls);
+            self.runTlsSession(session, connection, handshake.cipher, recv_buf[0..handshake.leftover_len], .starttls);
         }
     }
 
@@ -5205,6 +5272,7 @@ pub const ImapServer = struct {
                     return error.TlsHandshakeFailed;
                 };
                 if (n == 0) {
+                    if (recv_len == 0) return error.ConnectionClosed;
                     logger.debug("TLS handshake: connection closed during read", .{});
                     return error.TlsHandshakeFailed;
                 }
@@ -5227,7 +5295,7 @@ pub const ImapServer = struct {
     /// client sent after its Finished message; it is decrypted before the
     /// socket is read again, because the client may be waiting for an answer
     /// to it and send nothing more.
-    fn runTlsSession(session: *ImapSession, connection: socket.Connection, cipher: tls.Cipher, handshake_leftover: []const u8, mode: TlsMode) void {
+    fn runTlsSession(self: *ImapServer, session: *ImapSession, connection: socket.Connection, cipher: tls.Cipher, handshake_leftover: []const u8, mode: TlsMode) void {
         const label = switch (mode) {
             .implicit => "IMAP TLS",
             .starttls => "IMAP STARTTLS",
@@ -5258,14 +5326,16 @@ pub const ImapServer = struct {
         while (session.state != .logout) {
             if (session.idle_mode and !(session.checkClientPassword() catch false)) break;
             if (!buffered) {
-                // During IDLE: set a short socket timeout so we can poll for new mail
+                // During IDLE: enforce idle timeout and poll for new mail/flag changes
                 if (session.idle_mode) {
+                    if (self.checkIdleTimeout(session)) break;
                     if (!session.idleWaitReadable(connection.fd)) continue;
                 }
 
                 const bytes_read = connection.read(recv_buf[0..]) catch |err| {
                     // During IDLE, timeout is expected — poll for new mail
                     if (session.idle_mode and (err == error.WouldBlock or err == error.ConnectionTimedOut)) {
+                        if (self.checkIdleTimeout(session)) break;
                         if (session.state == .selected) {
                             session.idlePollRescan(false);
                         }
@@ -5275,10 +5345,9 @@ pub const ImapServer = struct {
                 };
                 if (bytes_read == 0) break;
 
-                // Restore normal (no timeout) when not in IDLE
+                // Restore configured connection timeout when leaving IDLE (never infinite 0)
                 if (!session.idle_mode) {
-                    const no_tv: std.posix.timeval = .{ .sec = 0, .usec = 0 };
-                    std.posix.setsockopt(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&no_tv)) catch {};
+                    self.applyConnectionTimeouts(connection.fd);
                 }
 
                 if (ciphertext_len + bytes_read <= ciphertext_accum.len) {
@@ -6361,4 +6430,29 @@ test "parseUnescapedImapString unescapes quoted LOGIN passwords" {
     const p = parseUnescapedImapString(" \"p\\\"a\\\\s s\" extra", &buf).?;
     try std.testing.expectEqualStrings("p\"a\\s s", p.value);
     try std.testing.expectEqualStrings("extra", p.rest);
+}
+
+test "ImapServer enforces max_connections and treats pre-ClientHello EOF as ConnectionClosed" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+
+    var server = ImapServer.init(a, .{ .enable_ssl = false, .max_connections = 2 }, &h.auth_backend, &h.db);
+    defer server.deinit();
+    server.cert_key_pair = try tls.config.CertKeyPair.fromPem(a, test_tls_cert_pem, test_tls_key_pem);
+
+    try std.testing.expect(server.tryReserveConnection());
+    try std.testing.expect(server.tryReserveConnection());
+    try std.testing.expect(!server.tryReserveConnection());
+    _ = server.active_connections.fetchSub(2, .monotonic);
+    try std.testing.expect(server.tryReserveConnection());
+    _ = server.active_connections.fetchSub(1, .monotonic);
+
+    // Pre-ClientHello EOF (TCP health probe) returns ConnectionClosed, not TlsHandshakeFailed.
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, @intCast(@as(u32, std.posix.SOCK.STREAM)), 0, &fds) != 0) return error.SocketPairFailed;
+    _ = std.c.close(fds[1]);
+    defer _ = std.c.close(fds[0]);
+    var recv_buf: [tls.input_buffer_len]u8 = undefined;
+    try std.testing.expectError(error.ConnectionClosed, server.tlsHandshake(.{ .fd = fds[0] }, &recv_buf, &.{}));
 }
