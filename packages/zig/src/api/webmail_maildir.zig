@@ -267,6 +267,10 @@ fn syncFolderUids(a: std.mem.Allocator, db: *database.Database, user: []const u8
     };
 }
 
+fn canonicalFolder(folder: []const u8) []const u8 {
+    return if (std.ascii.eqlIgnoreCase(folder, "INBOX")) "INBOX" else folder;
+}
+
 /// List visible standard and custom folders with total and unread counts.
 pub fn listFolders(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, junk_folder: []const u8) ![]FolderInfo {
     var out: std.ArrayList(FolderInfo) = .empty;
@@ -277,14 +281,17 @@ pub fn listFolders(allocator: std.mem.Allocator, db: *database.Database, user: [
     } else try names.append(allocator, junk_folder);
     for (names.items) |folder| {
         const refs = collectFiles(allocator, user, folder) catch &[_]FileRef{};
+        var total: usize = 0;
         var unread: usize = 0;
         for (refs) |r| {
             const fl = flagsFrom(r.name);
-            if (!fl.seen and !fl.deleted) unread += 1;
+            if (fl.deleted) continue;
+            total += 1;
+            if (!fl.seen) unread += 1;
         }
         try out.append(allocator, .{
             .name = folder,
-            .total = refs.len,
+            .total = total,
             .unread = unread,
         });
     }
@@ -345,9 +352,10 @@ fn listPage(
     shared: bool,
 ) !MessagePage {
     if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
-    _ = try db.getOrCreateMailbox(user, folder);
-    const refs = try collectFiles(allocator, user, folder);
-    preassignUids(db, user, folder, refs);
+    const canonical = canonicalFolder(folder);
+    _ = try db.getOrCreateMailbox(user, canonical);
+    const refs = try collectFiles(allocator, user, canonical);
+    const uids = try syncFolderUids(allocator, db, user, canonical, refs);
     const start = std.math.mul(usize, page -| 1, per_page) catch std.math.maxInt(usize);
     var out: std.ArrayList(MessageSummary) = .empty;
     var total: usize = 0;
@@ -377,7 +385,7 @@ fn listPage(
         total += 1;
         if (position < start or out.items.len >= per_page) continue;
         try out.append(allocator, .{
-            .uid = uidFor(db, user, folder, r.name, @intCast(remaining + 1)),
+            .uid = if (uids) |assigned| assigned[remaining] else uidFor(db, user, canonical, r.name, @intCast(remaining + 1)),
             .from = try allocator.dupe(u8, headers.from),
             .to = try allocator.dupe(u8, headers.to),
             .subject = try allocator.dupe(u8, headers.subject),
@@ -386,7 +394,7 @@ fn listPage(
             .flags = flags,
             .has_attachments = body.has_attachments,
             .size = raw.len,
-            .folder = try allocator.dupe(u8, folder),
+            .folder = try allocator.dupe(u8, canonical),
             .message_id = try allocator.dupe(u8, headers.message_id),
             .in_reply_to = try allocator.dupe(u8, headers.in_reply_to),
             .references = try allocator.dupe(u8, headers.references),
@@ -448,17 +456,34 @@ pub const QueryOptions = struct {
 pub fn folderNames(allocator: std.mem.Allocator, db: *database.Database, user: []const u8) ![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     try names.appendSlice(allocator, &standard_folders);
-    const s = try db.prepare(
-        \\SELECT m.mailbox,g.uidvalidity FROM imap_mailboxes m
-        \\LEFT JOIN imap_mailbox_generations g USING(username,mailbox)
-        \\WHERE m.username=?1 ORDER BY m.mailbox
-    );
-    defer s.finalize();
-    try s.bind(1, user);
-    while (try s.step()) {
-        const name = s.columnText(0);
-        if (!isValidFolderName(name) or std.ascii.eqlIgnoreCase(name, "Screening") or std.ascii.eqlIgnoreCase(name, "Declined")) continue;
-        if (s.columnInt64Opt(1) != null and !try folderExists(allocator, user, name)) continue;
+    const DbMailbox = struct { name: []const u8, has_generation: bool };
+    var candidates: std.ArrayList(DbMailbox) = .empty;
+    defer {
+        for (candidates.items) |item| allocator.free(item.name);
+        candidates.deinit(allocator);
+    }
+    {
+        const tx = try db.beginTransaction(.read);
+        defer tx.deinit();
+        const s = try tx.prepare(
+            \\SELECT m.mailbox,g.uidvalidity FROM imap_mailboxes m
+            \\LEFT JOIN imap_mailbox_generations g USING(username,mailbox)
+            \\WHERE m.username=?1 ORDER BY m.mailbox
+        );
+        defer s.finalize();
+        try s.bind(1, user);
+        while (try s.step()) {
+            const name = s.columnText(0);
+            if (!isValidFolderName(name) or std.ascii.eqlIgnoreCase(name, "Screening") or std.ascii.eqlIgnoreCase(name, "Declined")) continue;
+            try candidates.append(allocator, .{
+                .name = try allocator.dupe(u8, name),
+                .has_generation = s.columnInt64Opt(1) != null,
+            });
+        }
+    }
+    for (candidates.items) |candidate| {
+        const name = candidate.name;
+        if (candidate.has_generation and !try folderExists(allocator, user, name)) continue;
         var exists = false;
         for (names.items) |known| {
             // Existing custom folders may differ from the category only by
@@ -556,10 +581,14 @@ pub fn queryMessages(allocator: std.mem.Allocator, db: *database.Database, user:
             const a = scratch.allocator();
             const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ ref.dir, ref.name });
             const stamped = options.include_versions or options.attention_snapshot != null;
-            const captured: FileSnapshot = if (stamped) snapFile(a, db, path) catch |err| switch (err) {
+            const header_prefix_only = options.headers_only and !options.include_versions;
+            const captured: FileSnapshot = if (stamped) (if (header_prefix_only) snapHeaders(a, db, path) else snapFile(a, db, path)) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
-            } else .{ .raw = fs_compat.readFileAlloc(a, path) catch continue, .stamp = "" };
+            } else .{
+                .raw = (if (header_prefix_only) readHeaderPrefix(a, path) else fs_compat.readFileAlloc(a, path)) catch continue,
+                .stamp = "",
+            };
             const raw = captured.raw;
             const attention_deadline: i64 = if (options.attention_view) |kind|
                 options.attention_snapshot.?.deadline(kind, folder, basename, captured.stamp) orelse continue
@@ -623,7 +652,7 @@ fn queryIndexed(a: std.mem.Allocator, db: *database.Database, user: []const u8, 
     var rows: std.ArrayList(MessageSummary) = .empty;
     var progress: search_index.Progress = .{};
     var remaining = options.index_budget;
-    const include_unmatched = options.include_context or options.attention_snapshot != null;
+    const include_unmatched = options.include_context;
     for (folders) |folder| {
         // Review copies appear only in the explicit Sender Review workspace.
         if (std.ascii.eqlIgnoreCase(folder, "Screening") or std.ascii.eqlIgnoreCase(folder, "Declined")) continue;
@@ -694,7 +723,7 @@ fn queryIndexed(a: std.mem.Allocator, db: *database.Database, user: []const u8, 
             const timestamp = messageTimestamp(doc.date, ref.name);
             const has_attachments = !std.mem.eql(u8, doc.attachment_metadata, "[]");
             const matches_message = doc.matches and
-                (!options.unread or !flags.seen) and (!options.read or flags.seen) and
+                (!options.unread or (!flags.seen and !flags.deleted)) and (!options.read or flags.seen) and
                 (!options.answered or flags.answered) and (!options.flagged or flags.flagged) and
                 contains(doc.sender, options.sender) and
                 (contains(doc.recipient, options.recipient) or contains(doc.cc, options.recipient) or contains(doc.bcc, options.recipient)) and
@@ -849,6 +878,20 @@ pub fn messagePosition(row: MessageSummary) MessagePosition {
 
 const FileSnapshot = struct { raw: []const u8, stamp: []const u8 };
 
+fn readHeaderPrefix(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    const file = try fs_compat.cwd().openFile(path, .{});
+    defer file.close();
+    var buf: [32 * 1024]u8 = undefined;
+    const n = try file.readAll(&buf);
+    return a.dupe(u8, buf[0..n]);
+}
+
+fn snapHeaders(a: std.mem.Allocator, db: *database.Database, path: []const u8) !FileSnapshot {
+    db.lockMailboxes();
+    defer db.unlockMailboxes();
+    return .{ .stamp = try message_refs.fileStamp(a, path), .raw = try readHeaderPrefix(a, path) };
+}
+
 fn snapFile(a: std.mem.Allocator, db: *database.Database, path: []const u8) !FileSnapshot {
     db.lockMailboxes();
     defer db.unlockMailboxes();
@@ -857,8 +900,18 @@ fn snapFile(a: std.mem.Allocator, db: *database.Database, path: []const u8) !Fil
 
 pub fn rawMessage(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, uid: i64) ![]const u8 {
     if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
-    const ref = (try findByUid(allocator, db, user, folder, uid)) orelse return MaildirError.MessageNotFound;
+    const canonical = canonicalFolder(folder);
+    const ref = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
     return fs_compat.readFileAlloc(allocator, try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, ref.name }));
+}
+
+/// Read only the Maildir filename flags for a message by UID without reading
+/// or parsing its MIME body or attachments.
+pub fn flagsForUid(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, uid: i64) !Flags {
+    if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
+    const canonical = canonicalFolder(folder);
+    const ref = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
+    return flagsFrom(ref.name);
 }
 
 /// RFC 5322 numeric-offset dates, with arrival-time fallback for malformed or
@@ -921,11 +974,12 @@ pub fn getMessage(
     uid: i64,
 ) !MessageDetail {
     if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
-    _ = db.getOrCreateMailbox(user, folder) catch {};
-    const file = (try findByUid(allocator, db, user, folder, uid)) orelse return MaildirError.MessageNotFound;
+    const canonical = canonicalFolder(folder);
+    _ = db.getOrCreateMailbox(user, canonical) catch {};
+    const file = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
     const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ file.dir, file.name });
     const raw = try fs_compat.readFileAlloc(allocator, path);
-    return parseDetail(allocator, folder, uid, file.name, raw, null);
+    return parseDetail(allocator, canonical, uid, file.name, raw, null);
 }
 
 fn parseDetail(allocator: std.mem.Allocator, folder: []const u8, uid: i64, name: []const u8, raw: []const u8, version: ?MessageVersion) MessageDetail {
@@ -1065,7 +1119,7 @@ fn resolveReferenceFile(a: std.mem.Allocator, db: *database.Database, user: []co
 pub fn resolveVersioned(a: std.mem.Allocator, db: *database.Database, user: []const u8, id: []const u8) !VersionedFile {
     const entry = try resolveReferenceFileLocked(a, db, user, id);
     _ = try db.getOrCreateMailbox(user, entry.folder);
-    preassignUids(db, user, entry.folder, try collectFiles(a, user, entry.folder));
+    _ = try syncFolderUids(a, db, user, entry.folder, try collectFiles(a, user, entry.folder));
     const uid = (try db.getUidForFile(user, entry.folder, entry.file.name)) orelse return MaildirError.MessageNotFound;
     const locator: MessageLocator = .{ .folder = entry.folder, .uid = uid };
     const checksum = message_refs.digest(entry.raw);
@@ -1170,7 +1224,7 @@ pub fn observeReviewFile(a: std.mem.Allocator, db: *database.Database, user: []c
     if (!std.mem.eql(u8, folder, "Screening") and !std.mem.eql(u8, folder, "Declined")) return MaildirError.InvalidFolderName;
     const file = (try fileAt(a, user, .{ .folder = folder, .basename = basename })) orelse return MaildirError.MessageNotFound;
     if (expected_stamp.len != 0 and !try matchesStamp(a, file, expected_stamp)) return MaildirError.MessageNotFound;
-    preassignUids(db, user, folder, try collectFiles(a, user, folder));
+    _ = try syncFolderUids(a, db, user, folder, try collectFiles(a, user, folder));
     const uid = (try db.getUidForFile(user, folder, file.name)) orelse return MaildirError.MessageNotFound;
     return versionForFile(a, db, user, folder, uid, file);
 }
@@ -1262,12 +1316,26 @@ pub fn getVersionedMessage(a: std.mem.Allocator, db: *database.Database, user: [
 // UID — no imap_uids update is needed for flag changes.
 
 /// Locate the FileRef for a UID within a folder. Returns null if not found.
-/// Caller must have called preassignUids first (so UIDs are assigned).
+/// Fast-paths through the indexed `(username, mailbox, uid)` lookup before
+/// falling back to a single transactional bulk UID sync.
 fn findByUid(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, uid: i64) !?FileRef {
-    const refs = try collectFiles(allocator, user, folder);
-    preassignUids(db, user, folder, refs);
+    const canonical = canonicalFolder(folder);
+    const refs = try collectFiles(allocator, user, canonical);
+    if (db.getFilenameForUid(allocator, user, canonical, uid) catch null) |base| {
+        defer allocator.free(base);
+        for (refs) |r| {
+            if (std.mem.eql(u8, database.maildirBaseName(r.name), base)) return r;
+        }
+    }
+    const uids = try syncFolderUids(allocator, db, user, canonical, refs);
+    if (uids) |assigned| {
+        for (refs, assigned) |r, assigned_uid| {
+            if (assigned_uid == uid) return r;
+        }
+        return null;
+    }
     for (refs, 0..) |r, idx| {
-        if (uidFor(db, user, folder, r.name, @intCast(idx + 1)) == uid) return r;
+        if (uidFor(db, user, canonical, r.name, @intCast(idx + 1)) == uid) return r;
     }
     return null;
 }
@@ -1322,7 +1390,8 @@ pub fn setFlags(
 
 pub fn setFlagsLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, uid: i64, flags: Flags) !Flags {
     if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
-    _ = db.getOrCreateMailbox(user, folder) catch {};
+    const canonical = canonicalFolder(folder);
+    _ = db.getOrCreateMailbox(user, canonical) catch {};
 
     // Retry once: a concurrent rename (IMAP STORE, or another webmail request)
     // between resolving the file and renaming it would otherwise fail as a
@@ -1330,7 +1399,7 @@ pub fn setFlagsLocked(allocator: std.mem.Allocator, db: *database.Database, user
     // current on-disk name and try again before reporting a conflict.
     var attempt: u8 = 0;
     while (attempt < 2) : (attempt += 1) {
-        const ref = (try findByUid(allocator, db, user, folder, uid)) orelse return MaildirError.MessageNotFound;
+        const ref = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
         if (!isSafeName(ref.name)) return MaildirError.WriteFailed;
 
         const base = imap.MaildirFlags.baseName(ref.name);
@@ -1382,11 +1451,11 @@ pub fn moveWithFeedbackLocked(allocator: std.mem.Allocator, db: *database.Databa
     const source_folder = message_refs.location(src_folder, "").folder;
     const target_folder = message_refs.location(dst_folder, "").folder;
     if (std.mem.eql(u8, source_folder, target_folder)) return uid;
-    _ = db.getOrCreateMailbox(user, src_folder) catch {};
-    _ = db.getOrCreateMailbox(user, dst_folder) catch {};
+    _ = db.getOrCreateMailbox(user, source_folder) catch {};
+    _ = db.getOrCreateMailbox(user, target_folder) catch {};
 
-    const ref = (try findByUid(allocator, db, user, src_folder, uid)) orelse return MaildirError.MessageNotFound;
-    return moveFileLocked(allocator, db, user, src_folder, ref, dst_folder, if (junk) |change| .{ .junk = change } else null);
+    const ref = (try findByUid(allocator, db, user, source_folder, uid)) orelse return MaildirError.MessageNotFound;
+    return moveFileLocked(allocator, db, user, source_folder, ref, target_folder, if (junk) |change| .{ .junk = change } else null);
 }
 
 /// Called under the mailbox lock. Register the reference before staging the
@@ -1469,6 +1538,7 @@ pub fn moveResolvedFileLocked(allocator: std.mem.Allocator, db: *database.Databa
 
     if (transfer) |id| message_refs.finishFile(allocator, db, user, id, target, new_path);
     message_refs.forgetReviewCopy(db, user, source) catch |err| std.log.warn("could not retire a manually moved review copy: {}", .{err});
+    db.removeUidForFile(user, source.folder, ref.name) catch {};
     return dst_uid;
 }
 
@@ -1486,6 +1556,11 @@ pub const DraftWrite = struct {
         s.bind(1, user) catch return;
         s.bind(2, self.uid) catch return;
         _ = s.step() catch return;
+    }
+
+    /// Best-effort rollback for a newly created draft file when metadata commit fails.
+    pub fn unlinkDestination(self: DraftWrite, allocator: std.mem.Allocator) void {
+        if (!self.replacing) unlinkPath(allocator, self.destination) catch {};
     }
 
     /// A temporary name is invisible until the complete message is ready.
@@ -1554,20 +1629,22 @@ pub fn deleteMessage(
 
 pub fn deleteMessageLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, uid: i64) !void {
     if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
+    const canonical = canonicalFolder(folder);
 
-    if (std.ascii.eqlIgnoreCase(folder, "Trash")) {
+    if (std.ascii.eqlIgnoreCase(canonical, "Trash")) {
         // Permanent delete from Trash.
-        _ = db.getOrCreateMailbox(user, folder) catch {};
-        const ref = (try findByUid(allocator, db, user, folder, uid)) orelse return MaildirError.MessageNotFound;
+        _ = db.getOrCreateMailbox(user, canonical) catch {};
+        const ref = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
         if (!isSafeName(ref.name)) return MaildirError.WriteFailed;
         const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, ref.name });
-        try maildir_index.markLocked(db, user, false, &.{message_refs.location(folder, ref.name)});
+        try maildir_index.markLocked(db, user, false, &.{message_refs.location(canonical, ref.name)});
         try unlinkPath(allocator, path); // propagate failure — don't report a phantom success
-        message_refs.forget(db, user, message_refs.location(folder, ref.name)) catch |err| std.log.warn("could not retire webmail message reference: {}", .{err});
+        db.removeUidForFile(user, canonical, ref.name) catch {};
+        message_refs.forget(db, user, message_refs.location(canonical, ref.name)) catch |err| std.log.warn("could not retire webmail message reference: {}", .{err});
         return;
     }
 
-    _ = try moveMessageLocked(allocator, db, user, folder, uid, "Trash");
+    _ = try moveMessageLocked(allocator, db, user, canonical, uid, "Trash");
 }
 
 // ── Minimal RFC 5322 / MIME parsing ──────────────────────────────────────────
@@ -1663,10 +1740,12 @@ pub fn embeddedImageType(att: AttachmentInfo) ?[]const u8 {
     return null;
 }
 
-/// Build a short plain-text snippet from a body, collapsing whitespace.
+/// Build a short plain-text snippet from a body, collapsing whitespace and
+/// never slicing in the middle of a multi-byte UTF-8 sequence.
 fn makeSnippet(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     if (text.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
     var last_space = false;
     for (text) |c| {
         const is_ws = c == ' ' or c == '\t' or c == '\r' or c == '\n';
@@ -1681,7 +1760,19 @@ fn makeSnippet(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
             if (out.items.len >= 200) break;
         }
     }
-    return std.mem.trim(u8, try out.toOwnedSlice(allocator), " ");
+    // Trim any incomplete trailing UTF-8 sequence when truncated at 200 bytes.
+    if (out.items.len > 0) {
+        var lead = out.items.len - 1;
+        while (lead > 0 and (out.items[lead] & 0xc0) == 0x80) : (lead -= 1) {}
+        const expected = std.unicode.utf8ByteSequenceLength(out.items[lead]) catch 0;
+        if (expected == 0 or lead + expected > out.items.len) {
+            out.items.len = lead;
+        }
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+        out.items.len -= 1;
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -1907,4 +1998,50 @@ test "moving a message back into a folder never resurrects its old UID" {
     try t.expect(restored > original);
     try t.expectError(MaildirError.MessageNotFound, getMessage(a, &db, user, "Drafts", original));
     try t.expectEqualStrings("Body", (try getMessage(a, &db, user, "Drafts", restored)).text_body);
+}
+
+test "makeSnippet preserves valid UTF-8 when truncating near 200 bytes" {
+    const t = std.testing;
+    var buf: [210]u8 = undefined;
+    @memset(buf[0..199], 'a');
+    // 4-byte emoji starting at byte 199 (straddles the 200-byte cut).
+    @memcpy(buf[199..203], "\xf0\x9f\x98\x80");
+    const snippet = try makeSnippet(t.allocator, buf[0..203]);
+    defer t.allocator.free(snippet);
+    try t.expect(std.unicode.utf8ValidateSlice(snippet));
+    try t.expectEqual(@as(usize, 199), snippet.len);
+}
+
+test "listFolders excludes \\Deleted messages from both total and unread counts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database.Database.init(t.allocator, ":memory:");
+    defer db.deinit();
+    const user = try std.fmt.allocPrint(a, "webmail-counts-{d}", .{time_compat.milliTimestamp()});
+    const root = try std.fmt.allocPrint(a, "mail/{s}", .{user});
+    defer fs_compat.cwd().deleteTree(root) catch {};
+    const new_dir = try std.fmt.allocPrint(a, "{s}/new", .{root});
+    try fs_compat.ensureDir(new_dir);
+    for ([_][]const u8{
+        "100.1.eml", // unread
+        "100.2.eml:2,S", // seen
+        "100.3.eml:2,T", // deleted & unseen
+        "100.4.eml:2,ST", // deleted & seen
+    }) |name| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ new_dir, name });
+        const f = try fs_compat.cwd().createFile(path, .{});
+        f.close();
+    }
+    const folders = try listFolders(a, &db, user, "Junk");
+    var found = false;
+    for (folders) |folder| {
+        if (std.mem.eql(u8, folder.name, "INBOX")) {
+            found = true;
+            try t.expectEqual(@as(usize, 2), folder.total);
+            try t.expectEqual(@as(usize, 1), folder.unread);
+        }
+    }
+    try t.expect(found);
 }

@@ -516,18 +516,20 @@ pub const Service = struct {
         defer self.db.unlockMailboxes();
         const write = try maildir.prepareDraft(a, self.db, user, raw.len, existing);
         const uid = write.uid;
-        const record: store.Record = blk: {
-            errdefer if (existing == null) write.forgetUid(self.db, user);
-            var saved = payload;
-            saved.draftId = id;
-            saved.draftUid = uid;
-            const record = store.Record{ .username = user, .kind = "draft", .id = id, .payload = try json(a, Draft{ .uid = uid, .message = saved }), .state = "saved", .revision = expected, .due_at = 0, .expires_at = 0 };
-            if (!resume_queued and (try self.db.hostedLimits(user)) != null) {
-                try store.checkRecordCapacity(self.db, record, @max(1024 * 1024, 2 * self.config.max_message_bytes), 200);
-            }
-            try write.save(a, self.db, user, raw);
-            break :blk record;
+        var saved_to_disk = false;
+        errdefer if (existing == null) {
+            if (saved_to_disk) write.unlinkDestination(a);
+            write.forgetUid(self.db, user);
         };
+        var saved = payload;
+        saved.draftId = id;
+        saved.draftUid = uid;
+        const record = store.Record{ .username = user, .kind = "draft", .id = id, .payload = try json(a, Draft{ .uid = uid, .message = saved }), .state = "saved", .revision = expected, .due_at = 0, .expires_at = 0 };
+        if (!resume_queued and (try self.db.hostedLimits(user)) != null) {
+            try store.checkRecordCapacity(self.db, record, @max(1024 * 1024, 2 * self.config.max_message_bytes), 200);
+        }
+        try write.save(a, self.db, user, raw);
+        saved_to_disk = true;
         const revision = try store.put(self.db, record, expected);
         return .{ .uid = uid, .draftId = id, .revision = revision };
     }
@@ -765,7 +767,22 @@ pub const Service = struct {
 
     pub fn dispatchDue(self: *Service, a: std.mem.Allocator, now: i64) !bool {
         var row = (try store.claimDue(a, self.db, now)) orelse return false;
-        const parsed = try std.json.parseFromSlice(Outbox, a, row.payload, .{ .ignore_unknown_fields = true });
+        var finished = false;
+        errdefer if (!finished) {
+            var failed_row = row;
+            failed_row.state = "failed";
+            failed_row.expires_at = now + store.terminal_retention;
+            _ = store.put(self.db, failed_row, failed_row.revision) catch {};
+        };
+        const parsed = std.json.parseFromSlice(Outbox, a, row.payload, .{ .ignore_unknown_fields = true }) catch {
+            const fallback: Outbox = .{
+                .message = .{},
+                .error_message = "Queued message payload could not be read. Review this message before retrying.",
+            };
+            try self.finishDispatch(a, &row, fallback, now);
+            finished = true;
+            return true;
+        };
         defer parsed.deinit();
         var doc = parsed.value;
         const delivery_id = try store.newId(a);
@@ -798,6 +815,7 @@ pub const Service = struct {
             }
         };
         try self.finishDispatch(a, &row, doc, now);
+        finished = true;
         return true;
     }
 
@@ -989,13 +1007,11 @@ pub const Service = struct {
                 const keys = try std.json.Stringify.valueAlloc(a, try ids.keys(a), .{});
                 try self.db.clearFollowUp(user, reference, keys, doc.reply_cutoff_ms);
             }
-            const detail = try maildir.getMessage(a, self.db, user, original.locator.folder, original.locator.uid);
-            var flags = detail.flags;
+            var flags = maildir.flagsFrom(original.name);
             flags.answered = true;
             _ = try maildir.setFlagsLocked(a, self.db, user, original.locator.folder, original.locator.uid, flags);
         } else {
-            const detail = try maildir.getMessage(a, self.db, user, context.folder, context.uid);
-            var flags = detail.flags;
+            var flags = try maildir.flagsForUid(a, self.db, user, context.folder, context.uid);
             flags.answered = true;
             _ = try maildir.setFlagsLocked(a, self.db, user, context.folder, context.uid, flags);
         }
@@ -1100,12 +1116,12 @@ pub const Service = struct {
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer scratch.deinit();
             const temp = scratch.allocator();
-            const item = maildir.getMessage(temp, self.db, user, ref.folder, ref.uid) catch {
+            const before = maildir.flagsForUid(temp, self.db, user, ref.folder, ref.uid) catch {
                 all_ok = false;
                 try results.append(a, .{ .uid = ref.uid, .folder = ref.folder, .ok = false, .error_code = "message_changed" });
                 continue;
             };
-            var after = item.flags;
+            var after = before;
             var destination = ref;
             const feedback: ?message_refs.JunkChange = if (gives_feedback) .{
                 .action = if (payload.action == .junk) .junk else .not_junk,
@@ -1148,7 +1164,7 @@ pub const Service = struct {
                 try entries.append(a, .{
                     .original = ref,
                     .current = destination,
-                    .before = item.flags,
+                    .before = before,
                     .after = after,
                     .fingerprint = try fingerprint(a, raw),
                     .moved = moved,
@@ -1174,16 +1190,17 @@ pub const Service = struct {
         defer self.mutations.unlock();
         var row = try store.get(a, self.db, user, "undo", id);
         if (row.expires_at <= now) return ServiceError.Conflict;
-        const parsed = try std.json.parseFromSlice(UndoDocument, a, row.payload, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
+        // Arena-allocated parse: returning `doc.results` on an idempotent
+        // replay must outlive this function without dangling pointers.
+        const doc = try std.json.parseFromSliceLeaky(UndoDocument, a, row.payload, .{ .ignore_unknown_fields = true });
         if (std.mem.eql(u8, row.state, "done")) {
             var ok = true;
-            for (parsed.value.results) |result| ok = ok and result.ok;
-            return .{ .ok = ok, .results = parsed.value.results };
+            for (doc.results) |result| ok = ok and result.ok;
+            return .{ .ok = ok, .results = doc.results };
         }
         var results: std.ArrayList(ActionResult) = .empty;
         var all_ok = true;
-        for (parsed.value.entries) |entry| {
+        for (doc.entries) |entry| {
             const restored = self.restore(a, user, entry) catch |err| {
                 std.log.warn("webmail undo could not restore a message: {}", .{err});
                 all_ok = false;
@@ -1194,7 +1211,7 @@ pub const Service = struct {
         }
         const items = try results.toOwnedSlice(a);
         row.state = "done";
-        row.payload = try json(a, UndoDocument{ .entries = parsed.value.entries, .results = items });
+        row.payload = try json(a, UndoDocument{ .entries = doc.entries, .results = items });
         _ = try store.put(self.db, row, row.revision);
         return .{ .ok = all_ok, .results = items };
     }
@@ -1211,9 +1228,9 @@ pub const Service = struct {
                 else => return err,
             };
         }
-        const message = try maildir.getMessage(temp, self.db, user, entry.current.folder, entry.current.uid);
+        const current_flags = try maildir.flagsForUid(temp, self.db, user, entry.current.folder, entry.current.uid);
         const raw = try maildir.rawMessage(temp, self.db, user, entry.current.folder, entry.current.uid);
-        if (!std.meta.eql(message.flags, entry.after) or !std.mem.eql(u8, try fingerprint(temp, raw), entry.fingerprint)) return ServiceError.MessageChanged;
+        if (!std.meta.eql(current_flags, entry.after) or !std.mem.eql(u8, try fingerprint(temp, raw), entry.fingerprint)) return ServiceError.MessageChanged;
         var location = entry.current;
         if (entry.moved and !std.mem.eql(u8, entry.current.folder, entry.original.folder)) {
             location.folder = entry.original.folder;

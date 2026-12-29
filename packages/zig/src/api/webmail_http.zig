@@ -2277,10 +2277,12 @@ fn handleFolders(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena: s
                 .attention_snapshot = workflow,
                 .headers_only = true,
             });
-            folder.total = visible.len;
+            folder.total = 0;
             folder.unread = 0;
             for (visible) |message| {
-                if (!message.flags.seen and !message.flags.deleted) folder.unread += 1;
+                if (message.flags.deleted) continue;
+                folder.total += 1;
+                if (!message.flags.seen) folder.unread += 1;
             }
         }
     }
