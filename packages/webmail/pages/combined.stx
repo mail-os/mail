@@ -15,15 +15,17 @@ const {
   user, accounts, linking, manageOpen, username, password, linkFactor, linkNeedsFactor, query, searchScope, listing, loading, busy, error, notice, selection, selectedRows,
   mount, destroy, refresh, runSearch, turnPage, toggleRow, changeAccounts, applyAction, cancelLink, toggleAccountManagement,
 } = useCombinedInbox(() => navigate('/login', { reload: true }))
-const linkFactorField = useRef('linkFactorField')
-const addLinkButton = useRef('addLinkButton')
-async function submitLink() {
+// Refs inside this page's `:if` branches register on another stx scope, so
+// move focus from the element that raised the event.
+async function submitLink(event: Event) {
+  const form = event.target as HTMLFormElement
   await changeAccounts()
-  if (linkNeedsFactor()) nextTick(() => linkFactorField.current?.focus())
+  if (linkNeedsFactor()) nextTick(() => form.querySelector<HTMLInputElement>('#linkFactor')?.focus())
 }
-function closeLink() {
+function closeLink(event: Event) {
+  const section = (event.target as HTMLElement).closest('section')
   cancelLink()
-  nextTick(() => addLinkButton.current?.focus())
+  nextTick(() => section?.querySelector<HTMLButtonElement>('#addLink')?.focus())
 }
 onMount(mount)
 onUnmounted(destroy)
@@ -53,13 +55,13 @@ useEventListener('pageshow', restoreMailReads)
         <button type="button" class="wm-action" @click="changeAccounts(account.id)" :disabled="busy" :aria-label="'Remove ' + account.address">Remove</button>
       </li>
     </ul>
-    <button :if="!linking && accounts.length < 4" ref="addLinkButton" type="button" class="wm-action wm-action--accent" @click="linking.set(true)">Link a mailbox</button>
-    <form :if="linking && accounts.length < 4" class="wm-combined-form" @submit.prevent="submitLink()">
+    <button :if="!linking && accounts.length < 4" id="addLink" type="button" class="wm-action wm-action--accent" @click="linking.set(true)">Link a mailbox</button>
+    <form :if="linking && accounts.length < 4" class="wm-combined-form" @submit.prevent="submitLink($event)">
       <label>Mailbox username<input type="text" x-model.trim="username" autocomplete="off" maxlength="320" required :disabled="busy || linkNeedsFactor"></label>
       <label>Mailbox password<input type="password" x-model="password" autocomplete="off" maxlength="1024" required :disabled="busy || linkNeedsFactor"></label>
-      <label :if="linkNeedsFactor">Authenticator or recovery code<input ref="linkFactorField" type="text" x-model.trim="linkFactor" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="32" required :disabled="busy"></label>
+      <label :if="linkNeedsFactor">Authenticator or recovery code<input id="linkFactor" type="text" x-model.trim="linkFactor" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="32" required :disabled="busy"></label>
       <button class="wm-action wm-action--accent" type="submit" :disabled="busy">Verify and link</button>
-      <button :if="linkNeedsFactor" class="wm-action" type="button" :disabled="busy" @click="closeLink()">Cancel</button>
+      <button :if="linkNeedsFactor" class="wm-action" type="button" :disabled="busy" @click="closeLink($event)">Cancel</button>
     </form>
   </section>
   <section :if="user" class="wm-combined-messages" aria-label="Combined messages" :aria-busy="loading">
