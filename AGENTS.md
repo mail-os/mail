@@ -196,10 +196,8 @@ The e2e AUTH tests that log in for real also need `MAIL_E2E_USER` and
 throwaway one with `mail user:local create`); without them they skip.
 
 CI runs all four (see `.github/workflows/ci.yml` for how it starts the e2e
-server). A few files in `packages/zig/tests/` (security_test, integration_test,
-error_path_test, chaos_test, load_test, coverage, webmail_mobile_admin_test,
-fuzz_mime_parser, fuzz_smtp_protocol) are in no build step and do not compile;
-they import `../src/...` paths from before the monorepo split.
+server). `scripts/zig-tests.test.ts` fails if a file in `packages/zig/tests/` is
+in no build step.
 
 Tests are split across multiple binaries (main, auth, imap, protocol, config, connection_wrapper, etc.). The logging tests produce stderr output which Zig's test runner reports as warnings — this is expected behavior, not a failure.
 

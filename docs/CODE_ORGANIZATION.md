@@ -16,7 +16,6 @@ The codebase has been reorganized from a flat 70-file structure into a logical d
 ```
 src/
 ├── main.zig                    # Server entry point
-├── root.zig                    # Library exports
 ├── *_cli.zig                   # CLI tool entry points (3 files)
 ├── *_test.zig                  # Unit tests (3 files)
 │
