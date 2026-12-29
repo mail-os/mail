@@ -55,8 +55,8 @@ Before=${MAIL_SERVICE}.service mail-backup.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=${MOUNTPOINT_BIN} -q ${MOUNT_PATH}
-ExecStop=-${UMOUNT_BIN} ${MOUNT_PATH}
-ExecStop=-${CRYPTSETUP} close ${MAPPER_NAME}
+ExecStop=${UMOUNT_BIN} ${MOUNT_PATH}
+ExecStop=${CRYPTSETUP} close ${MAPPER_NAME}
 TimeoutStopSec=120
 EOF
 
@@ -113,19 +113,34 @@ unlock_external() {
 }
 
 lock_external() {
-  systemctl stop mail-backup.service 2>/dev/null || true
+  systemctl stop mail-restic-backup.service mail-backup.service 2>/dev/null || true
   systemctl stop "${MAIL_SERVICE}.service" 2>/dev/null || true
   if systemctl is-active --quiet mail-storage.service; then
     systemctl stop mail-storage.service
   else
-    "${MOUNTPOINT_BIN}" -q "${MOUNT_PATH}" && "${UMOUNT_BIN}" "${MOUNT_PATH}" || true
-    "${CRYPTSETUP}" status "${MAPPER_NAME}" >/dev/null 2>&1 \
-      && "${CRYPTSETUP}" close "${MAPPER_NAME}" || true
+    if "${MOUNTPOINT_BIN}" -q "${MOUNT_PATH}"; then
+      "${UMOUNT_BIN}" "${MOUNT_PATH}"
+    fi
+    if "${CRYPTSETUP}" status "${MAPPER_NAME}" >/dev/null 2>&1; then
+      "${CRYPTSETUP}" close "${MAPPER_NAME}"
+    fi
   fi
   backing_file="$(readlink -f "${IMAGE_PATH}")"
   while IFS=: read -r loop_device _; do
-    [[ -n "${loop_device}" ]] && "${LOSETUP_BIN}" -d "${loop_device}" 2>/dev/null || true
+    [[ -n "${loop_device}" ]] && "${LOSETUP_BIN}" -d "${loop_device}"
   done < <("${LOSETUP_BIN}" -j "${backing_file}")
+
+  # Verify the volume is truly unmounted, locked, and detached before reporting
+  # success (callers such as volume migration manipulate IMAGE_PATH directly).
+  if "${MOUNTPOINT_BIN}" -q "${MOUNT_PATH}"; then
+    die "${MOUNT_PATH} is still mounted; refusing to report locked"
+  fi
+  if "${CRYPTSETUP}" status "${MAPPER_NAME}" >/dev/null 2>&1; then
+    die "dm-crypt mapper ${MAPPER_NAME} is still active; refusing to report locked"
+  fi
+  if [[ -n "$("${LOSETUP_BIN}" -j "${backing_file}")" ]]; then
+    die "loop device for ${backing_file} is still attached; refusing to report locked"
+  fi
   echo "mail-storage: locked; mail is stopped"
 }
 

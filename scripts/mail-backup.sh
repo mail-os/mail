@@ -11,8 +11,8 @@ MAIL_BACKUP_ENV_FILE="${MAIL_BACKUP_ENV_FILE-/etc/mail/mail.env}"
   echo "mail-backup: MAIL_DIR must be an absolute non-root path" >&2
   exit 1
 }
-[[ "${BACKUP_DIR}" == /* && "${BACKUP_DIR}" != "/" ]] || {
-  echo "mail-backup: BACKUP_DIR must be an absolute non-root path" >&2
+[[ "${BACKUP_DIR}" == /* && "${BACKUP_DIR}" != "/" && "${BACKUP_DIR}" != *"'"* && "${BACKUP_DIR}" != *$'\n'* ]] || {
+  echo "mail-backup: BACKUP_DIR must be a safe absolute non-root path" >&2
   exit 1
 }
 
@@ -50,16 +50,31 @@ if [[ -f "${work_dir}/smtp.db" && -d "${MAIL_DIR}/mail" ]]; then
   "${MAIL_BACKUP_BIN}" backup capture-local "${work_dir}/smtp.db" "${MAIL_DIR}/mail"
 fi
 
-declare -a persistent=()
+# Resolve only top-level deployment symlinks (e.g. /opt/mail/mail -> encrypted
+# storage) and archive WITHOUT --dereference so nested Maildir++ symlinks stay
+# symlinks instead of duplicating folders or following untrusted symlinks as root.
+declare -a tar_args=()
 for path in mail dkim forwards.json forwards.sieve cert-backups; do
-  [[ -e "${MAIL_DIR}/${path}" ]] && persistent+=("${path}")
+  if [[ -L "${MAIL_DIR}/${path}" ]]; then
+    resolved="$(realpath -e -- "${MAIL_DIR}/${path}")"
+    if [[ "$(basename "${resolved}")" == "${path}" ]]; then
+      tar_args+=(-C "$(dirname "${resolved}")" "${path}")
+    else
+      echo "mail-backup: refusing unexpected symlink target for ${path}" >&2
+      exit 1
+    fi
+  elif [[ -e "${MAIL_DIR}/${path}" ]]; then
+    tar_args+=(-C "${MAIL_DIR}" "${path}")
+  fi
 done
+if [[ "${#snapshots[@]}" -gt 0 ]]; then
+  tar_args+=(-C "${work_dir}" "${snapshots[@]}")
+fi
 
 # BSD tar otherwise writes AppleDouble entries for extended attributes. A
 # portable extractor can restore those entries as extra Maildir messages.
-COPYFILE_DISABLE=1 tar --dereference --exclude='mail/*/._*' --exclude='mail/*/.DS_Store' -czf "${partial}" \
-  -C "${MAIL_DIR}" "${persistent[@]}" \
-  -C "${work_dir}" "${snapshots[@]}"
+COPYFILE_DISABLE=1 tar --exclude='mail/*/._*' --exclude='mail/*/.DS_Store' -czf "${partial}" \
+  "${tar_args[@]}"
 tar tzf "${partial}" >/dev/null
 chmod 0600 "${partial}"
 mv "${partial}" "${output}"
