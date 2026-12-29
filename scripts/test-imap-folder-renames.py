@@ -37,6 +37,11 @@ def append(client, folder, title):
     return tuple(map(int, re.search(rb"APPENDUID (\d+) (\d+)", reply[0]).groups()))
 
 
+def flat_folder(test, owner, name):
+    """Folders from before Maildir++ hold their messages directly, and CREATE no longer makes them."""
+    (test.directory / "mail" / owner / name).mkdir(parents=True)
+
+
 def verify_layout(test, owner, *, canonical):
     old = "Reference Archive" if canonical else "Project Notes"
     new = "Planning Archive" if canonical else "Project Papers"
@@ -44,6 +49,11 @@ def verify_layout(test, owner, *, canonical):
     with test.imap(owner) as client:
         if canonical:
             assert client.create(quoted(old))[0] == "OK"
+        else:
+            status, reply = client.append(quoted(old), None, None, message("No folder"))
+            assert status == "NO" and b"[TRYCREATE]" in reply[0], reply
+            assert not (root / old).exists(), "APPEND must not create the folder"
+            flat_folder(test, owner, old)
         _, first = append(client, old, "Removed note")
         _, second = append(client, old, "Retained note")
         assert client.select(quoted(old)) == ("OK", [b"2"])
@@ -107,6 +117,7 @@ def verify_reused_names(test, owner):
             conn.execute("UPDATE imap_mailboxes SET uidvalidity=uidvalidity+10000 WHERE username=? AND mailbox='Revisited'", (owner,))
         retired = identity(client, "Revisited")
         assert client.delete("Revisited")[0] == "OK"
+        flat_folder(test, owner, "ReusedSource")
         old_validity, old_uid = append(client, "ReusedSource", "Different message")
         assert old_validity < retired[0] and old_uid == 1
         assert client.rename("ReusedSource", "Revisited")[0] == "OK"
@@ -127,6 +138,7 @@ def verify_contention(test, owner):
     with test.imap(owner) as first, test.imap(owner) as second:
         original = {}
         for client, name in ((first, "FirstSource"), (second, "SecondSource")):
+            flat_folder(test, owner, name)
             append(client, name, name)
             original[name] = identity(client, name)
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -149,16 +161,25 @@ def verify_append_contention(test, owner):
 
     def append_during_rename(client):
         barrier.wait(timeout=5)
-        return append(client, "AppendSource", "Concurrent append")
+        return client.append("AppendSource", None, None, message("Concurrent append"))
 
     with test.imap(owner) as mover, test.imap(owner) as writer:
+        flat_folder(test, owner, "AppendSource")
         append(writer, "AppendSource", "Original contents")
         with ThreadPoolExecutor(max_workers=2) as pool:
             moved = pool.submit(rename, mover)
             appended = pool.submit(append_during_rename, writer)
             assert moved.result() == "OK"
-            append_validity, append_uid = appended.result()
+            status, reply = appended.result()
         disk = test.directory / "mail" / owner
+        if status == "NO":
+            # The rename finished first, so the source no longer exists.
+            assert b"[TRYCREATE]" in reply[0], reply
+            assert not (disk / "AppendSource").exists()
+            identity(writer, "AppendDestination")
+            assert writer.uid("SEARCH", None, "SUBJECT", quoted("Concurrent append"))[1] == [b""]
+            return
+        append_validity, append_uid = map(int, re.search(rb"APPENDUID (\d+) (\d+)", reply[0]).groups())
         containing = "AppendSource" if (disk / "AppendSource").exists() else "AppendDestination"
         validity, _, _ = identity(writer, containing)
         assert validity == append_validity

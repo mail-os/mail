@@ -549,15 +549,18 @@ def check_imap(test):
         flags = assert_imap(imap.fetch("1:2", "FLAGS"))
         assert any(b"\\Flagged" in line for line in flags), flags
 
-        # A folder called tmp can be a flat legacy folder created by COPY.
+        # A folder called tmp can be a flat legacy folder. COPY no longer creates one.
         assert_imap(imap.rename("QuotaCopies", "Renamed"))
         assert test.bytes(mailbox) == 4 * size
         assert_imap(imap.select("INBOX"))
+        folder = test.directory / "mail" / mailbox / "tmp"
+        assert_imap(imap.copy("1", "tmp"), "NO", b"[TRYCREATE]")
+        assert not folder.exists()
+        folder.mkdir()
         assert_imap(imap.copy("1", "tmp"), "NO", b"[OVERQUOTA]")
         assert_imap(imap.store("1", "+FLAGS", r"(\Deleted)"))
         assert_imap(imap.expunge())
         assert_imap(imap.copy("1", "tmp"))
-        folder = test.directory / "mail" / mailbox / "tmp"
         assert folder.is_dir() and not folder.is_symlink()
         assert test.bytes(mailbox) == 4 * size
         assert_imap(imap.append("tmp", None, None, raw), "NO", b"[OVERQUOTA]")
