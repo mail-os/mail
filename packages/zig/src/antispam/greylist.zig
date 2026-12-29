@@ -92,8 +92,9 @@ pub const Greylist = struct {
             var stmt = try db.prepare(query);
             defer stmt.finalize();
 
-            // Only load entries from last 7 days to avoid memory bloat
-            const cutoff = time_compat.timestamp() - (7 * 86400);
+            // Load entries within the auto-whitelist retention window so trusted
+            // senders do not get re-greylisted across server restarts.
+            const cutoff = time_compat.timestamp() - @as(i64, @intCast(self.auto_whitelist_after));
             try stmt.bind(1, cutoff);
 
             while (try stmt.step()) {
@@ -221,11 +222,17 @@ pub const Greylist = struct {
         mail_from: []const u8,
         rcpt_to: []const u8,
     ) !bool {
+        // Normalize sender/recipient casing so case variations share the same triplet.
+        var from_buf: [320]u8 = undefined;
+        var rcpt_buf: [320]u8 = undefined;
+        const norm_from = if (mail_from.len <= from_buf.len) std.ascii.lowerString(from_buf[0..mail_from.len], mail_from) else mail_from;
+        const norm_rcpt = if (rcpt_to.len <= rcpt_buf.len) std.ascii.lowerString(rcpt_buf[0..rcpt_to.len], rcpt_to) else rcpt_to;
+
         // Create triplet key
         const key = try std.fmt.allocPrint(
             self.allocator,
             "{s}|{s}|{s}",
-            .{ subnetPrefix(ip_addr), mail_from, rcpt_to },
+            .{ subnetPrefix(ip_addr), norm_from, norm_rcpt },
         );
         defer self.allocator.free(key);
 
@@ -307,10 +314,15 @@ pub const Greylist = struct {
         mail_from: []const u8,
         rcpt_to: []const u8,
     ) !void {
+        var from_buf: [320]u8 = undefined;
+        var rcpt_buf: [320]u8 = undefined;
+        const norm_from = if (mail_from.len <= from_buf.len) std.ascii.lowerString(from_buf[0..mail_from.len], mail_from) else mail_from;
+        const norm_rcpt = if (rcpt_to.len <= rcpt_buf.len) std.ascii.lowerString(rcpt_buf[0..rcpt_to.len], rcpt_to) else rcpt_to;
+
         const key = try std.fmt.allocPrint(
             self.allocator,
             "{s}|{s}|{s}",
-            .{ subnetPrefix(ip_addr), mail_from, rcpt_to },
+            .{ subnetPrefix(ip_addr), norm_from, norm_rcpt },
         );
         defer self.allocator.free(key);
 

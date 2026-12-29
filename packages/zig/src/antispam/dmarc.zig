@@ -367,6 +367,8 @@ pub const DMARCValidator = struct {
             // Major shared hosting / cloud public suffixes
                     "github.io",     "pages.dev",         "workers.dev", "vercel.app",
             "netlify.app", "herokuapp.com", "appspot.com", "cloudfront.net", "amazonaws.com", "azurewebsites.net",
+            "web.app",     "firebaseapp.com", "blogspot.com", "wordpress.com", "fly.dev", "duckdns.org",
+            "ddns.net",    "s3.amazonaws.com", "onrender.com", "railway.app",
         };
         for (suffixes) |ps| {
             if (std.ascii.eqlIgnoreCase(suffix, ps)) return true;

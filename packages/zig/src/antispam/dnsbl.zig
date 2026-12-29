@@ -21,29 +21,46 @@ pub const DnsblChecker = struct {
         };
     }
 
-    /// Check if an IP address is listed in any DNSBL
-    /// Returns true if the IP is blacklisted
-    pub fn isBlacklisted(self: *DnsblChecker, ip_addr: []const u8) !bool {
+    /// Count how many configured DNSBLs list `ip_addr` (0 = clean).
+    /// Queries every list so multi-list reputation scaling works properly.
+    pub fn countListings(self: *DnsblChecker, ip_addr: []const u8) !u8 {
+        var hits: u8 = 0;
+
         // IPv4: reversed-octet queries
         if (parseIpv4(ip_addr)) |octets| {
             for (self.blacklists) |blacklist| {
                 if (try self.checkBlacklist(octets, blacklist)) {
-                    return true;
+                    hits +|= 1;
                 }
             }
-            return false;
+            return hits;
         }
 
-        // IPv6: nibble-reversed queries (RFC 5782 §2.4)
+        // IPv6: handle IPv4-mapped IPv6 (::ffff:a.b.c.d) as IPv4, else nibble-reversed (RFC 5782 §2.4)
         if (spf.parseIp6(ip_addr)) |bytes| {
+            const is_v4_mapped = std.mem.allEqual(u8, bytes[0..10], 0) and bytes[10] == 0xFF and bytes[11] == 0xFF;
+            if (is_v4_mapped) {
+                const octets: [4]u8 = .{ bytes[12], bytes[13], bytes[14], bytes[15] };
+                for (self.blacklists) |blacklist| {
+                    if (try self.checkBlacklist(octets, blacklist)) {
+                        hits +|= 1;
+                    }
+                }
+                return hits;
+            }
             for (self.blacklists) |blacklist| {
                 if (try self.checkBlacklist6(bytes, blacklist)) {
-                    return true;
+                    hits +|= 1;
                 }
             }
         }
 
-        return false;
+        return hits;
+    }
+
+    /// Check if an IP address is listed in any DNSBL.
+    pub fn isBlacklisted(self: *DnsblChecker, ip_addr: []const u8) !bool {
+        return (try self.countListings(ip_addr)) > 0;
     }
 
     /// Check a single blacklist for an IPv6 address: each of the 32 nibbles

@@ -35,30 +35,52 @@ const DNS_TYPE_TXT: u16 = 16;
 const DNS_TYPE_AAAA: u16 = 28;
 const DNS_CLASS_IN: u16 = 1;
 
-/// Read the first nameserver from /etc/resolv.conf into `buf`.
-/// Returns the IPv4 string slice or null if none found.
-fn readSystemNameserver(buf: []u8) ?[]const u8 {
+const NameserverList = struct {
+    bufs: [3][32]u8 = undefined,
+    lens: [3]usize = .{ 0, 0, 0 },
+    count: usize = 0,
+
+    fn slice(self: *const NameserverList, idx: usize) []const u8 {
+        return self.bufs[idx][0..self.lens[idx]];
+    }
+};
+
+/// Read up to 3 IPv4 nameservers from /etc/resolv.conf.
+fn readSystemNameservers() NameserverList {
+    var list: NameserverList = .{};
     const fd = std.c.open("/etc/resolv.conf".ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-    if (fd < 0) return null;
+    if (fd < 0) return list;
     defer _ = std.c.close(fd);
 
     var file_buf: [4096]u8 = undefined;
     const n = std.c.read(fd, &file_buf, file_buf.len);
-    if (n <= 0) return null;
+    if (n <= 0) return list;
     const contents = file_buf[0..@intCast(n)];
 
     var lines = std.mem.splitScalar(u8, contents, '\n');
     while (lines.next()) |line| {
+        if (list.count >= 3) break;
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (!std.mem.startsWith(u8, trimmed, "nameserver")) continue;
         const rest = std.mem.trim(u8, trimmed["nameserver".len..], " \t\r");
-        if (rest.len == 0 or rest.len > buf.len) continue;
-        // Only accept IPv4 here (UDP socket below is AF.INET)
+        if (rest.len == 0 or rest.len > 32) continue;
         if (parseIp4(rest) == null) continue;
-        @memcpy(buf[0..rest.len], rest);
-        return buf[0..rest.len];
+        @memcpy(list.bufs[list.count][0..rest.len], rest);
+        list.lens[list.count] = rest.len;
+        list.count += 1;
     }
-    return null;
+    return list;
+}
+
+/// Read the first nameserver from /etc/resolv.conf into `buf`.
+/// Returns the IPv4 string slice or null if none found.
+fn readSystemNameserver(buf: []u8) ?[]const u8 {
+    const list = readSystemNameservers();
+    if (list.count == 0) return null;
+    const first = list.slice(0);
+    if (first.len > buf.len) return null;
+    @memcpy(buf[0..first.len], first);
+    return buf[0..first.len];
 }
 
 /// Parse a dotted-quad IPv4 string into a host-order u32 (null if malformed).
@@ -264,6 +286,108 @@ fn udpExchange(server: []const u8, query: []const u8, recv: []u8) DnsError!usize
     return @intCast(n);
 }
 
+/// Send one TCP DNS query (RFC 1035 §4.2.2) when a UDP response is truncated (TC=1).
+fn tcpExchange(server: []const u8, query: []const u8, recv: []u8) DnsError!usize {
+    if (query.len > 65535) return error.DNSFormatError;
+    const server_ip = parseIp4(server) orelse return error.DNSTemporaryFailure;
+
+    const family: c_uint = @intCast(@as(u32, posix.AF.INET));
+    const sock_type: c_uint = @intCast(@as(u32, posix.SOCK.STREAM));
+    const raw_fd = std.c.socket(family, sock_type, 0);
+    if (raw_fd < 0) return error.DNSTemporaryFailure;
+    const fd: posix.socket_t = @intCast(raw_fd);
+    defer _ = std.c.close(fd);
+
+    const tv: posix.timeval = .{ .sec = 5, .usec = 0 };
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+
+    const sa: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, 53),
+        .addr = std.mem.nativeToBig(u32, server_ip),
+    };
+    if (std.c.connect(fd, @ptrCast(&sa), @sizeOf(@TypeOf(sa))) < 0) {
+        return error.DNSTemporaryFailure;
+    }
+
+    var framed: [514]u8 = undefined;
+    if (2 + query.len > framed.len) return error.DNSFormatError;
+    std.mem.writeInt(u16, framed[0..2], @intCast(query.len), .big);
+    @memcpy(framed[2..][0..query.len], query);
+    var sent: usize = 0;
+    const total_send = 2 + query.len;
+    while (sent < total_send) {
+        const w = std.c.write(fd, framed[sent..].ptr, total_send - sent);
+        if (w <= 0) return error.DNSTemporaryFailure;
+        sent += @intCast(w);
+    }
+
+    var len_buf: [2]u8 = undefined;
+    var got: usize = 0;
+    while (got < 2) {
+        const r = std.c.read(fd, len_buf[got..].ptr, 2 - got);
+        if (r <= 0) return error.DNSTimeout;
+        got += @intCast(r);
+    }
+    const resp_len: usize = std.mem.readInt(u16, &len_buf, .big);
+    if (resp_len < 12 or resp_len > recv.len) return error.DNSFormatError;
+
+    var read_so_far: usize = 0;
+    while (read_so_far < resp_len) {
+        const r = std.c.read(fd, recv[read_so_far..].ptr, resp_len - read_so_far);
+        if (r <= 0) return error.DNSTimeout;
+        read_so_far += @intCast(r);
+    }
+    return resp_len;
+}
+
+/// Exchange one DNS query with automatic TCP fallback on TC=1 and secondary
+/// `/etc/resolv.conf` nameserver fallback on timeout/temporary failure.
+fn exchangeWithFallback(primary_server: []const u8, id: u16, query: []const u8, recv: []u8) DnsError!usize {
+    const sys = readSystemNameservers();
+    var candidates: [4][]const u8 = undefined;
+    var num_candidates: usize = 0;
+    candidates[num_candidates] = primary_server;
+    num_candidates += 1;
+    for (0..sys.count) |i| {
+        const ns = sys.slice(i);
+        var dup = false;
+        for (candidates[0..num_candidates]) |existing| {
+            if (std.mem.eql(u8, existing, ns)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup and num_candidates < candidates.len) {
+            candidates[num_candidates] = ns;
+            num_candidates += 1;
+        }
+    }
+
+    var last_err: DnsError = error.DNSTemporaryFailure;
+    for (candidates[0..num_candidates]) |ns| {
+        const rlen = udpExchange(ns, query, recv) catch |err| {
+            last_err = err;
+            continue;
+        };
+        if (rlen >= 12) {
+            const resp_id = std.mem.readInt(u16, recv[0..2], .big);
+            const flags = std.mem.readInt(u16, recv[2..4], .big);
+            if (resp_id == id and (flags & 0x0200) != 0) {
+                // Truncated (TC=1): retry over TCP (RFC 1035 §4.2.2) before failing.
+                const tcp_len = tcpExchange(ns, query, recv) catch |err| {
+                    last_err = err;
+                    continue;
+                };
+                return tcp_len;
+            }
+        }
+        return rlen;
+    }
+    return last_err;
+}
+
 /// Generic DNS query. Calls `handler` for each answer RR matching `qtype`.
 /// The handler receives the full message and the RDATA slice.
 fn dnsQuery(
@@ -280,8 +404,8 @@ fn dnsQuery(
     const id: u16 = std.mem.readInt(u16, &id_bytes, .big);
     const qlen = buildQuery(id, name, qtype, &qbuf) catch return error.DNSFormatError;
 
-    var recv: [4096]u8 = undefined;
-    const rlen = try udpExchange(server, qbuf[0..qlen], &recv);
+    var recv: [16384]u8 = undefined;
+    const rlen = try exchangeWithFallback(server, id, qbuf[0..qlen], &recv);
     const msg = recv[0..rlen];
 
     if (msg.len < 12) return error.DNSFormatError;
@@ -300,9 +424,6 @@ fn dnsQuery(
         3 => return error.DNSNameError, // NXDOMAIN
         else => return error.DNSFormatError,
     }
-    // Truncated (TC): the answer didn't fit even with EDNS0. Treat as a
-    // transient failure rather than parsing a partial answer set — a missing
-    // TXT here would otherwise read as "no such record" (permerror for DKIM).
     if ((flags & 0x0200) != 0) return error.DNSTemporaryFailure;
 
     const qdcount = std.mem.readInt(u16, msg[4..6], .big);
@@ -788,7 +909,7 @@ pub const SPFValidator = struct {
 
     fn extractDomain(self: *SPFValidator, email: []const u8) ?[]const u8 {
         _ = self;
-        const at_pos = std.mem.indexOf(u8, email, "@") orelse return null;
+        const at_pos = std.mem.lastIndexOfScalar(u8, email, '@') orelse return null;
         if (at_pos + 1 >= email.len) return null;
         return email[at_pos + 1 ..];
     }
@@ -1084,8 +1205,12 @@ pub const SPFValidator = struct {
     fn matchCIDR(self: *SPFValidator, ip_addr: []const u8, network: []const u8, prefix_len: u8) bool {
         _ = self;
 
-        // Parse both addresses as IPv4 (host order).
-        const addr_bits = parseIp4(ip_addr) orelse return false;
+        // Parse both addresses as IPv4 (host order), unwrapping IPv4-mapped IPv6 (::ffff:a.b.c.d).
+        const addr_bits = parseIp4(ip_addr) orelse blk: {
+            const v6 = parseIp6(ip_addr) orelse return false;
+            if (!std.mem.allEqual(u8, v6[0..10], 0) or v6[10] != 0xFF or v6[11] != 0xFF) return false;
+            break :blk (@as(u32, v6[12]) << 24) | (@as(u32, v6[13]) << 16) | (@as(u32, v6[14]) << 8) | @as(u32, v6[15]);
+        };
         const net_bits = parseIp4(network) orelse return false;
 
         // Create network mask (guard prefix_len to avoid shift overflow).
