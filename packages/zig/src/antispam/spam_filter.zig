@@ -117,9 +117,9 @@ const spam_phrases = [_][]const u8{
 
 /// URL shorteners frequently used to hide payload links.
 const url_shorteners = [_][]const u8{
-    "bit.ly/",     "tinyurl.com/", "t.co/",        "goo.gl/",   "ow.ly/",
-    "is.gd/",      "buff.ly/",     "rebrand.ly/",  "cutt.ly/",  "rb.gy/",
-    "shorturl.at/", "t.ly/",       "tiny.cc/",     "linktr.ee/", "s.id/",
+    "bit.ly/",      "tinyurl.com/", "t.co/",       "goo.gl/",    "ow.ly/",
+    "is.gd/",       "buff.ly/",     "rebrand.ly/", "cutt.ly/",   "rb.gy/",
+    "shorturl.at/", "t.ly/",        "tiny.cc/",    "linktr.ee/", "s.id/",
 };
 
 /// Attachment name suffixes that are almost always malicious in email.
@@ -302,46 +302,45 @@ const impersonated_brands = [_]Brand{
 /// Authenticated domain registrars and DNS/hosting providers that legitimately
 /// send domain renewal, expiration, and DNS notices.
 const known_registrars = [_][]const u8{
-    "porkbun.com",         "cloudflare.com",      "namecheap.com",    "godaddy.com",
-    "gandi.net",           "gandi.link",          "dynadot.com",      "squarespace.com",
-    "hover.com",           "amazon.com",          "amazonaws.com",    "amazonses.com",
-    "google.com",          "vercel.com",          "hetzner.com",      "hetzner.de",
-    "ovh.com",             "ovhcloud.com",        "ionos.com",        "ionos.de",
-    "hostinger.com",       "dreamhost.com",       "siteground.com",   "bluehost.com",
-    "hostgator.com",       "digitalocean.com",    "registrar-servers.com", "markmonitor.com",
-    "cscglobal.com",       "enom.com",            "tucows.com",       "networksolutions.com",
-    "register.com",        "name.com",            "namesilo.com",     "sav.com",
-    "spaceship.com",       "icann.org",           "dnsimple.com",     "linode.com",
-    "akamai.com",          "netlify.com",         "fastly.com",       "shopify.com",
-    "wix.com",             "webflow.com",         "fly.io",           "render.com",
+    "porkbun.com",   "cloudflare.com",   "namecheap.com",         "godaddy.com",
+    "gandi.net",     "gandi.link",       "dynadot.com",           "squarespace.com",
+    "hover.com",     "amazon.com",       "amazonaws.com",         "amazonses.com",
+    "google.com",    "vercel.com",       "hetzner.com",           "hetzner.de",
+    "ovh.com",       "ovhcloud.com",     "ionos.com",             "ionos.de",
+    "hostinger.com", "dreamhost.com",    "siteground.com",        "bluehost.com",
+    "hostgator.com", "digitalocean.com", "registrar-servers.com", "markmonitor.com",
+    "cscglobal.com", "enom.com",         "tucows.com",            "networksolutions.com",
+    "register.com",  "name.com",         "namesilo.com",          "sav.com",
+    "spaceship.com", "icann.org",        "dnsimple.com",          "linode.com",
+    "akamai.com",    "netlify.com",      "fastly.com",            "shopify.com",
+    "wix.com",       "webflow.com",      "fly.io",                "render.com",
 };
 
 /// Expiry / suspension / billing-failure lures: the message claims a domain,
 /// service, or payment method is about to fail or stop working.
 const expiry_phrases = [_][]const u8{
-    "has expired",                    "have expired",                  "is expiring",
-    "will expire",                    "expires on",                    "expired on",
-    "expires in",                     "expiration date",               "expiry date",
-    "about to expire",                "due for renewal",               "domain renewal",
-    "renewal notice",                 "domain expiration",             "expiring soon",
-    "registration expires",           "has been suspended",            "will be suspended",
-    "domain service suspension",      "will be deactivated",           "will be terminated",
-    "will be deleted",                "has been locked",               "no longer active",
-    "scheduled for removal",          "payment method could not be processed",
-    "payment method issue",           "unable to be processed",        "most recent billing attempt",
-    "remains unpaid",                 "is now overdue",                "payment needed to restore",
-    "card on file has reached its expiration",
+    "has expired",               "have expired",                          "is expiring",
+    "will expire",               "expires on",                            "expired on",
+    "expires in",                "expiration date",                       "expiry date",
+    "about to expire",           "due for renewal",                       "domain renewal",
+    "renewal notice",            "domain expiration",                     "expiring soon",
+    "registration expires",      "has been suspended",                    "will be suspended",
+    "domain service suspension", "will be deactivated",                   "will be terminated",
+    "will be deleted",           "has been locked",                       "no longer active",
+    "scheduled for removal",     "payment method could not be processed", "payment method issue",
+    "unable to be processed",    "most recent billing attempt",           "remains unpaid",
+    "is now overdue",            "payment needed to restore",             "card on file has reached its expiration",
 };
 
 /// The call to action every expiry / billing phishing lure carries.
 const restore_cta_phrases = [_][]const u8{
-    "renew",                       "reactivate",                  "restore your",
-    "back online",                 "update your billing",         "update your payment",
-    "update billing",              "update payment",              "payment method update",
-    "verify your account",         "confirm your account",        "avoid suspension",
-    "avoid interruption",          "avoid deactivation",          "reclaim",
-    "settle payment",              "settle the outstanding balance", "reinstatement",
-    "keep your domains active",    "keep your domain",            "keep your website and email",
+    "renew",                      "reactivate",                     "restore your",
+    "back online",                "update your billing",            "update your payment",
+    "update billing",             "update payment",                 "payment method update",
+    "verify your account",        "confirm your account",           "avoid suspension",
+    "avoid interruption",         "avoid deactivation",             "reclaim",
+    "settle payment",             "settle the outstanding balance", "reinstatement",
+    "keep your domains active",   "keep your domain",               "keep your website and email",
     "keep your services running",
 };
 
@@ -349,10 +348,10 @@ const restore_cta_phrases = [_][]const u8{
 /// unauthenticated or unrelated third-party domain claims the recipient's
 /// domain is expiring or suspended.
 const domain_lure_phrases = [_][]const u8{
-    "domain renewal",            "renewal notice",            "your domain has expired",
-    "your domain is expiring",   "your domain expires",       "renew domain",
-    "renew your domain",         "domain service suspension", "restore your domain",
-    "keep your domains active",  "domain expiration",         "domain name:",
+    "domain renewal",           "renewal notice",            "your domain has expired",
+    "your domain is expiring",  "your domain expires",       "renew domain",
+    "renew your domain",        "domain service suspension", "restore your domain",
+    "keep your domains active", "domain expiration",         "domain name:",
     "domain registration",
 };
 
@@ -1556,8 +1555,8 @@ fn hasVisibleUrlMismatch(html: []const u8) bool {
 /// `security@`, `noreply@`) link or visible `Support: support@<dom>` line.
 fn findSupportMailtoDomain(text: []const u8) ?[]const u8 {
     const prefixes = [_][]const u8{
-        "mailto:support@",  "mailto:billing@",  "mailto:help@",
-        "mailto:security@", "mailto:noreply@",  "support: support@",
+        "mailto:support@",   "mailto:billing@", "mailto:help@",
+        "mailto:security@",  "mailto:noreply@", "support: support@",
         "support: billing@",
     };
     for (prefixes) |pref| {
@@ -1589,8 +1588,8 @@ fn findBodyIdentityBrand(html: []const u8) ?usize {
                     if (subjectClaimsBrand(title, b.name)) return idx;
                     if (containsWordIgnoreCase(title, b.name) and
                         (containsAnyIgnoreCase(title, &expiry_phrases) or
-                        containsAnyIgnoreCase(title, &display_lure_phrases) or
-                        containsAnyIgnoreCase(title, &restore_cta_phrases)))
+                            containsAnyIgnoreCase(title, &display_lure_phrases) or
+                            containsAnyIgnoreCase(title, &restore_cta_phrases)))
                     {
                         return idx;
                     }
