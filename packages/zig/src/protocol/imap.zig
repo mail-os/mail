@@ -391,8 +391,9 @@ pub const ImapCommand = enum {
     id,
 
     pub fn fromString(cmd: []const u8) ?ImapCommand {
-        const upper = std.ascii.allocUpperString(std.heap.page_allocator, cmd) catch return null;
-        defer std.heap.page_allocator.free(upper);
+        if (cmd.len == 0 or cmd.len > 32) return null;
+        var upper_buf: [32]u8 = undefined;
+        const upper = std.ascii.upperString(&upper_buf, cmd);
 
         const commands = std.StaticStringMap(ImapCommand).initComptime(.{
             .{ "CAPABILITY", .capability },
@@ -855,6 +856,47 @@ const ParsedImapArg = struct {
     rest: []const u8,
 };
 
+/// Parse one IMAP astring (atom or quoted string with RFC 3501 `\"` / `\\`
+/// unescaping) into `buf`. Used for LOGIN credentials so passwords containing
+/// quotes, backslashes, or spaces survive intact.
+fn parseUnescapedImapString(rest: []const u8, buf: []u8) ?ParsedImapArg {
+    const trimmed = std.mem.trimStart(u8, rest, " \t");
+    if (trimmed.len == 0) return null;
+
+    if (trimmed[0] == '"') {
+        var out_len: usize = 0;
+        var i: usize = 1;
+        while (i < trimmed.len) : (i += 1) {
+            const c = trimmed[i];
+            if (c == '\\') {
+                i += 1;
+                if (i >= trimmed.len) return null;
+                if (out_len >= buf.len) return null;
+                buf[out_len] = trimmed[i];
+                out_len += 1;
+            } else if (c == '"') {
+                return .{
+                    .value = buf[0..out_len],
+                    .rest = std.mem.trimStart(u8, trimmed[i + 1 ..], " \t"),
+                };
+            } else {
+                if (out_len >= buf.len) return null;
+                buf[out_len] = c;
+                out_len += 1;
+            }
+        }
+        return null;
+    }
+
+    const end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
+    if (end > buf.len) return null;
+    @memcpy(buf[0..end], trimmed[0..end]);
+    return .{
+        .value = buf[0..end],
+        .rest = std.mem.trimStart(u8, trimmed[end..], " \t"),
+    };
+}
+
 /// Parse one IMAP astring from a command remainder.
 /// Unlike whitespace splitting, this keeps quoted mailbox names like
 /// "All Mail" together and returns the remainder after the argument.
@@ -1283,6 +1325,8 @@ pub const ImapSession = struct {
     append_literal_pos: usize = 0,
     // STARTTLS upgrade requested (port 143 → TLS)
     starttls_requested: bool = false,
+    // Whether STARTTLS can be offered on this connection (cert loaded & not already TLS)
+    starttls_available: bool = true,
 
     pub fn init(allocator: std.mem.Allocator, connection: socket.Connection, auth_backend: *auth.AuthBackend, db: ?*database.Database, gmail_labels_enabled: bool) ImapSession {
         return .{
@@ -2603,8 +2647,15 @@ pub const ImapSession = struct {
 
     /// Send greeting
     pub fn sendGreeting(self: *ImapSession) !void {
-        const greeting = "* OK [CAPABILITY IMAP4rev1 STARTTLS AUTH=PLAIN AUTH=LOGIN IDLE NAMESPACE UIDPLUS SPECIAL-USE MOVE XMAILDIR-KEYWORDS] Mail Server IMAP4rev1 ready\r\n";
-        try self.writeData(greeting);
+        var buf: [512]u8 = undefined;
+        var fbs = io_compat.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        try w.writeAll("* OK [CAPABILITY IMAP4rev1");
+        if (self.tls_connection == null and self.starttls_available) {
+            try w.writeAll(" STARTTLS");
+        }
+        try w.writeAll(" AUTH=PLAIN AUTH=LOGIN IDLE NAMESPACE UIDPLUS UNSELECT SPECIAL-USE MOVE XMAILDIR-KEYWORDS] Mail Server IMAP4rev1 ready\r\n");
+        try self.writeData(fbs.getWritten());
     }
 
     /// Send response
@@ -2642,6 +2693,7 @@ pub const ImapSession = struct {
             .idle,
             .namespace,
             .uidplus,
+            .unselect,
             .special_use, // RFC 6154 - Gmail-style folders
             .move, // RFC 6851
             .maildir_keywords,
@@ -2653,6 +2705,7 @@ pub const ImapSession = struct {
         try writer.writeAll("CAPABILITY");
 
         for (capabilities) |cap| {
+            if (cap == .starttls and (self.tls_connection != null or !self.starttls_available)) continue;
             try writer.print(" {s}", .{cap.toString()});
         }
 
@@ -3220,16 +3273,27 @@ pub const ImapSession = struct {
             return;
         };
 
-        const want_internaldate = fetchHasAtom(items_raw, "INTERNALDATE");
-        const want_rfc822_size = fetchHasAtom(items_raw, "RFC822.SIZE");
+        // RFC 3501 §6.4.5 macro expansion:
+        //   FAST = (FLAGS INTERNALDATE RFC822.SIZE)
+        //   ALL  = (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)
+        //   FULL = (FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODY)
+        const macro_fast = fetchHasAtom(items_raw, "FAST");
+        const macro_all = fetchHasAtom(items_raw, "ALL");
+        const macro_full = fetchHasAtom(items_raw, "FULL");
+
+        const want_internaldate = fetchHasAtom(items_raw, "INTERNALDATE") or macro_fast or macro_all or macro_full;
+        const want_rfc822_size = fetchHasAtom(items_raw, "RFC822.SIZE") or macro_fast or macro_all or macro_full;
+        const want_envelope = fetchHasAtom(items_raw, "ENVELOPE") or macro_all or macro_full;
+        const want_body = fetchHasAtom(items_raw, "BODY") or macro_full;
         const want_rfc822_header = fetchHasAtom(items_raw, "RFC822.HEADER");
-        const want_rfc822_body = fetchHasAtom(items_raw, "RFC822") or fetchHasAtom(items_raw, "RFC822.TEXT");
+        const want_rfc822 = fetchHasAtom(items_raw, "RFC822");
+        const want_rfc822_text = fetchHasAtom(items_raw, "RFC822.TEXT");
         const want_bodystructure = fetchHasAtom(items_raw, "BODYSTRUCTURE");
 
         var sections: FetchSections = .{ .items = items_raw };
         var has_sections = false;
         var has_numbered = false;
-        var marks_seen = want_rfc822_body;
+        var marks_seen = want_rfc822 or want_rfc822_text;
         while (sections.next()) |section| {
             has_sections = true;
             has_numbered = has_numbered or section.numbered();
@@ -3238,8 +3302,8 @@ pub const ImapSession = struct {
         const should_set_seen = marks_seen and !self.mailbox_read_only;
 
         // Don't read the message file for a flags, UID or size-only request.
-        const metadata_only = !has_sections and !want_rfc822_header and !want_rfc822_body and
-            !want_bodystructure and !want_internaldate;
+        const metadata_only = !has_sections and !want_rfc822_header and !want_rfc822 and !want_rfc822_text and
+            !want_bodystructure and !want_body and !want_envelope and !want_internaldate;
 
         var resolver = MaildirNameResolver.init(self.allocator);
         defer resolver.deinit();
@@ -3304,7 +3368,7 @@ pub const ImapSession = struct {
             else
                 legacyInternalDate(header, &date_buf);
 
-            const tree = if (want_bodystructure or has_numbered)
+            const tree = if (want_bodystructure or want_body or has_numbered)
                 try imap_mime.Tree.parse(flag_scratch.allocator(), content, header_end)
             else
                 null;
@@ -3335,6 +3399,16 @@ pub const ImapSession = struct {
             try reply.append(a, try std.fmt.allocPrint(a, "* {d} FETCH (UID {d} FLAGS ({s}) RFC822.SIZE {d}{s}", .{
                 seq, uid, flag_str, content.len, id_part,
             }));
+            if (want_envelope) {
+                var env: std.Io.Writer.Allocating = .init(a);
+                try imap_mime.writeEnvelope(&env.writer, .{ .block = header });
+                try reply.appendSlice(a, &.{ " ENVELOPE ", env.written() });
+            }
+            if (want_body) {
+                var body_struct: std.Io.Writer.Allocating = .init(a);
+                try tree.?.writeBody(a, &body_struct.writer);
+                try reply.appendSlice(a, &.{ " BODY ", body_struct.written() });
+            }
             if (want_bodystructure) {
                 var structure: std.Io.Writer.Allocating = .init(a);
                 try tree.?.writeStructure(a, &structure.writer);
@@ -3346,9 +3420,14 @@ pub const ImapSession = struct {
             }
             sections.cursor = 0;
             while (sections.next()) |section| try section.appendReply(a, &reply, content, header, tree);
-            if (want_rfc822_body and !has_sections) {
-                const legacy: FetchSections.Section = .{ .spec = "", .peek = false };
-                try legacy.appendReply(a, &reply, content, header, null);
+            if (want_rfc822) {
+                const label = try std.fmt.allocPrint(a, " RFC822 {{{d}}}\r\n", .{content.len});
+                try reply.appendSlice(a, &.{ label, content });
+            }
+            if (want_rfc822_text) {
+                const text_part = content[header.len..];
+                const label = try std.fmt.allocPrint(a, " RFC822.TEXT {{{d}}}\r\n", .{text_part.len});
+                try reply.appendSlice(a, &.{ label, text_part });
             }
 
             // Send the literal slices in order without copying attachments
@@ -3639,8 +3718,23 @@ pub const ImapSession = struct {
         try self.sendResponse(tag, "OK", "SEARCH completed");
     }
 
+    fn formatUidList(a: std.mem.Allocator, uids: []const i64) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        for (uids, 0..) |uid, i| {
+            if (i != 0) try out.writer.writeByte(',');
+            try out.writer.print("{d}", .{uid});
+        }
+        return out.written();
+    }
+
+    const CopyOutcome = struct {
+        count: usize,
+        uidvalidity: ?i64 = null,
+        dst_uids: []const i64 = &.{},
+    };
+
     /// Handle COPY command — copy messages to destination mailbox.
-    /// Implements RFC 3501 Section 6.4.7.
+    /// Implements RFC 3501 Section 6.4.7 and RFC 4315 COPYUID.
     fn handleCopy(self: *ImapSession, tag: []const u8, sequence_set: []const u8, dest_mailbox: []const u8) !void {
         if (self.state != .selected) {
             try self.sendResponse(tag, "NO", "Must select mailbox first");
@@ -3661,7 +3755,6 @@ pub const ImapSession = struct {
         };
 
         const local_part = full_username;
-
         const dest_name = stripQuotes(dest_mailbox);
 
         // Build destination directory path
@@ -3675,21 +3768,32 @@ pub const ImapSession = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var selected: std.ArrayList(usize) = .empty;
+        var src_uids: std.ArrayList(i64) = .empty;
         var seen = std.AutoHashMap(usize, void).init(a);
         var iter = SequenceIterator.init(sequence_set, files.len);
         while (iter.next()) |seq| {
             const idx = seq - 1;
-            if (!(try seen.getOrPut(idx)).found_existing) try selected.append(a, idx);
+            if (!(try seen.getOrPut(idx)).found_existing) {
+                try selected.append(a, idx);
+                try src_uids.append(a, self.getUidForSeq(seq));
+            }
         }
 
-        const copies = self.copyMessages(a, full_username, dest_name, dest_dir, selected.items) catch |err|
+        const outcome = self.copyMessages(a, full_username, dest_name, dest_dir, selected.items) catch |err|
             return self.sendMaildirWriteError(tag, err);
 
-        std.log.info("IMAP COPY: Copied {d} messages to {s}", .{ copies.len, dest_name });
-        try self.sendResponse(tag, "OK", "COPY completed");
+        std.log.info("IMAP COPY: Copied {d} messages to {s}", .{ outcome.count, dest_name });
+        if (outcome.uidvalidity != null and outcome.dst_uids.len > 0 and outcome.dst_uids.len == src_uids.items.len) {
+            const src_list = try formatUidList(a, src_uids.items);
+            const dst_list = try formatUidList(a, outcome.dst_uids);
+            const resp = try std.fmt.allocPrint(a, "[COPYUID {d} {s} {s}] COPY completed", .{ outcome.uidvalidity.?, src_list, dst_list });
+            try self.sendResponse(tag, "OK", resp);
+        } else {
+            try self.sendResponse(tag, "OK", "COPY completed");
+        }
     }
 
-    fn copyMessages(self: *ImapSession, a: std.mem.Allocator, user: []const u8, folder: []const u8, dir: []const u8, indexes: []const usize) ![][]const u8 {
+    fn copyMessages(self: *ImapSession, a: std.mem.Allocator, user: []const u8, folder: []const u8, dir: []const u8, indexes: []const usize) !CopyOutcome {
         const db = self.auth_backend.db;
         db.lockMailboxes();
         defer db.unlockMailboxes();
@@ -3728,7 +3832,24 @@ pub const ImapSession = struct {
             try durable_maildir.writeWithMtime(self.allocator, path, content, internal_date);
             published += 1;
         }
-        return destinations;
+
+        if (self.db) |uid_db| {
+            if (destinations.len > 0) {
+                const canonical_dest = canonicalMailboxName(folder);
+                if (uid_db.getOrCreateMailbox(user, canonical_dest)) |info| {
+                    var dst_uids = try a.alloc(i64, destinations.len);
+                    var all_assigned = true;
+                    for (destinations, 0..) |dest_path, i| {
+                        dst_uids[i] = uid_db.assignFreshUid(user, canonical_dest, std.fs.path.basename(dest_path)) catch {
+                            all_assigned = false;
+                            break;
+                        };
+                    }
+                    if (all_assigned) return .{ .count = destinations.len, .uidvalidity = info.uidvalidity, .dst_uids = dst_uids };
+                } else |_| {}
+            }
+        }
+        return .{ .count = destinations.len };
     }
 
     /// Handle MOVE command (RFC 6851) — move messages to destination mailbox.
@@ -3736,6 +3857,10 @@ pub const ImapSession = struct {
     fn handleMove(self: *ImapSession, tag: []const u8, sequence_set: []const u8, dest_mailbox: []const u8) !void {
         if (self.state != .selected) {
             try self.sendResponse(tag, "NO", "Must select mailbox first");
+            return;
+        }
+        if (self.mailbox_read_only) {
+            try self.sendResponse(tag, "NO", "[READ-ONLY] Cannot move messages");
             return;
         }
         if (!isSafeMailboxName(dest_mailbox)) {
@@ -3753,8 +3878,8 @@ pub const ImapSession = struct {
         };
 
         const local_part = full_username;
-
         const dest_name = stripQuotes(dest_mailbox);
+        const canonical_dest = canonicalMailboxName(dest_name);
 
         const dest_dir = if (std.ascii.eqlIgnoreCase(dest_name, "INBOX"))
             try std.fmt.allocPrint(self.allocator, "mail/{s}/new", .{local_part})
@@ -3764,37 +3889,62 @@ pub const ImapSession = struct {
 
         fs_compat.ensureDir(dest_dir) catch {};
 
-        // Collect sequence numbers to move, then process in reverse for correct EXPUNGE numbering
-        var to_move: std.ArrayList(u32) = .empty;
-        defer to_move.deinit(self.allocator);
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
 
+        // Collect unique sequence numbers to move, then process in reverse for correct EXPUNGE numbering
+        var to_move: std.ArrayList(u32) = .empty;
+        var seen_seq = std.AutoHashMap(u32, void).init(a);
         var iter = SequenceIterator.init(sequence_set, files.len);
         while (iter.next()) |seq| {
             if (seq >= 1 and seq <= files.len) {
-                to_move.append(self.allocator, seq) catch continue;
+                if (!(try seen_seq.getOrPut(seq)).found_existing) {
+                    try to_move.append(a, seq);
+                }
             }
         }
 
         // Sort descending for EXPUNGE responses
         std.mem.sort(u32, to_move.items, {}, struct {
-            fn desc(_: void, a: u32, b: u32) bool {
-                return a > b;
+            fn desc(_: void, lhs: u32, rhs: u32) bool {
+                return lhs > rhs;
             }
         }.desc);
 
         var names = MaildirNameResolver.init(self.allocator);
         defer names.deinit();
         var failed = false;
+        var moved_seqs: std.ArrayList(u32) = .empty;
+        var moved_src_uids: std.ArrayList(i64) = .empty;
+        var moved_dst_uids: std.ArrayList(i64) = .empty;
+        var dest_validity: ?i64 = null;
+
         for (to_move.items) |seq| {
             const idx = seq - 1;
             var scratch = std.heap.ArenaAllocator.init(self.allocator);
             defer scratch.deinit();
-            self.moveMessageOnDisk(scratch.allocator(), &names, idx, local_part, dest_name, dest_dir) catch {
+            const moved = self.moveMessageOnDisk(scratch.allocator(), &names, idx, local_part, dest_name, canonical_dest, dest_dir) catch {
                 failed = true;
                 continue;
             };
+            try moved_seqs.append(a, seq);
+            if (moved.uid) |dst_uid| {
+                if (dest_validity == null) dest_validity = moved.uidvalidity;
+                try moved_src_uids.append(a, self.getUidForSeq(seq));
+                try moved_dst_uids.append(a, dst_uid);
+            }
+        }
 
-            // Send EXPUNGE notification
+        // RFC 6851 §3.3: send untagged OK [COPYUID ...] before EXPUNGE responses.
+        if (dest_validity != null and moved_dst_uids.items.len > 0 and moved_dst_uids.items.len == moved_src_uids.items.len) {
+            const src_list = try formatUidList(a, moved_src_uids.items);
+            const dst_list = try formatUidList(a, moved_dst_uids.items);
+            const copyuid = try std.fmt.allocPrint(a, "OK [COPYUID {d} {s} {s}]", .{ dest_validity.?, src_list, dst_list });
+            try self.sendUntagged(copyuid);
+        }
+
+        for (moved_seqs.items) |seq| {
             var resp_buf: [32]u8 = undefined;
             var fbs = io_compat.fixedBufferStream(&resp_buf);
             fbs.writer().print("{d} EXPUNGE", .{seq}) catch continue;
@@ -3808,7 +3958,9 @@ pub const ImapSession = struct {
         try self.sendResponse(tag, "OK", "MOVE completed");
     }
 
-    fn moveMessageOnDisk(self: *ImapSession, a: std.mem.Allocator, names: *MaildirNameResolver, idx: usize, user: []const u8, folder: []const u8, dir: []const u8) !void {
+    const MoveResult = struct { uidvalidity: ?i64 = null, uid: ?i64 = null };
+
+    fn moveMessageOnDisk(self: *ImapSession, a: std.mem.Allocator, names: *MaildirNameResolver, idx: usize, user: []const u8, folder: []const u8, canonical_dest: []const u8, dir: []const u8) !MoveResult {
         const db = self.auth_backend.db;
         db.lockMailboxes();
         defer db.unlockMailboxes();
@@ -3834,6 +3986,12 @@ pub const ImapSession = struct {
         }
         if (transfer) |id| message_refs.finishFile(a, db, user, id, target, destination_path);
         message_refs.forgetReviewCopy(db, user, source) catch |err| std.log.warn("could not retire an IMAP-moved review copy: {}", .{err});
+        if (self.db) |uid_db| {
+            const info = uid_db.getOrCreateMailbox(user, canonical_dest) catch return .{};
+            const dst_uid = uid_db.assignFreshUid(user, canonical_dest, std.fs.path.basename(destination_path)) catch return .{};
+            return .{ .uidvalidity = info.uidvalidity, .uid = dst_uid };
+        }
+        return .{};
     }
 
     /// Handle EXAMINE command — same as SELECT but read-only.
@@ -4281,9 +4439,13 @@ pub const ImapSession = struct {
             },
             .logout => try self.handleLogout(tag),
             .starttls => {
-                // RFC 3501 Section 6.2.1 - STARTTLS
+                // RFC 3501 Section 6.2.1 - STARTTLS is only valid in Not Authenticated state
                 if (self.tls_connection != null) {
                     try self.sendResponse(tag, "BAD", "TLS already active");
+                } else if (self.state != .not_authenticated) {
+                    try self.sendResponse(tag, "BAD", "STARTTLS not permitted after authentication");
+                } else if (!self.starttls_available) {
+                    try self.sendResponse(tag, "NO", "STARTTLS unavailable");
                 } else {
                     try self.sendResponse(tag, "OK", "Begin TLS negotiation now");
                     self.starttls_requested = true;
@@ -4296,30 +4458,20 @@ pub const ImapSession = struct {
                 try self.handleAuthenticate(tag, mechanism, initial_response);
             },
             .login => {
-                const raw_username = parts.next() orelse "";
-                // Password may contain spaces if quoted, so join remaining parts
-                const raw_password = if (parts.next()) |first_part| blk: {
-                    // If it starts with a quote, collect until closing quote
-                    if (first_part.len > 0 and first_part[0] == '"') {
-                        if (first_part.len > 1 and first_part[first_part.len - 1] == '"') {
-                            // Entire password in one token: "password"
-                            break :blk first_part;
-                        }
-                        // Password spans multiple tokens due to spaces
-                        var end_idx = @intFromPtr(first_part.ptr) + first_part.len - @intFromPtr(line.ptr);
-                        while (parts.next()) |part| {
-                            end_idx = @intFromPtr(part.ptr) + part.len - @intFromPtr(line.ptr);
-                            if (part.len > 0 and part[part.len - 1] == '"') break;
-                        }
-                        const start_idx = @intFromPtr(first_part.ptr) - @intFromPtr(line.ptr);
-                        break :blk line[start_idx..end_idx];
-                    }
-                    break :blk first_part;
-                } else "";
-                // Strip surrounding double quotes from username and password (IMAP clients quote these)
-                const username = stripQuotes(raw_username);
-                const password = stripQuotes(raw_password);
-                try self.handleLogin(tag, username, password);
+                const cmd_end = @intFromPtr(cmd_str.ptr) + cmd_str.len - @intFromPtr(line.ptr);
+                const rest = if (cmd_end < line.len) line[cmd_end..] else "";
+                var user_buf: [512]u8 = undefined;
+                var pass_buf: [512]u8 = undefined;
+                defer @memset(&pass_buf, 0);
+                const parsed_user = parseUnescapedImapString(rest, &user_buf) orelse {
+                    try self.sendResponse(tag, "BAD", "Invalid LOGIN arguments");
+                    return;
+                };
+                const parsed_pass = parseUnescapedImapString(parsed_user.rest, &pass_buf) orelse {
+                    try self.sendResponse(tag, "BAD", "Invalid LOGIN arguments");
+                    return;
+                };
+                try self.handleLogin(tag, parsed_user.value, parsed_pass.value);
             },
             .select => {
                 self.mailbox_read_only = hosted_read_only;
@@ -4376,6 +4528,10 @@ pub const ImapSession = struct {
             },
             .expunge => try self.handleExpunge(tag, null),
             .close => {
+                if (self.state != .selected) {
+                    try self.sendResponse(tag, "NO", "Must select mailbox first");
+                    return;
+                }
                 // RFC 3501 Section 6.4.2: CLOSE implicitly expunges \Deleted messages
                 // (without sending untagged EXPUNGE responses)
                 if (!self.mailbox_read_only) if (self.mailbox_files) |files| {
@@ -4388,11 +4544,19 @@ pub const ImapSession = struct {
                 try self.sendResponse(tag, "OK", "CLOSE completed");
             },
             .namespace => {
+                if (self.state == .not_authenticated) {
+                    try self.sendResponse(tag, "NO", "Must authenticate first");
+                    return;
+                }
                 // RFC 2342: NAMESPACE - return personal, other users, shared
                 try self.sendUntagged("NAMESPACE ((\"\" \"/\")) NIL NIL");
                 try self.sendResponse(tag, "OK", "NAMESPACE completed");
             },
             .idle => {
+                if (self.state == .not_authenticated) {
+                    try self.sendResponse(tag, "NO", "Must authenticate first");
+                    return;
+                }
                 // RFC 2177: IDLE - enter idle mode and wait for DONE
                 self.idle_mode = true;
                 // Save the tag so we can respond when DONE arrives
@@ -4448,7 +4612,7 @@ pub const ImapSession = struct {
                     const end = @intFromPtr(sub_cmd.ptr) + sub_cmd.len - @intFromPtr(line.ptr);
                     try self.handleExpunge(tag, std.mem.trim(u8, line[end..], " \t"));
                 } else {
-                    try self.sendResponse(tag, "OK", "UID command completed");
+                    try self.sendResponse(tag, "BAD", "Unknown UID command");
                 }
             },
             .append => {
@@ -4529,10 +4693,8 @@ pub const ImapSession = struct {
                     }
                 }
 
-                // No literal found - nothing was stored, so do not fabricate an
-                // APPENDUID (a hardcoded value would lie to the client and
-                // corrupt its UID cache). Acknowledge without UIDPLUS data.
-                try self.sendResponse(tag, "OK", "APPEND completed");
+                // No literal found — RFC 3501 §6.3.11 requires a message literal.
+                try self.sendResponse(tag, "BAD", "APPEND requires a message literal");
             },
             .enable => {
                 // RFC 5161: ENABLE extension
@@ -4545,6 +4707,10 @@ pub const ImapSession = struct {
                 try self.sendResponse(tag, "OK", "ID completed");
             },
             .create => {
+                if (self.state == .not_authenticated or self.username == null) {
+                    try self.sendResponse(tag, "NO", "Must authenticate first");
+                    return;
+                }
                 // CREATE mailbox in canonical Maildir++ form. The visible
                 // folder symlink preserves compatibility with older server
                 // paths while external Maildir tools use .Folder/{tmp,new,cur}.
@@ -4589,9 +4755,17 @@ pub const ImapSession = struct {
                 }
             },
             .subscribe => {
+                if (self.state == .not_authenticated) {
+                    try self.sendResponse(tag, "NO", "Must authenticate first");
+                    return;
+                }
                 try self.sendResponse(tag, "OK", "SUBSCRIBE completed");
             },
             .unsubscribe => {
+                if (self.state == .not_authenticated) {
+                    try self.sendResponse(tag, "NO", "Must authenticate first");
+                    return;
+                }
                 try self.sendResponse(tag, "OK", "UNSUBSCRIBE completed");
             },
             .store => {
@@ -4636,6 +4810,10 @@ pub const ImapSession = struct {
                 try self.handleMove(tag, seq_set, dest);
             },
             .unselect => {
+                if (self.state != .selected) {
+                    try self.sendResponse(tag, "NO", "Must select mailbox first");
+                    return;
+                }
                 // RFC 3691: UNSELECT - like CLOSE but without expunging
                 self.freeMailboxFiles();
                 self.state = .authenticated;
@@ -4643,6 +4821,10 @@ pub const ImapSession = struct {
                 try self.sendResponse(tag, "OK", "UNSELECT completed");
             },
             .check => {
+                if (self.state != .selected) {
+                    try self.sendResponse(tag, "NO", "Must select mailbox first");
+                    return;
+                }
                 try self.sendResponse(tag, "OK", "CHECK completed");
             },
         }
@@ -4837,6 +5019,7 @@ pub const ImapServer = struct {
         session.* = ImapSession.init(self.allocator, connection, self.auth_backend, self.db, self.config.enable_gmail_labels);
         session.junk_folder = self.config.junk_folder;
         session.scanner = self.scanner;
+        session.starttls_available = self.cert_key_pair != null and !is_ssl;
         defer {
             session.deinit();
             self.allocator.destroy(session);
@@ -6099,4 +6282,83 @@ test "NOOP rescan pushes external flag changes, EXPUNGEs, and simultaneous add+d
     defer a.free(swap_resp);
     try ImapTestHarness.expectContains(swap_resp, "* 1 EXPUNGE");
     try ImapTestHarness.expectContains(swap_resp, "* 1 EXISTS");
+}
+
+test "FETCH supports ENVELOPE, BODY, macros (ALL/FAST/FULL), and RFC822/RFC822.TEXT" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+
+    try h.writeFile("mail/" ++ ImapTestHarness.user ++ "/new/1000.eml", test_message);
+    a.free(try h.run("s1 SELECT INBOX"));
+
+    const all_resp = try h.run("f1 FETCH 1 ALL");
+    defer a.free(all_resp);
+    try ImapTestHarness.expectContains(all_resp, "ENVELOPE (\"Wed, 16 Sep 2026 08:16:30 -0700\" \"Hello there\"");
+    try ImapTestHarness.expectContains(all_resp, "INTERNALDATE");
+    try ImapTestHarness.expectContains(all_resp, "RFC822.SIZE");
+
+    const full_resp = try h.run("f2 FETCH 1 FULL");
+    defer a.free(full_resp);
+    try ImapTestHarness.expectContains(full_resp, "ENVELOPE ");
+    try ImapTestHarness.expectContains(full_resp, "BODY (\"TEXT\" \"PLAIN\"");
+
+    const text_resp = try h.run("f3 FETCH 1 (RFC822.TEXT)");
+    defer a.free(text_resp);
+    try ImapTestHarness.expectContains(text_resp, "RFC822.TEXT {11}\r\nBody line\r\n");
+    try std.testing.expect(std.mem.indexOf(u8, text_resp, "Subject:") == null);
+}
+
+test "IMAP state machine rejects unauthenticated CLOSE/UNSELECT/IDLE and read-only MOVE" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+
+    // Drop to not_authenticated and verify CLOSE/UNSELECT cannot escalate state.
+    a.free(h.session.username.?);
+    h.session.username = null;
+    h.session.state = .not_authenticated;
+
+    for ([_][]const u8{ "a1 CLOSE", "a2 UNSELECT", "a3 CHECK", "a4 IDLE", "a5 NAMESPACE", "a6 CREATE Foo" }) |cmd| {
+        const resp = try h.run(cmd);
+        defer a.free(resp);
+        try ImapTestHarness.expectContains(resp, " NO ");
+        try std.testing.expectEqual(ImapState.not_authenticated, h.session.state);
+    }
+
+    // Re-authenticate, test EXAMINE (read-only) blocks MOVE, and COPY/MOVE emit COPYUID.
+    h.session.username = try a.dupe(u8, ImapTestHarness.user);
+    h.session.state = .authenticated;
+    try h.writeFile("mail/" ++ ImapTestHarness.user ++ "/new/1000.eml", test_message);
+
+    a.free(try h.run("e1 EXAMINE INBOX"));
+    const ro_move = try h.run("e2 MOVE 1 Archive");
+    defer a.free(ro_move);
+    try ImapTestHarness.expectContains(ro_move, "e2 NO [READ-ONLY]");
+
+    a.free(try h.run("s1 SELECT INBOX"));
+    const cp = try h.run("c1 COPY 1 Archive");
+    defer a.free(cp);
+    try ImapTestHarness.expectContains(cp, "c1 OK [COPYUID ");
+
+    const mv = try h.run("m1 MOVE 1,1 Archive");
+    defer a.free(mv);
+    try ImapTestHarness.expectContains(mv, "* OK [COPYUID ");
+    try ImapTestHarness.expectContains(mv, "* 1 EXPUNGE");
+    try ImapTestHarness.expectContains(mv, "m1 OK MOVE completed");
+
+    const bad_uid = try h.run("u1 UID BOGUS 1");
+    defer a.free(bad_uid);
+    try ImapTestHarness.expectContains(bad_uid, "u1 BAD");
+
+    const bad_append = try h.run("p1 APPEND INBOX");
+    defer a.free(bad_append);
+    try ImapTestHarness.expectContains(bad_append, "p1 BAD");
+}
+
+test "parseUnescapedImapString unescapes quoted LOGIN passwords" {
+    var buf: [64]u8 = undefined;
+    const p = parseUnescapedImapString(" \"p\\\"a\\\\s s\" extra", &buf).?;
+    try std.testing.expectEqualStrings("p\"a\\s s", p.value);
+    try std.testing.expectEqualStrings("extra", p.rest);
 }

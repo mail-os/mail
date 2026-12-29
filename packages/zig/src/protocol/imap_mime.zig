@@ -48,7 +48,12 @@ pub const Tree = struct {
     }
 
     pub fn writeStructure(self: Tree, a: Allocator, out: *Writer) !void {
-        try self.writePart(a, out, 0);
+        try self.writePart(a, out, 0, true);
+    }
+
+    /// RFC 3501 §7.4.2 non-extensible BODY structure (omits extension fields).
+    pub fn writeBody(self: Tree, a: Allocator, out: *Writer) !void {
+        try self.writePart(a, out, 0, false);
     }
 
     pub const Section = struct {
@@ -116,19 +121,21 @@ pub const Tree = struct {
         return self.raw[part.body_start..part.body_end];
     }
 
-    fn writePart(self: Tree, a: Allocator, out: *Writer, index: usize) error{ OutOfMemory, WriteFailed }!void {
+    fn writePart(self: Tree, a: Allocator, out: *Writer, index: usize, include_extensions: bool) error{ OutOfMemory, WriteFailed }!void {
         const part = self.parts[index];
         try out.writeByte('(');
         if (part.kind == .multipart and part.first_child != null) {
             var child = part.first_child;
             while (child) |entry| : (child = self.parts[entry].next_sibling) {
-                try self.writePart(a, out, entry);
+                try self.writePart(a, out, entry, include_extensions);
             }
             try out.writeByte(' ');
             try writeString(out, part.content_type.media_subtype, true);
-            try out.writeByte(' ');
-            try writeParams(a, out, part.content_type.params, false);
-            try writeExtensions(a, out, part.headers);
+            if (include_extensions) {
+                try out.writeByte(' ');
+                try writeParams(a, out, part.content_type.params, false);
+                try writeExtensions(a, out, part.headers);
+            }
         } else {
             // An opaque or empty container has no nested structure to emit.
             // Preserve its raw bytes as a single attachment.
@@ -155,12 +162,14 @@ pub const Tree = struct {
                 try out.writeByte(' ');
                 try writeEnvelope(out, self.parts[embedded].headers);
                 try out.writeByte(' ');
-                try self.writePart(a, out, embedded);
+                try self.writePart(a, out, embedded, include_extensions);
             }
             if (is_text or (part.kind == .message and !opaque_container))
                 try out.print(" {d}", .{std.mem.count(u8, bytes, "\n")});
-            try out.writeAll(" NIL"); // Content-MD5
-            try writeExtensions(a, out, part.headers);
+            if (include_extensions) {
+                try out.writeAll(" NIL"); // Content-MD5
+                try writeExtensions(a, out, part.headers);
+            }
         }
         try out.writeByte(')');
     }
@@ -354,16 +363,21 @@ fn writeExtensions(a: Allocator, out: *Writer, headers: mime.lib.Headers) !void 
     try writeOptional(out, headers.get("Content-Location"));
 }
 
-fn writeEnvelope(out: *Writer, headers: mime.lib.Headers) Writer.Error!void {
+pub fn writeEnvelope(out: *Writer, headers: mime.lib.Headers) Writer.Error!void {
     try out.writeByte('(');
     try writeOptional(out, headers.get("Date"));
     try out.writeByte(' ');
     try writeOptional(out, headers.get("Subject"));
     const from = headers.get("From") orelse "";
+    const sender_raw = headers.get("Sender") orelse "";
+    const reply_to_raw = headers.get("Reply-To") orelse "";
+    // RFC 3501 §7.4.2: empty or missing Sender / Reply-To defaults to From.
+    const sender = if (std.mem.trim(u8, sender_raw, " \t").len > 0) sender_raw else from;
+    const reply_to = if (std.mem.trim(u8, reply_to_raw, " \t").len > 0) reply_to_raw else from;
     for ([_][]const u8{
         from,
-        headers.get("Sender") orelse from,
-        headers.get("Reply-To") orelse from,
+        sender,
+        reply_to,
         headers.get("To") orelse "",
         headers.get("Cc") orelse "",
         headers.get("Bcc") orelse "",
