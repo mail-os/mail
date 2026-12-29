@@ -104,9 +104,9 @@ pub fn requireVerified(a: Allocator, io: std.Io, tx: Database.Transaction, revie
     }
     if (!recent or row.columnIsNull(2)) return error.ErasureTypesensePending;
     const endpoint = (try typesense.Service.configuredEndpoint(a)) orelse return error.ErasureTypesenseUnavailable;
-    const origin = try endpoint.formatOrigin(a);
-    if (!std.mem.eql(u8, origin, row.columnText(0))) return error.ErasureTypesenseEndpointMismatch;
     const service = try typesense.Service.reviewed(a, endpoint);
+    const origin = try service.canonicalOrigin(a);
+    if (!std.mem.eql(u8, origin, row.columnText(0))) return error.ErasureTypesenseEndpointMismatch;
     try typesense.validateMailbox(review.mailbox);
     const recorded = try std.json.parseFromSliceLeaky(CollectionReceipt, a, row.columnText(1), .{});
     var client: std.http.Client = .{ .allocator = a, .io = io };
@@ -129,7 +129,7 @@ pub fn erase(a: Allocator, io: std.Io, db: *Database, review: review_store.Revie
     if (start_id < 1) return error.InvalidErasureStartAuditId;
     try typesense.validateMailbox(review.mailbox);
     const service = try typesense.Service.reviewed(a, endpoint);
-    const origin = try endpoint.formatOrigin(a);
+    const origin = try service.canonicalOrigin(a);
     var root = try maildir.openLockedRoot(a, io, mail_root);
     defer root.close(io);
 
