@@ -156,6 +156,15 @@ def run(candidate, previous, webhook_ip):
             assert status == 200, folder_body
             return [message["subject"] for message in folder_body["items"]]
 
+        def held(user, view):
+            # Held mail is reachable through Sender Review, not as an ordinary folder.
+            session = test.login(user)
+            folder = "Declined" if view == "declined" else "Screening"
+            assert test.api(session, "messages?" + urlencode({"folder": folder}))[0] == 400
+            status, found = test.api(session, "sender-review?" + urlencode({"view": view}))
+            assert status == 200, found
+            return [message["subject"] for message in found["items"]]
+
         def subjects(server, username):
             with server.events_lock:
                 return [doc["subject"] for _, doc in server.events if doc.get("username") == username]
@@ -372,14 +381,14 @@ def run(candidate, previous, webhook_ip):
             (root / "forwards.json").write_text(json.dumps({user: [forwarded] for user in (reviewer, no_forward, refused)}))
             expect_smtp(test.deliver([reviewer, no_forward, refused], identity=author, chunked=True, subject="Verified BDAT author"), 250)
             assert messages(reviewer) == messages(no_forward) == ["Verified BDAT author"]
-            assert messages(refused, "Declined") == ["Verified BDAT author"]
+            assert held(refused, "declined") == ["Verified BDAT author"]
             assert messages(forwarded).count("Verified BDAT author") == 1
 
             with test.smtp() as client:
                 assert client.mail(author)[0] == client.rcpt(reviewer)[0] == 250
                 expect_smtp(client.data((f"From: {author}\r\nAuthentication-Results: fake; dmarc=pass\r\n"
                                          "Subject: Forged approval\r\n\r\nFake author.\r\n").encode()), 250)
-            assert messages(reviewer, "Screening") == ["Forged approval"]
+            assert held(reviewer, "pending") == ["Forged approval"]
             assert "Forged approval" not in messages(forwarded)
             assert query("SELECT DISTINCT verified_author FROM sender_review_messages WHERE folder='Screening'") == [(0,)]
 
