@@ -249,7 +249,7 @@ fn requireCalendarRelease(a: Allocator, tx: Tx, review: review_store.Review, sta
     return release.audit_id;
 }
 
-fn apply(tx: Tx, owner: i64, now: i64) !void {
+fn apply(tx: Tx, owner: i64, mailbox: []const u8, now: i64) !void {
     inline for (scopes) |scope| {
         const row = try tx.prepare("DELETE FROM " ++ scope[1] ++ " WHERE " ++ scope[2]);
         defer row.finalize();
@@ -263,9 +263,18 @@ fn apply(tx: Tx, owner: i64, now: i64) !void {
     try detach.bind(1, owner);
     try detach.bind(2, now);
     if (try detach.step()) return error.StepFailed;
+    // Redact the erased user's email from peer shared-inbox state rows where
+    // they previously resolved, moved, or reassigned a message.
+    const redact_actor = try tx.prepare(
+        "UPDATE mail_shared_inbox_state SET changed_by=NULL WHERE source_id<>?1 AND changed_by=?2 COLLATE NOCASE",
+    );
+    defer redact_actor.finalize();
+    try redact_actor.bind(1, owner);
+    try redact_actor.bind(2, mailbox);
+    if (try redact_actor.step()) return error.StepFailed;
 }
 
-fn verifyRemoved(tx: Tx, owner: i64) !void {
+fn verifyRemoved(tx: Tx, owner: i64, mailbox: []const u8) !void {
     inline for (scopes) |scope| {
         const row = try tx.prepare("SELECT 1 FROM " ++ scope[1] ++ " WHERE " ++ scope[2] ++ " LIMIT 1");
         defer row.finalize();
@@ -276,6 +285,13 @@ fn verifyRemoved(tx: Tx, owner: i64) !void {
     defer row.finalize();
     try row.bind(1, owner);
     if (try row.step()) return error.ErasureSharedRecordsRemain;
+    const actor_row = try tx.prepare(
+        "SELECT 1 FROM mail_shared_inbox_state WHERE source_id<>?1 AND changed_by=?2 COLLATE NOCASE LIMIT 1",
+    );
+    defer actor_row.finalize();
+    try actor_row.bind(1, owner);
+    try actor_row.bind(2, mailbox);
+    if (try actor_row.step()) return error.ErasureSharedRecordsRemain;
 }
 
 fn priorResult(a: Allocator, tx: Tx, review: review_store.Review, start: i64, owner: i64) !?Result {
@@ -301,7 +317,7 @@ fn priorResult(a: Allocator, tx: Tx, review: review_store.Review, start: i64, ow
 
 pub fn requireRemoved(a: Allocator, tx: Tx, review: review_store.Review, start: i64, owner: i64) !i64 {
     const prior = (try priorResult(a, tx, review, start, owner)) orelse return error.ErasureSharedSqlitePending;
-    try verifyRemoved(tx, owner);
+    try verifyRemoved(tx, owner, review.mailbox);
     if ((try evidence.unresolvedReplies(a, tx, owner)).len != 0 or (try collectReplies(a, tx, owner)).unresolved_outbox)
         return error.ErasureSharedRepliesUnresolved;
     return prior.audit_id.?;
@@ -326,7 +342,7 @@ pub fn reconcile(a: Allocator, io: std.Io, db: *Database, review: review_store.R
     try maildir.requireRemoved(a, io, tx, root, review.mailbox, start);
 
     if (try priorResult(a, tx, review, start, owner)) |prior| {
-        try verifyRemoved(tx, owner);
+        try verifyRemoved(tx, owner, review.mailbox);
         if (decision) |approved| {
             const recorded = prior.receipt.?;
             if (!std.mem.eql(u8, approved.scope_sha256, &recorded.scope_sha256) or
@@ -345,8 +361,8 @@ pub fn reconcile(a: Allocator, io: std.Io, db: *Database, review: review_store.R
     };
     if (!std.mem.eql(u8, approved.scope_sha256, &plan.scope_sha256)) return error.ErasureSharedScopeChanged;
     if (plan.unresolved_claims.len != 0 or plan.unresolved_outbox) return error.ErasureSharedRepliesUnresolved;
-    try apply(tx, owner, now);
-    try verifyRemoved(tx, owner);
+    try apply(tx, owner, review.mailbox, now);
+    try verifyRemoved(tx, owner, review.mailbox);
     const verified = try collectReplies(a, tx, owner);
     if (!std.mem.eql(u8, &protected.fingerprint_sha256, &verified.fingerprint_sha256)) return error.ErasureSharedReplyEvidenceChanged;
     const receipt: Record = .{
