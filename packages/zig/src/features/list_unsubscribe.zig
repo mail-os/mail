@@ -1,4 +1,5 @@
 const std = @import("std");
+const mutex_compat = @import("../core/mutex_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
 
 // =============================================================================
@@ -41,8 +42,11 @@ const MAX_TOKEN_TTL_SECONDS: i64 = 365 * 24 * 60 * 60;
 /// HMAC key length in bytes (SHA-256 output).
 const HMAC_LENGTH: usize = 32;
 
-/// Separator used between token fields before HMAC computation.
-const TOKEN_FIELD_SEPARATOR: u8 = 0x00;
+/// Maximum accepted Base64-encoded token length (prevents allocation DoS).
+const MAX_ENCODED_TOKEN_LEN: usize = 16 * 1024;
+
+/// Maximum tracked processed tokens in OneClickHandler memory map.
+const MAX_PROCESSED_TOKENS: usize = 50_000;
 
 /// Required POST body per RFC 8058.
 const ONE_CLICK_POST_BODY = "List-Unsubscribe=One-Click";
@@ -216,6 +220,7 @@ pub const UnsubscribeToken = struct {
 
     /// Deserialise a token from its URL-safe Base64 representation.
     pub fn deserialize(allocator: std.mem.Allocator, encoded: []const u8) !UnsubscribeToken {
+        if (encoded.len == 0 or encoded.len > MAX_ENCODED_TOKEN_LEN) return error.InvalidTokenEncoding;
         const decoder = std.base64.url_safe_no_pad;
         const decoded_len = decoder.Decoder.calcSizeForSlice(encoded) catch return error.InvalidTokenEncoding;
         var decoded = try allocator.alloc(u8, decoded_len);
@@ -256,8 +261,8 @@ pub const UnsubscribeToken = struct {
         const timestamp = std.mem.readInt(i64, decoded[offset..][0..@sizeOf(i64)], .big);
         offset += @sizeOf(i64);
 
-        // hmac
-        if (offset + HMAC_LENGTH > decoded.len) return error.InvalidTokenStructure;
+        // hmac (must consume the entire decoded buffer with no trailing bytes)
+        if (offset + HMAC_LENGTH != decoded.len) return error.InvalidTokenStructure;
         var hmac: [HMAC_LENGTH]u8 = undefined;
         @memcpy(&hmac, decoded[offset..][0..HMAC_LENGTH]);
 
@@ -455,6 +460,7 @@ pub const ListUnsubscribeHeader = struct {
         } else {
             list_unsub_value = try std.fmt.allocPrint(allocator, "<{s}>", .{url});
         }
+        errdefer allocator.free(list_unsub_value);
 
         // The List-Unsubscribe-Post value is always the same per RFC 8058.
         const post_value = try allocator.dupe(u8, "List-Unsubscribe=One-Click");
@@ -536,9 +542,10 @@ pub const OneClickHandler = struct {
     config: ListUnsubscribeConfig,
     generator: UnsubscribeTokenGenerator,
     callback: ?UnsubscribeCallback,
-    /// Track already-processed tokens to detect duplicates (in-memory; a
-    /// production deployment would back this with persistent storage).
-    processed_tokens: std.StringHashMap(i64),
+    mutex: mutex_compat.Mutex = .{},
+    /// Track already-processed tokens by their 32-byte HMAC tag to prevent
+    /// replay across encoding variations and bound memory usage.
+    processed_tokens: std.AutoHashMap([HMAC_LENGTH]u8, i64),
 
     pub fn init(allocator: std.mem.Allocator, config: ListUnsubscribeConfig) OneClickHandler {
         return .{
@@ -546,7 +553,8 @@ pub const OneClickHandler = struct {
             .config = config,
             .generator = UnsubscribeTokenGenerator.initWithTtl(allocator, config.hmac_secret, config.token_ttl_seconds),
             .callback = null,
-            .processed_tokens = std.StringHashMap(i64).init(allocator),
+            .mutex = .{},
+            .processed_tokens = std.AutoHashMap([HMAC_LENGTH]u8, i64).init(allocator),
         };
     }
 
@@ -557,10 +565,8 @@ pub const OneClickHandler = struct {
     }
 
     pub fn deinit(self: *OneClickHandler) void {
-        var it = self.processed_tokens.iterator();
-        while (it.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-        }
+        self.mutex.lock();
+        defer self.mutex.unlock();
         self.processed_tokens.deinit();
     }
 
@@ -586,12 +592,7 @@ pub const OneClickHandler = struct {
             return .invalid_method;
         }
 
-        // Step 2: Check if token was already processed.
-        if (self.processed_tokens.contains(token_string)) {
-            return .already_unsubscribed;
-        }
-
-        // Step 3: Validate the token (HMAC + expiry).
+        // Step 2: Validate the token (HMAC + expiry) before consulting replay cache.
         const validation = self.generator.validateTokenString(token_string);
         switch (validation.result) {
             .valid => {},
@@ -602,19 +603,35 @@ pub const OneClickHandler = struct {
         const token = validation.token.?;
         defer token.deinit(self.allocator);
 
-        // Step 4: Execute the callback if registered.
+        // Step 3: Atomically check and claim the token HMAC under mutex so
+        // concurrent requests cannot double-fire the callback.
+        const now = time_compat.timestamp();
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            if (self.processed_tokens.contains(token.hmac)) {
+                return .already_unsubscribed;
+            }
+            if (self.processed_tokens.count() >= MAX_PROCESSED_TOKENS) {
+                _ = self.purgeExpiredEntriesLocked(self.config.token_ttl_seconds);
+                if (self.processed_tokens.count() >= MAX_PROCESSED_TOKENS) {
+                    self.processed_tokens.clearRetainingCapacity();
+                }
+            }
+            self.processed_tokens.put(token.hmac, now) catch return .@"error";
+        }
+
+        // Step 4: Execute the callback outside the mutex.
         if (self.callback) |cb| {
             if (!cb(token.list_id, token.recipient, token.message_id)) {
+                // Roll back claim if downstream unsubscribe failed
+                self.mutex.lock();
+                _ = self.processed_tokens.remove(token.hmac);
+                self.mutex.unlock();
                 return .@"error";
             }
         }
-
-        // Step 5: Record this token as processed.
-        const key = self.allocator.dupe(u8, token_string) catch return .@"error";
-        self.processed_tokens.put(key, time_compat.timestamp()) catch {
-            self.allocator.free(key);
-            return .@"error";
-        };
 
         return .success;
     }
@@ -645,20 +662,25 @@ pub const OneClickHandler = struct {
     /// Purge processed tokens older than the given age (in seconds) to
     /// prevent unbounded memory growth.
     pub fn purgeExpiredEntries(self: *OneClickHandler, max_age_seconds: i64) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.purgeExpiredEntriesLocked(max_age_seconds);
+    }
+
+    fn purgeExpiredEntriesLocked(self: *OneClickHandler, max_age_seconds: i64) usize {
         const now = time_compat.timestamp();
-        var to_remove: std.ArrayList([]const u8) = .empty;
+        var to_remove: std.ArrayList([HMAC_LENGTH]u8) = .empty;
         defer to_remove.deinit(self.allocator);
 
         var it = self.processed_tokens.iterator();
         while (it.next()) |entry| {
             if (now - entry.value_ptr.* > max_age_seconds) {
-                to_remove.append(self.allocator, entry.key_ptr.*) catch continue;
+                to_remove.append(self.allocator, entry.key_ptr.*) catch break;
             }
         }
 
         for (to_remove.items) |key| {
-            _ = self.processed_tokens.fetchRemove(key);
-            self.allocator.free(key);
+            _ = self.processed_tokens.remove(key);
         }
 
         return to_remove.items.len;
@@ -688,16 +710,28 @@ pub fn injectUnsubscribeHeaders(
     const header_lines = try header_gen.generateHeaderLines(allocator, list_id, recipient, message_id);
     defer allocator.free(header_lines);
 
-    // Find the header/body boundary.
-    const boundary = std.mem.indexOf(u8, message, "\r\n\r\n");
-    if (boundary) |pos| {
+    // Find the header/body boundary (supports both CRLF and LF-only messages).
+    const crlf_boundary = std.mem.indexOf(u8, message, "\r\n\r\n");
+    const lf_boundary = std.mem.indexOf(u8, message, "\n\n");
+    const chosen: ?struct { pos: usize, eol_len: usize } = blk: {
+        if (crlf_boundary) |c| {
+            if (lf_boundary) |l| {
+                break :blk if (l < c) .{ .pos = l, .eol_len = 1 } else .{ .pos = c, .eol_len = 2 };
+            }
+            break :blk .{ .pos = c, .eol_len = 2 };
+        }
+        if (lf_boundary) |l| break :blk .{ .pos = l, .eol_len = 1 };
+        break :blk null;
+    };
+
+    if (chosen) |b| {
         // Insert new headers just before the blank line separating headers from body.
         var result: std.ArrayList(u8) = .empty;
         errdefer result.deinit(allocator);
 
-        try result.appendSlice(allocator, message[0 .. pos + 2]); // Include the \r\n at end of last header
+        try result.appendSlice(allocator, message[0 .. b.pos + b.eol_len]);
         try result.appendSlice(allocator, header_lines);
-        try result.appendSlice(allocator, message[pos + 2 ..]); // \r\n + body
+        try result.appendSlice(allocator, message[b.pos + b.eol_len ..]);
 
         return try result.toOwnedSlice(allocator);
     } else {
@@ -737,8 +771,9 @@ pub fn buildUnsubscribeUrl(
 // Internal Helpers
 // ---------------------------------------------------------------------------
 
-/// Compute HMAC-SHA256 over the canonical token payload.
-/// Uses the one-shot `create` API to stay consistent with the rest of the codebase.
+/// Compute HMAC-SHA256 over the canonical token payload using streaming MAC
+/// with explicit length prefixes so arbitrary field lengths and embedded NUL
+/// bytes can never truncate or collide.
 fn computeHmac(
     secret: []const u8,
     list_id: []const u8,
@@ -746,38 +781,25 @@ fn computeHmac(
     message_id: []const u8,
     ts: i64,
 ) [HMAC_LENGTH]u8 {
-    // Build the canonical message: list_id || 0x00 || recipient || 0x00 || message_id || 0x00 || timestamp(be)
-    const msg_len = list_id.len + 1 + recipient.len + 1 + message_id.len + 1 + @sizeOf(i64);
+    var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
 
-    // Use a stack buffer for typical sizes; the canonical message is always bounded
-    // by the sum of email field lengths (well under 4 KiB).
-    var buf: [4096]u8 = undefined;
-    if (msg_len > buf.len) {
-        // Fallback: zero-fill and return a sentinel -- in practice this never triggers
-        // because email fields are tiny relative to 4 KiB.
-        var result: [HMAC_LENGTH]u8 = undefined;
-        @memset(&result, 0);
-        return result;
-    }
+    const lid_len = std.mem.toBytes(std.mem.nativeToBig(u64, list_id.len));
+    mac.update(&lid_len);
+    mac.update(list_id);
 
-    var offset: usize = 0;
-    @memcpy(buf[offset..][0..list_id.len], list_id);
-    offset += list_id.len;
-    buf[offset] = TOKEN_FIELD_SEPARATOR;
-    offset += 1;
-    @memcpy(buf[offset..][0..recipient.len], recipient);
-    offset += recipient.len;
-    buf[offset] = TOKEN_FIELD_SEPARATOR;
-    offset += 1;
-    @memcpy(buf[offset..][0..message_id.len], message_id);
-    offset += message_id.len;
-    buf[offset] = TOKEN_FIELD_SEPARATOR;
-    offset += 1;
-    std.mem.writeInt(i64, buf[offset..][0..@sizeOf(i64)], ts, .big);
-    offset += @sizeOf(i64);
+    const rcp_len = std.mem.toBytes(std.mem.nativeToBig(u64, recipient.len));
+    mac.update(&rcp_len);
+    mac.update(recipient);
+
+    const mid_len = std.mem.toBytes(std.mem.nativeToBig(u64, message_id.len));
+    mac.update(&mid_len);
+    mac.update(message_id);
+
+    const ts_bytes = std.mem.toBytes(std.mem.nativeToBig(i64, ts));
+    mac.update(&ts_bytes);
 
     var result: [HMAC_LENGTH]u8 = undefined;
-    std.crypto.auth.hmac.sha2.HmacSha256.create(&result, buf[0..offset], secret);
+    mac.final(&result);
     return result;
 }
 

@@ -59,13 +59,26 @@ pub fn sendWebhook(allocator: std.mem.Allocator, cfg: WebhookConfig, payload: We
     // For percent-encoded host
     const host_str = host.percent_encoded;
     const port: u16 = uri.port orelse 80;
-    const path = if (uri.path.percent_encoded.len > 0) uri.path.percent_encoded else "/";
+    const raw_path = if (uri.path.percent_encoded.len > 0) uri.path.percent_encoded else "/";
+    const raw_query = if (uri.query) |q| q.percent_encoded else "";
 
-    // HTTPS not supported yet - use HTTP only
-    if (std.mem.eql(u8, uri.scheme, "https")) {
-        log.warn("HTTPS webhooks not yet supported, skipping: {s}", .{url});
+    // Enforce HTTP scheme strictly (case-insensitive)
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+        log.warn("Unsupported webhook URL scheme (only http supported): {s}", .{url});
         return;
     }
+
+    // Reject CR/LF/whitespace/control characters in host/path/query (HTTP smuggling defense)
+    if (!isCleanHttpToken(host_str) or !isCleanHttpToken(raw_path) or !isCleanHttpToken(raw_query)) {
+        log.warn("Webhook URL contains control or whitespace characters — rejected", .{});
+        return error.InvalidWebhookUrl;
+    }
+
+    const request_target = if (raw_query.len > 0)
+        try std.fmt.allocPrint(allocator, "{s}?{s}", .{ raw_path, raw_query })
+    else
+        try allocator.dupe(u8, raw_path);
+    defer allocator.free(request_target);
 
     // Parse IP address
     const ip = parseIpv4(host_str) orelse {
@@ -73,7 +86,7 @@ pub fn sendWebhook(allocator: std.mem.Allocator, cfg: WebhookConfig, payload: We
         return;
     };
 
-    // Reject private/loopback IPs to prevent SSRF
+    // Reject private/loopback/reserved IPs to prevent SSRF
     if (isPrivateIp(ip)) {
         log.warn("Webhook target resolves to private/loopback IP — rejected: {s}", .{host_str});
         return;
@@ -112,18 +125,33 @@ pub fn sendWebhook(allocator: std.mem.Allocator, cfg: WebhookConfig, payload: We
         "User-Agent: SMTP-Server-Zig/1.0\r\n" ++
         "Connection: close\r\n" ++
         "\r\n" ++
-        "{s}", .{ path, host_str, json_body.len, json_body });
+        "{s}", .{ request_target, host_str, json_body.len, json_body });
     defer allocator.free(request);
 
-    // Send request
-    if (std.c.write(fd, request.ptr, request.len) < 0) {
-        log.err("Failed to send webhook request", .{});
-        return;
+    // Send full request (handling short writes and EINTR)
+    var sent: usize = 0;
+    while (sent < request.len) {
+        const n = std.c.write(fd, request.ptr + sent, request.len - sent);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(posix.E.INTR)) continue;
+            log.err("Failed to send webhook request", .{});
+            return;
+        }
+        if (n == 0) {
+            log.err("Webhook connection closed during write", .{});
+            return;
+        }
+        sent += @intCast(n);
     }
 
     // Read response
     var response_buf: [1024]u8 = undefined;
-    const bytes_read = std.c.read(fd, &response_buf, response_buf.len);
+    var bytes_read: isize = 0;
+    while (true) {
+        bytes_read = std.c.read(fd, &response_buf, response_buf.len);
+        if (bytes_read < 0 and std.c._errno().* == @intFromEnum(posix.E.INTR)) continue;
+        break;
+    }
     if (bytes_read < 0) {
         log.warn("Failed to read webhook response", .{});
         return;
@@ -131,12 +159,14 @@ pub fn sendWebhook(allocator: std.mem.Allocator, cfg: WebhookConfig, payload: We
 
     if (bytes_read > 0) {
         const response = response_buf[0..@intCast(bytes_read)];
-        if (std.mem.indexOf(u8, response, "HTTP/1") != null) {
-            if (std.mem.indexOf(u8, response, " 2") != null) {
-                log.info("Webhook delivered successfully to {s}", .{url});
+        if (parseHttpStatusCode(response)) |code| {
+            if (code >= 200 and code < 300) {
+                log.info("Webhook delivered successfully to {s} (HTTP {d})", .{ url, code });
             } else {
-                log.warn("Webhook returned non-2xx status: {s}", .{response[0..@min(50, response.len)]});
+                log.warn("Webhook returned non-2xx status HTTP {d}", .{code});
             }
+        } else {
+            log.warn("Webhook returned malformed HTTP status line", .{});
         }
     }
 }
@@ -196,14 +226,36 @@ pub fn escapeJsonString(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     return try result.toOwnedSlice(allocator);
 }
 
-/// Check if an IPv4 address is in a private/loopback/link-local range (SSRF protection)
+fn isCleanHttpToken(s: []const u8) bool {
+    for (s) |c| {
+        if (c <= 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+fn parseHttpStatusCode(response: []const u8) ?u16 {
+    const line_end = std.mem.indexOf(u8, response, "\r\n") orelse std.mem.indexOfScalar(u8, response, '\n') orelse response.len;
+    const status_line = response[0..line_end];
+    if (!std.mem.startsWith(u8, status_line, "HTTP/1.")) return null;
+    const sp = std.mem.indexOfScalar(u8, status_line, ' ') orelse return null;
+    const rest = status_line[sp + 1 ..];
+    if (rest.len < 3) return null;
+    if (rest.len > 3 and rest[3] != ' ') return null;
+    if (!std.ascii.isDigit(rest[0]) or !std.ascii.isDigit(rest[1]) or !std.ascii.isDigit(rest[2])) return null;
+    return std.fmt.parseInt(u16, rest[0..3], 10) catch null;
+}
+
+/// Check if an IPv4 address is in a private/loopback/link-local/reserved range (SSRF protection)
 pub fn isPrivateIp(ip: [4]u8) bool {
-    return ip[0] == 127 or // 127.0.0.0/8 loopback
-        ip[0] == 10 or // 10.0.0.0/8
-        (ip[0] == 172 and ip[1] >= 16 and ip[1] <= 31) or // 172.16.0.0/12
-        (ip[0] == 192 and ip[1] == 168) or // 192.168.0.0/16
-        (ip[0] == 169 and ip[1] == 254) or // 169.254.0.0/16 link-local
-        (ip[0] == 0 and ip[1] == 0 and ip[2] == 0 and ip[3] == 0); // 0.0.0.0
+    return ip[0] == 0 or // 0.0.0.0/8 "this network"
+        ip[0] == 10 or // 10.0.0.0/8 RFC 1918
+        (ip[0] == 100 and ip[1] >= 64 and ip[1] <= 127) or // 100.64.0.0/10 CGNAT (RFC 6598)
+        ip[0] == 127 or // 127.0.0.0/8 loopback
+        (ip[0] == 169 and ip[1] == 254) or // 169.254.0.0/16 link-local / cloud metadata
+        (ip[0] == 172 and ip[1] >= 16 and ip[1] <= 31) or // 172.16.0.0/12 RFC 1918
+        (ip[0] == 192 and ip[1] == 168) or // 192.168.0.0/16 RFC 1918
+        (ip[0] == 198 and (ip[1] == 18 or ip[1] == 19)) or // 198.18.0.0/15 benchmark
+        ip[0] >= 224; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
 }
 
 fn parseIpv4(s: []const u8) ?[4]u8 {

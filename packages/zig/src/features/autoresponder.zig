@@ -20,11 +20,16 @@ pub const AutoResponderRule = struct {
         subject: []const u8,
         message: []const u8,
     ) !AutoResponderRule {
+        const email_copy = try allocator.dupe(u8, email);
+        errdefer allocator.free(email_copy);
+        const subject_copy = try allocator.dupe(u8, subject);
+        errdefer allocator.free(subject_copy);
+        const message_copy = try allocator.dupe(u8, message);
         return .{
             .allocator = allocator,
-            .email = try allocator.dupe(u8, email),
-            .subject = try allocator.dupe(u8, subject),
-            .message = try allocator.dupe(u8, message),
+            .email = email_copy,
+            .subject = subject_copy,
+            .message = message_copy,
             .enabled = false,
             .start_date = null,
             .end_date = null,
@@ -64,9 +69,13 @@ pub const AutoResponderRule = struct {
     /// Check if the auto-responder should be triggered
     pub fn shouldRespond(self: *AutoResponderRule, from_email: []const u8, to_email: []const u8) !bool {
         if (!self.enabled) return false;
+        if (from_email.len == 0) return false;
 
-        // Check if the recipient matches this rule
-        if (!std.mem.eql(u8, to_email, self.email)) return false;
+        // Check if the recipient matches this rule (case-insensitive)
+        if (!std.ascii.eqlIgnoreCase(to_email, self.email)) return false;
+
+        // Never auto-reply to ourselves (loop prevention)
+        if (std.ascii.eqlIgnoreCase(from_email, self.email)) return false;
 
         // Check date range
         const now = time_compat.timestamp();
@@ -77,10 +86,14 @@ pub const AutoResponderRule = struct {
             if (now > end) return false;
         }
 
-        // Check response limit
+        // Check response limit (case-insensitive sender key, honoring TTL expiry)
         if (self.response_limit) |limit| {
-            if (self.sent_responses.get(from_email)) |rec| {
-                if (rec.count >= limit) return false;
+            const lower_from = try std.ascii.allocLowerString(self.allocator, from_email);
+            defer self.allocator.free(lower_from);
+            if (self.sent_responses.get(lower_from)) |rec| {
+                if (now - rec.last_sent <= response_record_ttl_seconds and rec.count >= limit) {
+                    return false;
+                }
             }
         }
 
@@ -101,16 +114,21 @@ pub const AutoResponderRule = struct {
             self.pruneExpired(now);
         }
 
-        if (self.sent_responses.getPtr(from_email)) |rec| {
-            rec.count += 1;
+        const lower_from = try std.ascii.allocLowerString(self.allocator, from_email);
+        errdefer self.allocator.free(lower_from);
+
+        if (self.sent_responses.getPtr(lower_from)) |rec| {
+            self.allocator.free(lower_from);
+            if (now - rec.last_sent > response_record_ttl_seconds) {
+                rec.count = 1;
+            } else {
+                rec.count += 1;
+            }
             rec.last_sent = now;
             return;
         }
 
-        // (The old getOrPut(dupe(...)) leaked one key copy per repeat sender.)
-        const key = try self.allocator.dupe(u8, from_email);
-        errdefer self.allocator.free(key);
-        try self.sent_responses.put(key, ResponseRecord{
+        try self.sent_responses.put(lower_from, ResponseRecord{
             .count = 1,
             .last_sent = now,
         });
@@ -134,17 +152,28 @@ pub const AutoResponderRule = struct {
         }
     }
 
-    /// Generate auto-response message
+    fn appendSanitizedHeader(self: *AutoResponderRule, list: *std.ArrayList(u8), name: []const u8, value: []const u8) !void {
+        try list.appendSlice(self.allocator, name);
+        try list.appendSlice(self.allocator, ": ");
+        for (value) |c| {
+            if (c == '\r' or c == '\n' or c == 0) continue;
+            try list.append(self.allocator, c);
+        }
+        try list.appendSlice(self.allocator, "\r\n");
+    }
+
+    /// Generate auto-response message (sanitizing CR/LF in header values)
     pub fn generateResponse(self: *AutoResponderRule, from_email: []const u8) ![]const u8 {
         var response: std.ArrayList(u8) = .empty;
-        defer response.deinit(self.allocator);
+        errdefer response.deinit(self.allocator);
 
-        // Email headers
-        try self.appendf(&response, "From: {s}\r\n", .{self.email});
-        try self.appendf(&response, "To: {s}\r\n", .{from_email});
-        try self.appendf(&response, "Subject: {s}\r\n", .{self.subject});
-        try response.appendSlice(self.allocator, "Auto-Submitted: auto-replied\r\n"); // RFC 3834
+        // Email headers (RFC 3834 loop suppression)
+        try self.appendSanitizedHeader(&response, "From", self.email);
+        try self.appendSanitizedHeader(&response, "To", from_email);
+        try self.appendSanitizedHeader(&response, "Subject", self.subject);
+        try response.appendSlice(self.allocator, "Auto-Submitted: auto-replied\r\n");
         try response.appendSlice(self.allocator, "Precedence: bulk\r\n");
+        try response.appendSlice(self.allocator, "X-Auto-Response-Suppress: All\r\n");
         try response.appendSlice(self.allocator, "Content-Type: text/plain; charset=UTF-8\r\n");
         try response.appendSlice(self.allocator, "\r\n");
 
@@ -214,7 +243,7 @@ pub const AutoResponderManager = struct {
         defer self.mutex.unlock();
 
         for (self.rules.items, 0..) |rule, i| {
-            if (std.mem.eql(u8, rule.email, email)) {
+            if (std.ascii.eqlIgnoreCase(rule.email, email)) {
                 _ = self.rules.swapRemove(i);
                 rule.deinit();
                 self.allocator.destroy(rule);
@@ -251,8 +280,40 @@ pub const AutoResponderManager = struct {
         return null;
     }
 
+    /// Check whether incoming RFC 5322 headers indicate an automated or list
+    /// message that MUST NOT receive an auto-reply (RFC 3834 §2).
+    pub fn shouldSkipHeaders(raw_headers: []const u8) bool {
+        var lines = std.mem.splitScalar(u8, raw_headers, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) break;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "Auto-Submitted")) {
+                if (!std.ascii.eqlIgnoreCase(val, "no")) return true;
+            } else if (std.ascii.eqlIgnoreCase(name, "Precedence")) {
+                if (std.ascii.eqlIgnoreCase(val, "bulk") or
+                    std.ascii.eqlIgnoreCase(val, "list") or
+                    std.ascii.eqlIgnoreCase(val, "junk") or
+                    std.ascii.eqlIgnoreCase(val, "auto_reply"))
+                {
+                    return true;
+                }
+            } else if (std.ascii.eqlIgnoreCase(name, "List-Id") or
+                std.ascii.eqlIgnoreCase(name, "List-Unsubscribe") or
+                std.ascii.eqlIgnoreCase(name, "X-Auto-Response-Suppress"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Check if sender should be skipped (to prevent auto-response loops)
     fn shouldSkipSender(self: *AutoResponderManager, email: []const u8) bool {
+        if (email.len == 0) return true; // Null reverse-path (bounce/DSN)
+
         // Skip common automated senders
         const skip_patterns = [_][]const u8{
             "noreply@",
@@ -260,10 +321,13 @@ pub const AutoResponderManager = struct {
             "mailer-daemon@",
             "postmaster@",
             "bounce@",
+            "-bounces@",
+            "-request@",
+            "owner-",
             "automated@",
         };
 
-        const lower_email = std.ascii.allocLowerString(self.allocator, email) catch return false;
+        const lower_email = std.ascii.allocLowerString(self.allocator, email) catch return true;
         defer self.allocator.free(lower_email);
 
         for (skip_patterns) |pattern| {

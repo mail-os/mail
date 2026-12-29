@@ -193,13 +193,15 @@ pub const DKIMRotationScheduler = struct {
         const now = time_compat.timestamp();
         const interval_seconds = @as(i64, self.config.rotation_interval_days) * 24 * 60 * 60;
 
-        // Get current active key
-        const old_key = self.key_manager.getActiveKey(state.domain);
-        const old_selector = if (old_key) |k| k.selector else "default";
-        const old_key_id = if (old_key) |k| k.id else "";
+        // Capture old key ID before generateKey() can reallocate key_manager.keys
+        const old_key_id_copy: ?[]u8 = if (self.key_manager.getActiveKey(state.domain)) |k|
+            try self.allocator.dupe(u8, k.id)
+        else
+            null;
+        defer if (old_key_id_copy) |id| self.allocator.free(id);
 
-        // Generate new selector with timestamp
-        const new_selector = try std.fmt.allocPrint(self.allocator, "s{d}", .{now});
+        // Generate unique new selector with timestamp + rotation counter
+        const new_selector = try std.fmt.allocPrint(self.allocator, "s{d}_{d}", .{ now, state.rotation_count + 1 });
         defer self.allocator.free(new_selector);
 
         // Generate new key
@@ -209,11 +211,22 @@ pub const DKIMRotationScheduler = struct {
             self.config.default_algorithm,
             self.config.rotation_interval_days + self.config.overlap_period_days,
         );
+        const new_key_selector = new_key.selector;
+        const new_key_id = new_key.id;
 
-        // Schedule old key deactivation after overlap period
-        if (old_key) |k| {
-            const deactivation_time = now + @as(i64, self.config.overlap_period_days) * 24 * 60 * 60;
-            k.expires_at = deactivation_time;
+        // Re-locate old key after potential keys ArrayList reallocation and schedule deactivation
+        var old_selector: []const u8 = "default";
+        var old_key_id: []const u8 = "";
+        if (old_key_id_copy) |id_copy| {
+            for (self.key_manager.keys.items) |*k| {
+                if (std.mem.eql(u8, k.id, id_copy)) {
+                    const deactivation_time = now + @as(i64, self.config.overlap_period_days) * 24 * 60 * 60;
+                    k.expires_at = deactivation_time;
+                    old_selector = k.selector;
+                    old_key_id = k.id;
+                    break;
+                }
+            }
         }
 
         // Update state
@@ -225,9 +238,9 @@ pub const DKIMRotationScheduler = struct {
         return .{
             .domain = state.domain,
             .old_selector = old_selector,
-            .new_selector = new_key.selector,
+            .new_selector = new_key_selector,
             .old_key_id = old_key_id,
-            .new_key_id = new_key.id,
+            .new_key_id = new_key_id,
             .timestamp = now,
             .event_type = .rotation_completed,
             .message = "Key rotation completed successfully",
@@ -281,7 +294,7 @@ pub const DKIMRotationScheduler = struct {
         }
     }
 
-    /// Clean up expired and inactive keys beyond the retention limit
+    /// Clean up expired and inactive keys
     pub fn cleanupExpiredKeys(self: *DKIMRotationScheduler) !u32 {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -293,22 +306,28 @@ pub const DKIMRotationScheduler = struct {
         while (it.next()) |entry| {
             const domain = entry.key_ptr.*;
             const domain_keys = self.key_manager.listKeys(domain);
-            var active_count: u32 = 0;
+            defer if (domain_keys.len > 0) self.key_manager.allocator.free(domain_keys);
+
+            var ids_to_delete: std.ArrayList([]u8) = .empty;
+            defer {
+                for (ids_to_delete.items) |id| self.allocator.free(id);
+                ids_to_delete.deinit(self.allocator);
+            }
 
             for (domain_keys) |key| {
-                if (key.is_active and key.isValidAt(now)) {
-                    active_count += 1;
+                const is_expired = if (key.expires_at) |exp| now > exp else false;
+                if (is_expired or (!key.is_active and domain_keys.len > self.config.max_keys_per_domain)) {
+                    const id_copy = self.allocator.dupe(u8, key.id) catch continue;
+                    ids_to_delete.append(self.allocator, id_copy) catch {
+                        self.allocator.free(id_copy);
+                        continue;
+                    };
                 }
             }
 
-            // Remove inactive expired keys if we have too many
-            if (active_count > self.config.max_keys_per_domain) {
-                for (domain_keys) |key| {
-                    if (!key.is_active) {
-                        self.key_manager.deleteKey(key.id) catch continue;
-                        cleaned += 1;
-                    }
-                }
+            for (ids_to_delete.items) |key_id| {
+                self.key_manager.deleteKey(key_id) catch continue;
+                cleaned += 1;
             }
         }
 
@@ -335,8 +354,10 @@ pub const RotationSchedulerThread = struct {
     }
 
     pub fn run(self: *RotationSchedulerThread) void {
-        while (self.running.load(.monotonic)) {
-            _ = self.scheduler.checkAndRotate() catch {};
+        while (self.running.load(.acquire)) {
+            if (self.scheduler.checkAndRotate()) |events| {
+                self.scheduler.allocator.free(events);
+            } else |_| {}
             time_compat.sleepMs(self.check_interval_ms);
         }
     }

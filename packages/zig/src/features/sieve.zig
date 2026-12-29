@@ -265,11 +265,14 @@ pub const ParseError = struct {
 // ============================================================================
 
 pub const SieveParser = struct {
+    const MAX_DEPTH: usize = 32;
+
     allocator: std.mem.Allocator,
     source: []const u8,
     pos: usize,
     line: usize,
     column: usize,
+    depth: usize,
     errors: std.ArrayList(ParseError),
     requires: std.ArrayList([]const u8),
 
@@ -280,6 +283,7 @@ pub const SieveParser = struct {
             .pos = 0,
             .line = 1,
             .column = 1,
+            .depth = 0,
             .errors = .empty,
             .requires = .empty,
         };
@@ -299,6 +303,8 @@ pub const SieveParser = struct {
         self.pos = 0;
         self.line = 1;
         self.column = 1;
+        self.depth = 0;
+        for (self.errors.items) |err| self.allocator.free(err.message);
         self.errors.clearRetainingCapacity();
         self.requires.clearRetainingCapacity();
 
@@ -336,30 +342,34 @@ pub const SieveParser = struct {
         };
     }
 
-    fn parseCommand(self: *SieveParser) !SieveCommand {
+    fn parseCommand(self: *SieveParser) anyerror!SieveCommand {
+        if (self.depth >= MAX_DEPTH) return error.NestingTooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipWhitespaceAndComments();
 
         const identifier = self.readIdentifier() orelse return error.ExpectedIdentifier;
 
-        // Determine command type
-        if (std.mem.eql(u8, identifier, "require")) {
+        // Determine command type (RFC 5228 §2.4.2: keywords are case-insensitive)
+        if (std.ascii.eqlIgnoreCase(identifier, "require")) {
             return self.parseRequire();
-        } else if (std.mem.eql(u8, identifier, "if")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "if")) {
             return self.parseIf();
-        } else if (std.mem.eql(u8, identifier, "stop")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "stop")) {
             try self.expectChar(';');
             return SieveCommand{ .command_type = .stop };
-        } else if (std.mem.eql(u8, identifier, "keep")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "keep")) {
             try self.expectChar(';');
             return SieveCommand{ .command_type = .keep };
-        } else if (std.mem.eql(u8, identifier, "discard")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "discard")) {
             try self.expectChar(';');
             return SieveCommand{ .command_type = .discard };
-        } else if (std.mem.eql(u8, identifier, "fileinto")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "fileinto")) {
             return self.parseFileinto();
-        } else if (std.mem.eql(u8, identifier, "redirect")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "redirect")) {
             return self.parseRedirect();
-        } else if (std.mem.eql(u8, identifier, "reject")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "reject")) {
             return self.parseReject();
         } else {
             return error.UnknownCommand;
@@ -369,6 +379,12 @@ pub const SieveParser = struct {
     fn parseRequire(self: *SieveParser) !SieveCommand {
         self.skipWhitespaceAndComments();
         var args: std.ArrayList([]const u8) = .empty;
+        const req_base = self.requires.items.len;
+        errdefer {
+            self.requires.shrinkRetainingCapacity(req_base);
+            for (args.items) |s| self.allocator.free(s);
+            args.deinit(self.allocator);
+        }
 
         if (self.pos < self.source.len and self.source[self.pos] == '[') {
             // String list
@@ -379,14 +395,17 @@ pub const SieveParser = struct {
                     self.advance();
                     continue;
                 }
+                if (self.pos < self.source.len and self.source[self.pos] == ']') break;
                 const str = try self.parseString();
+                errdefer self.allocator.free(str);
                 try args.append(self.allocator, str);
                 try self.requires.append(self.allocator, str);
             }
-            if (self.pos < self.source.len) self.advance(); // skip ]
+            try self.expectChar(']');
         } else {
             // Single string
             const str = try self.parseString();
+            errdefer self.allocator.free(str);
             try args.append(self.allocator, str);
             try self.requires.append(self.allocator, str);
         }
@@ -401,13 +420,23 @@ pub const SieveParser = struct {
 
     fn parseIf(self: *SieveParser) !SieveCommand {
         self.skipWhitespaceAndComments();
-        const test_expr = try self.parseTest();
+        var test_expr = try self.parseTest();
+        errdefer SieveScript.freeTest(self.allocator, &test_expr);
 
         self.skipWhitespaceAndComments();
         const block = try self.parseBlock();
+        errdefer SieveScript.freeCommands(self.allocator, block);
 
         var elsif_branches: std.ArrayList(ElsifBranch) = .empty;
+        errdefer {
+            for (elsif_branches.items) |*b| {
+                SieveScript.freeTest(self.allocator, &b.test_expr);
+                SieveScript.freeCommands(self.allocator, b.block);
+            }
+            elsif_branches.deinit(self.allocator);
+        }
         var else_block: []const SieveCommand = &.{};
+        errdefer SieveScript.freeCommands(self.allocator, else_block);
 
         // Check for elsif/else
         while (true) {
@@ -415,24 +444,30 @@ pub const SieveParser = struct {
             if (self.pos >= self.source.len) break;
 
             const saved_pos = self.pos;
+            const saved_line = self.line;
+            const saved_col = self.column;
             const next_id = self.readIdentifier() orelse break;
 
-            if (std.mem.eql(u8, next_id, "elsif")) {
+            if (std.ascii.eqlIgnoreCase(next_id, "elsif")) {
                 self.skipWhitespaceAndComments();
-                const elsif_test = try self.parseTest();
+                var elsif_test = try self.parseTest();
+                errdefer SieveScript.freeTest(self.allocator, &elsif_test);
                 self.skipWhitespaceAndComments();
                 const elsif_block = try self.parseBlock();
+                errdefer SieveScript.freeCommands(self.allocator, elsif_block);
                 try elsif_branches.append(self.allocator, .{
                     .test_expr = elsif_test,
                     .block = elsif_block,
                 });
-            } else if (std.mem.eql(u8, next_id, "else")) {
+            } else if (std.ascii.eqlIgnoreCase(next_id, "else")) {
                 self.skipWhitespaceAndComments();
                 else_block = try self.parseBlock();
                 break;
             } else {
                 // Not elsif/else, restore position
                 self.pos = saved_pos;
+                self.line = saved_line;
+                self.column = saved_col;
                 break;
             }
         }
@@ -449,9 +484,11 @@ pub const SieveParser = struct {
     fn parseFileinto(self: *SieveParser) !SieveCommand {
         self.skipWhitespaceAndComments();
         const folder = try self.parseString();
+        errdefer self.allocator.free(folder);
         try self.expectChar(';');
 
         var args: std.ArrayList([]const u8) = .empty;
+        errdefer args.deinit(self.allocator);
         try args.append(self.allocator, folder);
 
         return SieveCommand{
@@ -463,9 +500,11 @@ pub const SieveParser = struct {
     fn parseRedirect(self: *SieveParser) !SieveCommand {
         self.skipWhitespaceAndComments();
         const address = try self.parseString();
+        errdefer self.allocator.free(address);
         try self.expectChar(';');
 
         var args: std.ArrayList([]const u8) = .empty;
+        errdefer args.deinit(self.allocator);
         try args.append(self.allocator, address);
 
         return SieveCommand{
@@ -477,9 +516,11 @@ pub const SieveParser = struct {
     fn parseReject(self: *SieveParser) !SieveCommand {
         self.skipWhitespaceAndComments();
         const reason = try self.parseString();
+        errdefer self.allocator.free(reason);
         try self.expectChar(';');
 
         var args: std.ArrayList([]const u8) = .empty;
+        errdefer args.deinit(self.allocator);
         try args.append(self.allocator, reason);
 
         return SieveCommand{
@@ -488,31 +529,35 @@ pub const SieveParser = struct {
         };
     }
 
-    fn parseTest(self: *SieveParser) !SieveTest {
+    fn parseTest(self: *SieveParser) anyerror!SieveTest {
+        if (self.depth >= MAX_DEPTH) return error.NestingTooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipWhitespaceAndComments();
         const identifier = self.readIdentifier() orelse return error.ExpectedTest;
 
-        if (std.mem.eql(u8, identifier, "header")) {
+        if (std.ascii.eqlIgnoreCase(identifier, "header")) {
             return self.parseHeaderTest();
-        } else if (std.mem.eql(u8, identifier, "address")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "address")) {
             return self.parseAddressTest();
-        } else if (std.mem.eql(u8, identifier, "size")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "size")) {
             return self.parseSizeTest();
-        } else if (std.mem.eql(u8, identifier, "exists")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "exists")) {
             return self.parseExistsTest();
-        } else if (std.mem.eql(u8, identifier, "allof")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "allof")) {
             return self.parseAllofTest();
-        } else if (std.mem.eql(u8, identifier, "anyof")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "anyof")) {
             return self.parseAnyofTest();
-        } else if (std.mem.eql(u8, identifier, "not")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "not")) {
             var inner = try self.parseTest();
             inner.negated = !inner.negated;
             return inner;
-        } else if (std.mem.eql(u8, identifier, "true")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "true")) {
             return SieveTest{ .test_type = .true_test };
-        } else if (std.mem.eql(u8, identifier, "false")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "false")) {
             return SieveTest{ .test_type = .false_test };
-        } else if (std.mem.eql(u8, identifier, "envelope")) {
+        } else if (std.ascii.eqlIgnoreCase(identifier, "envelope")) {
             return self.parseEnvelopeTest();
         } else {
             return error.UnknownTest;
@@ -528,19 +573,22 @@ pub const SieveParser = struct {
             self.skipWhitespaceAndComments();
             if (self.pos < self.source.len and self.source[self.pos] == ':') {
                 const tag = self.readTag() orelse break;
-                if (std.mem.eql(u8, tag, ":is")) {
+                if (std.ascii.eqlIgnoreCase(tag, ":is")) {
                     match_type = .is;
-                } else if (std.mem.eql(u8, tag, ":contains")) {
+                } else if (std.ascii.eqlIgnoreCase(tag, ":contains")) {
                     match_type = .contains;
-                } else if (std.mem.eql(u8, tag, ":matches")) {
+                } else if (std.ascii.eqlIgnoreCase(tag, ":matches")) {
                     match_type = .matches;
-                } else if (std.mem.eql(u8, tag, ":comparator")) {
+                } else if (std.ascii.eqlIgnoreCase(tag, ":comparator")) {
                     self.skipWhitespaceAndComments();
                     const comp_str = try self.parseString();
-                    if (std.mem.eql(u8, comp_str, "i;ascii-numeric")) {
+                    defer self.allocator.free(comp_str);
+                    if (std.ascii.eqlIgnoreCase(comp_str, "i;ascii-numeric")) {
                         comparator = .ascii_numeric;
-                    } else if (std.mem.eql(u8, comp_str, "i;octet")) {
+                    } else if (std.ascii.eqlIgnoreCase(comp_str, "i;octet")) {
                         comparator = .octet;
+                    } else if (std.ascii.eqlIgnoreCase(comp_str, "i;ascii-casemap")) {
+                        comparator = .ascii_casemap;
                     }
                 }
             } else {
@@ -550,6 +598,10 @@ pub const SieveParser = struct {
 
         self.skipWhitespaceAndComments();
         const header_names = try self.parseStringList();
+        errdefer {
+            for (header_names) |s| self.allocator.free(s);
+            if (header_names.len > 0) self.allocator.free(header_names);
+        }
         self.skipWhitespaceAndComments();
         const key_list = try self.parseStringList();
 
@@ -569,14 +621,18 @@ pub const SieveParser = struct {
             self.skipWhitespaceAndComments();
             if (self.pos < self.source.len and self.source[self.pos] == ':') {
                 const tag = self.readTag() orelse break;
-                if (std.mem.eql(u8, tag, ":is")) match_type = .is;
-                if (std.mem.eql(u8, tag, ":contains")) match_type = .contains;
-                if (std.mem.eql(u8, tag, ":matches")) match_type = .matches;
+                if (std.ascii.eqlIgnoreCase(tag, ":is")) match_type = .is;
+                if (std.ascii.eqlIgnoreCase(tag, ":contains")) match_type = .contains;
+                if (std.ascii.eqlIgnoreCase(tag, ":matches")) match_type = .matches;
             } else break;
         }
 
         self.skipWhitespaceAndComments();
         const header_names = try self.parseStringList();
+        errdefer {
+            for (header_names) |s| self.allocator.free(s);
+            if (header_names.len > 0) self.allocator.free(header_names);
+        }
         self.skipWhitespaceAndComments();
         const key_list = try self.parseStringList();
 
@@ -595,14 +651,18 @@ pub const SieveParser = struct {
             self.skipWhitespaceAndComments();
             if (self.pos < self.source.len and self.source[self.pos] == ':') {
                 const tag = self.readTag() orelse break;
-                if (std.mem.eql(u8, tag, ":is")) match_type = .is;
-                if (std.mem.eql(u8, tag, ":contains")) match_type = .contains;
-                if (std.mem.eql(u8, tag, ":matches")) match_type = .matches;
+                if (std.ascii.eqlIgnoreCase(tag, ":is")) match_type = .is;
+                if (std.ascii.eqlIgnoreCase(tag, ":contains")) match_type = .contains;
+                if (std.ascii.eqlIgnoreCase(tag, ":matches")) match_type = .matches;
             } else break;
         }
 
         self.skipWhitespaceAndComments();
         const parts = try self.parseStringList();
+        errdefer {
+            for (parts) |s| self.allocator.free(s);
+            if (parts.len > 0) self.allocator.free(parts);
+        }
         self.skipWhitespaceAndComments();
         const key_list = try self.parseStringList();
 
@@ -620,25 +680,25 @@ pub const SieveParser = struct {
 
         if (self.pos < self.source.len and self.source[self.pos] == ':') {
             const tag = self.readTag() orelse return error.ExpectedSizeQualifier;
-            if (std.mem.eql(u8, tag, ":over")) qualifier = .over;
-            if (std.mem.eql(u8, tag, ":under")) qualifier = .under;
+            if (std.ascii.eqlIgnoreCase(tag, ":over")) qualifier = .over;
+            if (std.ascii.eqlIgnoreCase(tag, ":under")) qualifier = .under;
         }
 
         self.skipWhitespaceAndComments();
         const size_str = self.readNumber() orelse return error.ExpectedNumber;
         var size_value = std.fmt.parseInt(usize, size_str, 10) catch return error.InvalidNumber;
 
-        // Check for size suffix (K, M, G)
+        // Check for size suffix (K, M, G) with overflow protection
         if (self.pos < self.source.len) {
             const suffix = self.source[self.pos];
             if (suffix == 'K' or suffix == 'k') {
-                size_value *= 1024;
+                size_value = std.math.mul(usize, size_value, 1024) catch return error.NumberOverflow;
                 self.advance();
             } else if (suffix == 'M' or suffix == 'm') {
-                size_value *= 1024 * 1024;
+                size_value = std.math.mul(usize, size_value, 1024 * 1024) catch return error.NumberOverflow;
                 self.advance();
             } else if (suffix == 'G' or suffix == 'g') {
-                size_value *= 1024 * 1024 * 1024;
+                size_value = std.math.mul(usize, size_value, 1024 * 1024 * 1024) catch return error.NumberOverflow;
                 self.advance();
             }
         }
@@ -685,6 +745,10 @@ pub const SieveParser = struct {
         try self.expectChar('(');
 
         var tests: std.ArrayList(SieveTest) = .empty;
+        errdefer {
+            for (tests.items) |*t| SieveScript.freeTest(self.allocator, t);
+            tests.deinit(self.allocator);
+        }
 
         while (self.pos < self.source.len and self.source[self.pos] != ')') {
             self.skipWhitespaceAndComments();
@@ -702,10 +766,18 @@ pub const SieveParser = struct {
     }
 
     fn parseBlock(self: *SieveParser) anyerror![]const SieveCommand {
+        if (self.depth >= MAX_DEPTH) return error.NestingTooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipWhitespaceAndComments();
         try self.expectChar('{');
 
         var commands: std.ArrayList(SieveCommand) = .empty;
+        errdefer {
+            const slice = commands.toOwnedSlice(self.allocator) catch &.{};
+            SieveScript.freeCommands(self.allocator, slice);
+        }
 
         while (self.pos < self.source.len and self.source[self.pos] != '}') {
             self.skipWhitespaceAndComments();
@@ -724,7 +796,7 @@ pub const SieveParser = struct {
 
         if (self.source[self.pos] == '"') {
             return self.parseQuotedString();
-        } else if (self.pos + 4 <= self.source.len and std.mem.eql(u8, self.source[self.pos .. self.pos + 4], "text")) {
+        } else if (self.pos + 4 <= self.source.len and std.ascii.eqlIgnoreCase(self.source[self.pos .. self.pos + 4], "text")) {
             return self.parseMultiLineString();
         }
 
@@ -736,6 +808,7 @@ pub const SieveParser = struct {
         self.advance(); // skip opening quote
 
         var result: std.ArrayList(u8) = .empty;
+        errdefer result.deinit(self.allocator);
 
         while (self.pos < self.source.len and self.source[self.pos] != '"') {
             if (self.source[self.pos] == '\\' and self.pos + 1 < self.source.len) {
@@ -764,6 +837,10 @@ pub const SieveParser = struct {
         if (self.pos >= self.source.len) return error.UnexpectedEnd;
 
         var list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (list.items) |s| self.allocator.free(s);
+            list.deinit(self.allocator);
+        }
 
         if (self.source[self.pos] == '[') {
             self.advance(); // skip [
@@ -775,12 +852,14 @@ pub const SieveParser = struct {
                 }
                 if (self.pos < self.source.len and self.source[self.pos] == ']') break;
                 const str = try self.parseString();
+                errdefer self.allocator.free(str);
                 try list.append(self.allocator, str);
             }
-            if (self.pos < self.source.len) self.advance(); // skip ]
+            try self.expectChar(']');
         } else {
             // Single string
             const str = try self.parseString();
+            errdefer self.allocator.free(str);
             try list.append(self.allocator, str);
         }
 
@@ -865,16 +944,21 @@ pub const SieveParser = struct {
                     self.advance();
                 }
             } else if (c == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '*') {
-                // Block comment
+                // Block comment: consume through closing */ or EOF
                 self.advance();
                 self.advance();
+                var closed = false;
                 while (self.pos + 1 < self.source.len) {
                     if (self.source[self.pos] == '*' and self.source[self.pos + 1] == '/') {
                         self.advance();
                         self.advance();
+                        closed = true;
                         break;
                     }
                     self.advance();
+                }
+                if (!closed) {
+                    while (self.pos < self.source.len) self.advance();
                 }
             } else {
                 break;
@@ -1059,7 +1143,7 @@ pub const SieveEvaluator = struct {
         for (test_expr.header_names) |header_name| {
             if (message.getHeader(header_name)) |header_value| {
                 for (test_expr.key_list) |key| {
-                    if (matchString(header_value, key, test_expr.match_type)) {
+                    if (matchStringWithComparator(header_value, key, test_expr.match_type, test_expr.comparator)) {
                         return true;
                     }
                 }
@@ -1136,14 +1220,70 @@ pub const SieveEvaluator = struct {
     }
 };
 
-/// Match string based on match type
+/// Match string based on match type (defaults to i;ascii-casemap)
 fn matchString(value: []const u8, pattern: []const u8, match_type: MatchType) bool {
-    return switch (match_type) {
-        .is => std.ascii.eqlIgnoreCase(value, pattern),
-        .contains => containsIgnoreCase(value, pattern),
-        .matches => wildcardMatch(value, pattern),
-        .regex => false, // Regex support requires extension
+    return matchStringWithComparator(value, pattern, match_type, .ascii_casemap);
+}
+
+fn matchStringWithComparator(value: []const u8, pattern: []const u8, match_type: MatchType, comparator: Comparator) bool {
+    return switch (comparator) {
+        .ascii_casemap => switch (match_type) {
+            .is => std.ascii.eqlIgnoreCase(value, pattern),
+            .contains => containsIgnoreCase(value, pattern),
+            .matches => wildcardMatch(value, pattern),
+            .regex => false,
+        },
+        .octet => switch (match_type) {
+            .is => std.mem.eql(u8, value, pattern),
+            .contains => std.mem.indexOf(u8, value, pattern) != null,
+            .matches => wildcardMatchCaseSensitive(value, pattern),
+            .regex => false,
+        },
+        .ascii_numeric => blk: {
+            const v_num = parseLeadingUnsigned(value);
+            const p_num = parseLeadingUnsigned(pattern);
+            break :blk switch (match_type) {
+                .is => if (v_num != null and p_num != null) v_num.? == p_num.? else (v_num == null and p_num == null),
+                .contains => containsIgnoreCase(value, pattern),
+                .matches => wildcardMatch(value, pattern),
+                .regex => false,
+            };
+        },
     };
+}
+
+fn parseLeadingUnsigned(s: []const u8) ?u128 {
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+    if (i == 0) return null;
+    return std.fmt.parseInt(u128, s[0..i], 10) catch null;
+}
+
+fn wildcardMatchCaseSensitive(value: []const u8, pattern: []const u8) bool {
+    var vi: usize = 0;
+    var pi: usize = 0;
+    var star_pi: ?usize = null;
+    var star_vi: usize = 0;
+
+    while (vi < value.len) {
+        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == value[vi])) {
+            vi += 1;
+            pi += 1;
+        } else if (pi < pattern.len and pattern[pi] == '*') {
+            star_pi = pi;
+            star_vi = vi;
+            pi += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_vi += 1;
+            vi = star_vi;
+        } else {
+            return false;
+        }
+    }
+
+    while (pi < pattern.len and pattern[pi] == '*') pi += 1;
+    return pi == pattern.len;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -1238,13 +1378,14 @@ pub const SieveScriptManager = struct {
         self.scripts.deinit();
     }
 
-    /// Store a Sieve script for a user
+    /// Store a Sieve script for a user (frees any overwritten script/key)
     pub fn putScript(self: *SieveScriptManager, user: []const u8, name: []const u8, script: SieveScript) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         if (!self.scripts.contains(user)) {
             const key = try self.allocator.dupe(u8, user);
+            errdefer self.allocator.free(key);
             try self.scripts.put(key, .{
                 .active_script = null,
                 .scripts = std.StringHashMap(SieveScript).init(self.allocator),
@@ -1252,8 +1393,14 @@ pub const SieveScriptManager = struct {
         }
 
         if (self.scripts.getPtr(user)) |user_scripts| {
-            const script_name = try self.allocator.dupe(u8, name);
-            try user_scripts.scripts.put(script_name, script);
+            if (user_scripts.scripts.getPtr(name)) |existing| {
+                existing.deinit();
+                existing.* = script;
+            } else {
+                const script_name = try self.allocator.dupe(u8, name);
+                errdefer self.allocator.free(script_name);
+                try user_scripts.scripts.put(script_name, script);
+            }
         }
     }
 
@@ -1308,6 +1455,12 @@ pub const SieveScriptManager = struct {
 
         if (self.scripts.getPtr(user)) |user_scripts| {
             if (user_scripts.scripts.fetchRemove(name)) |kv| {
+                if (user_scripts.active_script) |active| {
+                    if (std.mem.eql(u8, active, name)) {
+                        self.allocator.free(active);
+                        user_scripts.active_script = null;
+                    }
+                }
                 self.allocator.free(kv.key);
                 var script = kv.value;
                 script.deinit();

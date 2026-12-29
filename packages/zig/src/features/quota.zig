@@ -89,14 +89,19 @@ pub const QuotaManager = struct {
             const quota_used = stmt.columnInt64(1);
 
             const info = QuotaInfo{
-                .limit_bytes = @intCast(quota_limit),
-                .used_bytes = @intCast(quota_used),
+                .limit_bytes = @intCast(@max(quota_limit, 0)),
+                .used_bytes = @intCast(@max(quota_used, 0)),
                 .cached_at = time_compat.timestamp(),
             };
 
-            // Update cache
-            const key = try self.allocator.dupe(u8, email);
-            try self.quota_cache.put(key, info);
+            // Update cache without leaking the existing owned key
+            if (self.quota_cache.getPtr(email)) |existing| {
+                existing.* = info;
+            } else {
+                const key = try self.allocator.dupe(u8, email);
+                errdefer self.allocator.free(key);
+                try self.quota_cache.put(key, info);
+            }
 
             return info;
         }
@@ -113,7 +118,8 @@ pub const QuotaManager = struct {
             return true;
         }
 
-        return (info.used_bytes + message_size) <= info.limit_bytes;
+        const total = std.math.add(usize, info.used_bytes, message_size) catch return false;
+        return total <= info.limit_bytes;
     }
 
     /// Update quota usage after storing a message
@@ -166,16 +172,11 @@ pub const QuotaManager = struct {
         }
     }
 
-    /// Recalculate quota usage by scanning storage. Sums the on-disk size
-    /// of every message in the user's maildir (new/ + cur/) and resyncs the
-    /// stored counter — the recovery path for when transactional
-    /// addUsage/removeUsage tracking drifts (manual deletions, crashes).
-    /// The old implementation was a stub that reset quota_used to 0.
-    pub fn recalculateQuota(self: *QuotaManager, email: []const u8, maildir_path: []const u8) !usize {
-        var total_bytes: usize = 0;
+    fn sumMaildirFolderBytes(self: *QuotaManager, folder_path: []const u8) usize {
+        var total: usize = 0;
         const subdirs = [_][]const u8{ "new", "cur" };
         for (subdirs) |sub| {
-            const dir_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ maildir_path, sub });
+            const dir_path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ folder_path, sub }) catch continue;
             defer self.allocator.free(dir_path);
 
             const files = fs_compat.listEmlFiles(self.allocator, dir_path) catch continue;
@@ -185,9 +186,32 @@ pub const QuotaManager = struct {
             }
 
             for (files) |f| {
-                const full_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, f });
+                const full_path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, f }) catch continue;
                 defer self.allocator.free(full_path);
-                total_bytes += fs_compat.getFileSize(full_path) catch 0;
+                total +|= fs_compat.getFileSize(full_path) catch 0;
+            }
+        }
+        return total;
+    }
+
+    /// Recalculate quota usage by scanning storage. Sums the on-disk size
+    /// of every message in INBOX (new/ + cur/) and every Maildir++ subfolder
+    /// (.Sent, .Drafts, .Archive, .Trash, .Junk, custom folders) and resyncs
+    /// the stored counter.
+    pub fn recalculateQuota(self: *QuotaManager, email: []const u8, maildir_path: []const u8) !usize {
+        var total_bytes: usize = self.sumMaildirFolderBytes(maildir_path);
+
+        // Also scan Maildir++ dot-prefixed subfolders (e.g. .Sent, .Archive)
+        const path_z = try self.allocator.dupeZ(u8, maildir_path);
+        defer self.allocator.free(path_z);
+        if (std.c.opendir(path_z.ptr)) |dir| {
+            defer _ = std.c.closedir(dir);
+            while (std.c.readdir(dir)) |entry| {
+                const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&entry.name)), 0);
+                if (name.len <= 1 or name[0] != '.' or std.mem.eql(u8, name, "..")) continue;
+                const sub_path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ maildir_path, name }) catch continue;
+                defer self.allocator.free(sub_path);
+                total_bytes +|= self.sumMaildirFolderBytes(sub_path);
             }
         }
 
@@ -246,20 +270,22 @@ pub const QuotaManager = struct {
         var stmt = try self.db.prepare(query);
         defer stmt.finalize();
 
-        var users = std.ArrayList([]const u8).init(self.allocator);
+        var users: std.ArrayList([]const u8) = .empty;
         errdefer {
             for (users.items) |user| {
                 self.allocator.free(user);
             }
-            users.deinit();
+            users.deinit(self.allocator);
         }
 
         while (try stmt.step()) {
             const email = stmt.columnText(0);
-            try users.append(try self.allocator.dupe(u8, email));
+            const email_copy = try self.allocator.dupe(u8, email);
+            errdefer self.allocator.free(email_copy);
+            try users.append(self.allocator, email_copy);
         }
 
-        return try users.toOwnedSlice();
+        return try users.toOwnedSlice(self.allocator);
     }
 
     /// Clear cache (useful after bulk operations)
