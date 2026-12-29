@@ -2305,6 +2305,15 @@ pub const ImapSession = struct {
             try self.sendResponse(tag, "NO", "Invalid mailbox name");
             return;
         }
+        const canonical_mailbox = canonicalMailboxName(mailbox);
+        if (isVirtualMailboxName(canonical_mailbox)) {
+            try self.sendResponse(tag, "NO", "[CANNOT] Cannot append to virtual mailbox");
+            return;
+        }
+        if (!self.mailboxExists(username, canonical_mailbox)) {
+            try self.sendResponse(tag, "NO", "[TRYCREATE] Mailbox does not exist");
+            return;
+        }
 
         clamav.requireAllowed(self.scanner, data[0..size]) catch |err| {
             const response = switch (err) {
@@ -2380,7 +2389,7 @@ pub const ImapSession = struct {
         var suffix: [maildir_keywords.suffix_capacity]u8 = undefined;
         const path = try self.allocUniqueMaildirPath(dir, resolved.toSuffix(&suffix), date);
         defer self.allocator.free(path);
-        try maildir_index.markLocked(db, user, false, &.{message_refs.location(mailbox, std.fs.path.basename(path))});
+        try maildir_index.markLocked(db, user, false, &.{message_refs.location(canonicalMailboxName(mailbox), std.fs.path.basename(path))});
         try durable_maildir.writeWithMtime(self.allocator, path, raw, date);
         if (std.mem.eql(u8, mailbox, "Sent") and !resolved.deleted and !resolved.draft) {
             var scratch = std.heap.ArenaAllocator.init(self.allocator);
@@ -3757,6 +3766,15 @@ pub const ImapSession = struct {
 
         const local_part = full_username;
         const dest_name = stripQuotes(dest_mailbox);
+        const canonical_dest = canonicalMailboxName(dest_name);
+        if (isVirtualMailboxName(canonical_dest)) {
+            try self.sendResponse(tag, "NO", "[CANNOT] Cannot copy to virtual mailbox");
+            return;
+        }
+        if (!self.mailboxExists(full_username, canonical_dest)) {
+            try self.sendResponse(tag, "NO", "[TRYCREATE] Mailbox does not exist");
+            return;
+        }
 
         // Build destination directory path
         const dest_dir = if (std.ascii.eqlIgnoreCase(dest_name, "INBOX"))
@@ -3824,12 +3842,12 @@ pub const ImapSession = struct {
             defer self.allocator.free(content);
             var flags = MaildirFlags.fromFilename(std.fs.path.basename(source));
             flags.keywords = try maildir_keywords.transferredBits(a, std.fs.path.dirname(source).?, dir, flags.keywords);
-            const internal_date = storedInternalDate(source);
+            const internal_date = filenameInternalDate(source);
             var suffix: [maildir_keywords.suffix_capacity]u8 = undefined;
             const path = try self.allocUniqueMaildirPath(dir, flags.toSuffix(&suffix), internal_date);
             defer self.allocator.free(path);
             destination.* = try a.dupe(u8, path);
-            try maildir_index.markLocked(db, user, false, &.{message_refs.location(folder, std.fs.path.basename(path))});
+            try maildir_index.markLocked(db, user, false, &.{message_refs.location(canonicalMailboxName(folder), std.fs.path.basename(path))});
             try durable_maildir.writeWithMtime(self.allocator, path, content, internal_date);
             published += 1;
         }
@@ -3881,6 +3899,14 @@ pub const ImapSession = struct {
         const local_part = full_username;
         const dest_name = stripQuotes(dest_mailbox);
         const canonical_dest = canonicalMailboxName(dest_name);
+        if (isVirtualMailboxName(canonical_dest)) {
+            try self.sendResponse(tag, "NO", "[CANNOT] Cannot move to virtual mailbox");
+            return;
+        }
+        if (!self.mailboxExists(full_username, canonical_dest)) {
+            try self.sendResponse(tag, "NO", "[TRYCREATE] Mailbox does not exist");
+            return;
+        }
 
         const dest_dir = if (std.ascii.eqlIgnoreCase(dest_name, "INBOX"))
             try std.fmt.allocPrint(self.allocator, "mail/{s}/new", .{local_part})
@@ -3925,7 +3951,7 @@ pub const ImapSession = struct {
             const idx = seq - 1;
             var scratch = std.heap.ArenaAllocator.init(self.allocator);
             defer scratch.deinit();
-            const moved = self.moveMessageOnDisk(scratch.allocator(), &names, idx, local_part, dest_name, canonical_dest, dest_dir) catch {
+            const moved = self.moveMessageOnDisk(scratch.allocator(), &names, idx, local_part, canonical_dest, dest_dir) catch {
                 failed = true;
                 continue;
             };
@@ -3961,7 +3987,7 @@ pub const ImapSession = struct {
 
     const MoveResult = struct { uidvalidity: ?i64 = null, uid: ?i64 = null };
 
-    fn moveMessageOnDisk(self: *ImapSession, a: std.mem.Allocator, names: *MaildirNameResolver, idx: usize, user: []const u8, folder: []const u8, canonical_dest: []const u8, dir: []const u8) !MoveResult {
+    fn moveMessageOnDisk(self: *ImapSession, a: std.mem.Allocator, names: *MaildirNameResolver, idx: usize, user: []const u8, canonical_dest: []const u8, dir: []const u8) !MoveResult {
         const db = self.auth_backend.db;
         db.lockMailboxes();
         defer db.unlockMailboxes();
@@ -3969,14 +3995,14 @@ pub const ImapSession = struct {
         const source_path = try self.allocSelectedMessagePath(idx, name);
         defer self.allocator.free(source_path);
         var suffix: [maildir_keywords.suffix_capacity]u8 = undefined;
-        const internal_date = storedInternalDate(name);
+        const internal_date = filenameInternalDate(name);
         var flags = MaildirFlags.fromFilename(name);
         flags.keywords = try maildir_keywords.transferredBits(a, std.fs.path.dirname(source_path).?, dir, flags.keywords);
         const destination_path = try self.allocUniqueMaildirPath(dir, flags.toSuffix(&suffix), internal_date);
         defer self.allocator.free(destination_path);
         const raw = try fs_compat.readFileAlloc(a, source_path);
         const source = message_refs.location(self.sourceMailboxForIndex(idx), name);
-        const target = message_refs.location(folder, std.fs.path.basename(destination_path));
+        const target = message_refs.location(canonical_dest, std.fs.path.basename(destination_path));
         const transfer = try message_refs.stage(a, db, user, source, source_path, target, raw);
         errdefer if (transfer) |id| message_refs.cancel(db, user, id);
         try maildir_index.markLocked(db, user, false, &.{ source, target });
@@ -4028,99 +4054,89 @@ pub const ImapSession = struct {
             return;
         }
 
-        const db = self.auth_backend.db;
-        db.lockMailboxes();
-        defer db.unlockMailboxes();
-        if ((try db.enabledMailboxId(full_username)) == null) return self.sendResponse(tag, "NO", "Mailbox is disabled");
-        const dir_path = try std.fmt.allocPrint(self.allocator, "mail/{s}/{s}", .{ local_part, name });
-        defer self.allocator.free(dir_path);
+        const DeleteOutcome = enum { ok, disabled, failed };
+        const outcome: DeleteOutcome = blk: {
+            const db = self.auth_backend.db;
+            db.lockMailboxes();
+            defer db.unlockMailboxes();
+            if ((try db.enabledMailboxId(full_username)) == null) break :blk .disabled;
+            const dir_path = try std.fmt.allocPrint(self.allocator, "mail/{s}/{s}", .{ local_part, name });
+            defer self.allocator.free(dir_path);
 
-        // Delete all files in the directory, then the directory itself
-        const eml_files = fs_compat.listEmlFiles(self.allocator, dir_path) catch {
-            // Directory doesn't exist — try rmdir anyway
-            var buf: [4097]u8 = undefined;
-            const written = std.fmt.bufPrint(&buf, "{s}", .{dir_path}) catch {
-                try self.sendResponse(tag, "NO", "DELETE failed");
-                return;
+            // Delete all files in the directory, then the directory itself
+            const eml_files = fs_compat.listEmlFiles(self.allocator, dir_path) catch {
+                var buf: [4097]u8 = undefined;
+                const written = std.fmt.bufPrint(&buf, "{s}", .{dir_path}) catch break :blk .failed;
+                buf[written.len] = 0;
+                _ = std.c.rmdir(@ptrCast(&buf));
+                break :blk .ok;
             };
-            buf[written.len] = 0;
-            _ = std.c.rmdir(@ptrCast(&buf));
-            try self.sendResponse(tag, "OK", "DELETE completed");
-            return;
-        };
-        defer {
-            for (eml_files) |f| self.allocator.free(f);
-            self.allocator.free(eml_files);
-        }
-
-        for (eml_files) |f| {
-            var path_buf: [4097]u8 = undefined;
-            const written = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, f }) catch continue;
-            path_buf[written.len] = 0;
-            _ = std.c.unlink(@ptrCast(&path_buf));
-        }
-
-        if (pathIsSymlink(dir_path)) {
-            var visible_buf: [4097]u8 = undefined;
-            const visible = std.fmt.bufPrint(&visible_buf, "{s}", .{dir_path}) catch {
-                try self.sendResponse(tag, "NO", "DELETE failed");
-                return;
-            };
-            visible_buf[visible.len] = 0;
-            _ = std.c.unlink(@ptrCast(&visible_buf));
-
-            const canonical = try std.fmt.allocPrint(self.allocator, "mail/{s}/.{s}", .{ local_part, name });
-            defer self.allocator.free(canonical);
-            for ([_][]const u8{ "tmp", "new", "cur" }) |component| {
-                const child = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ canonical, component });
-                defer self.allocator.free(child);
-                const child_files = fs_compat.listEmlFiles(self.allocator, child) catch &.{};
-                defer {
-                    for (child_files) |file_name| self.allocator.free(file_name);
-                    if (child_files.len > 0) self.allocator.free(child_files);
-                }
-                for (child_files) |file_name| {
-                    var child_file_buf: [4097]u8 = undefined;
-                    const child_file = std.fmt.bufPrint(&child_file_buf, "{s}/{s}", .{ child, file_name }) catch continue;
-                    child_file_buf[child_file.len] = 0;
-                    _ = std.c.unlink(@ptrCast(&child_file_buf));
-                }
-                var child_buf: [4097]u8 = undefined;
-                const child_path = std.fmt.bufPrint(&child_buf, "{s}", .{child}) catch continue;
-                child_buf[child_path.len] = 0;
-                _ = std.c.rmdir(@ptrCast(&child_buf));
+            defer {
+                for (eml_files) |f| self.allocator.free(f);
+                self.allocator.free(eml_files);
             }
-            const mapping_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ canonical, maildir_keywords.mapping_name });
+
+            for (eml_files) |f| {
+                var path_buf: [4097]u8 = undefined;
+                const written = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, f }) catch continue;
+                path_buf[written.len] = 0;
+                _ = std.c.unlink(@ptrCast(&path_buf));
+            }
+
+            if (pathIsSymlink(dir_path)) {
+                var visible_buf: [4097]u8 = undefined;
+                const visible = std.fmt.bufPrint(&visible_buf, "{s}", .{dir_path}) catch break :blk .failed;
+                visible_buf[visible.len] = 0;
+                _ = std.c.unlink(@ptrCast(&visible_buf));
+
+                const canonical = try std.fmt.allocPrint(self.allocator, "mail/{s}/.{s}", .{ local_part, name });
+                defer self.allocator.free(canonical);
+                for ([_][]const u8{ "tmp", "new", "cur" }) |component| {
+                    const child = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ canonical, component });
+                    defer self.allocator.free(child);
+                    const child_files = fs_compat.listEmlFiles(self.allocator, child) catch &.{};
+                    defer {
+                        for (child_files) |file_name| self.allocator.free(file_name);
+                        if (child_files.len > 0) self.allocator.free(child_files);
+                    }
+                    for (child_files) |file_name| {
+                        var child_file_buf: [4097]u8 = undefined;
+                        const child_file = std.fmt.bufPrint(&child_file_buf, "{s}/{s}", .{ child, file_name }) catch continue;
+                        child_file_buf[child_file.len] = 0;
+                        _ = std.c.unlink(@ptrCast(&child_file_buf));
+                    }
+                    var child_buf: [4097]u8 = undefined;
+                    const child_path = std.fmt.bufPrint(&child_buf, "{s}", .{child}) catch continue;
+                    child_buf[child_path.len] = 0;
+                    _ = std.c.rmdir(@ptrCast(&child_buf));
+                }
+                const mapping_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ canonical, maildir_keywords.mapping_name });
+                defer self.allocator.free(mapping_path);
+                fs_compat.cwd().deleteFile(mapping_path) catch {};
+                var canonical_buf: [4097]u8 = undefined;
+                const canonical_path = std.fmt.bufPrint(&canonical_buf, "{s}", .{canonical}) catch break :blk .failed;
+                canonical_buf[canonical_path.len] = 0;
+                if (std.c.rmdir(@ptrCast(&canonical_buf)) != 0) break :blk .failed;
+                std.log.info("IMAP DELETE: Removed Maildir++ mailbox {s}", .{name});
+                break :blk .ok;
+            }
+
+            const mapping_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, maildir_keywords.mapping_name });
             defer self.allocator.free(mapping_path);
             fs_compat.cwd().deleteFile(mapping_path) catch {};
-            var canonical_buf: [4097]u8 = undefined;
-            const canonical_path = std.fmt.bufPrint(&canonical_buf, "{s}", .{canonical}) catch {
-                try self.sendResponse(tag, "NO", "DELETE failed");
-                return;
-            };
-            canonical_buf[canonical_path.len] = 0;
-            if (std.c.rmdir(@ptrCast(&canonical_buf)) != 0) {
-                try self.sendResponse(tag, "NO", "DELETE failed");
-                return;
-            }
-            std.log.info("IMAP DELETE: Removed Maildir++ mailbox {s}", .{name});
-            try self.sendResponse(tag, "OK", "DELETE completed");
-            return;
-        }
-
-        const mapping_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, maildir_keywords.mapping_name });
-        defer self.allocator.free(mapping_path);
-        fs_compat.cwd().deleteFile(mapping_path) catch {};
-        var dir_buf: [4097]u8 = undefined;
-        const dir_written = std.fmt.bufPrint(&dir_buf, "{s}", .{dir_path}) catch {
-            try self.sendResponse(tag, "OK", "DELETE completed");
-            return;
+            var dir_buf: [4097]u8 = undefined;
+            const dir_written = std.fmt.bufPrint(&dir_buf, "{s}", .{dir_path}) catch break :blk .ok;
+            dir_buf[dir_written.len] = 0;
+            _ = std.c.rmdir(@ptrCast(&dir_buf));
+            std.log.info("IMAP DELETE: Removed mailbox {s}", .{name});
+            break :blk .ok;
         };
-        dir_buf[dir_written.len] = 0;
-        _ = std.c.rmdir(@ptrCast(&dir_buf));
 
-        std.log.info("IMAP DELETE: Removed mailbox {s}", .{name});
-        try self.sendResponse(tag, "OK", "DELETE completed");
+        switch (outcome) {
+            .disabled => try self.sendResponse(tag, "NO", "Mailbox is disabled"),
+            .failed => try self.sendResponse(tag, "NO", "DELETE failed"),
+            .ok => try self.sendResponse(tag, "OK", "DELETE completed"),
+        }
     }
 
     /// Handle RENAME command — rename a mailbox.
@@ -4372,7 +4388,8 @@ pub const ImapSession = struct {
         const hosted_read_only = access == .read_only;
         if (hosted_read_only) self.mailbox_read_only = true;
 
-        // Handle DONE (ends IDLE mode) - DONE has no tag
+        // Handle DONE (ends IDLE mode) - DONE has no tag.
+        // RFC 2177 §3: While IDLE is active, the only valid client input is DONE.
         if (self.idle_mode) {
             const trimmed = std.mem.trim(u8, line, " \t\r\n");
             if (std.ascii.eqlIgnoreCase(trimmed, "DONE")) {
@@ -4391,6 +4408,8 @@ pub const ImapSession = struct {
                 }
                 return;
             }
+            try self.sendResponse("*", "BAD", "Expected DONE to exit IDLE");
+            return;
         }
 
         // Parse command: TAG COMMAND [ARGS...]
@@ -4515,10 +4534,16 @@ pub const ImapSession = struct {
                 try self.handleStatus(tag, mailbox_arg.value, status_items);
             },
             .fetch => {
-                const sequence_set = parts.next() orelse "1:*";
+                const sequence_set = parts.next() orelse {
+                    try self.sendResponse(tag, "BAD", "FETCH requires a sequence set");
+                    return;
+                };
+                if (sequence_set.len == 0) {
+                    try self.sendResponse(tag, "BAD", "FETCH requires a sequence set");
+                    return;
+                }
                 // Items may contain spaces (e.g. "(FLAGS UID BODY.PEEK[HEADER])"), get rest of line
-                const seq_end = @intFromPtr(sequence_set.ptr) + sequence_set.len - @intFromPtr(line.ptr);
-                const items = if (seq_end < line.len) std.mem.trim(u8, line[seq_end..], " \t") else "FLAGS";
+                const items = std.mem.trim(u8, parts.rest(), " \t");
                 try self.handleFetch(tag, sequence_set, if (items.len > 0) items else "FLAGS");
             },
             .search => {
@@ -4572,47 +4597,73 @@ pub const ImapSession = struct {
                 // UID command - translate UID sets to sequence numbers, then dispatch
                 const sub_cmd = parts.next() orelse "";
                 if (std.ascii.eqlIgnoreCase(sub_cmd, "FETCH")) {
-                    const uid_set_str = parts.next() orelse "1:*";
+                    const uid_set_str = parts.next() orelse {
+                        try self.sendResponse(tag, "BAD", "UID FETCH requires a sequence set");
+                        return;
+                    };
+                    if (uid_set_str.len == 0) {
+                        try self.sendResponse(tag, "BAD", "UID FETCH requires a sequence set");
+                        return;
+                    }
                     // Items may contain spaces (e.g. "(FLAGS UID BODY.PEEK[HEADER])"), get rest of line
-                    const seq_end = @intFromPtr(uid_set_str.ptr) + uid_set_str.len - @intFromPtr(line.ptr);
-                    const items = if (seq_end < line.len) std.mem.trim(u8, line[seq_end..], " \t") else "FLAGS";
+                    const items = std.mem.trim(u8, parts.rest(), " \t");
                     // Translate UID set to sequence set
                     const seq_set = self.uidSetToSeqSet(uid_set_str) catch uid_set_str;
                     defer if (seq_set.ptr != uid_set_str.ptr) self.allocator.free(seq_set);
                     try self.handleFetch(tag, seq_set, if (items.len > 0) items else "FLAGS");
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "SEARCH")) {
                     // Collect rest of line after "UID SEARCH" as criteria
-                    const sub_end = @intFromPtr(sub_cmd.ptr) + sub_cmd.len - @intFromPtr(line.ptr);
-                    const uid_search_criteria = if (sub_end < line.len) std.mem.trim(u8, line[sub_end..], " \t") else "";
+                    const uid_search_criteria = std.mem.trim(u8, parts.rest(), " \t");
                     try self.handleUidSearch(tag, uid_search_criteria);
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "MOVE")) {
-                    const uid_set = parts.next() orelse "1:*";
-                    const uid_end = @intFromPtr(uid_set.ptr) + uid_set.len - @intFromPtr(line.ptr);
-                    const rest = if (uid_end < line.len) line[uid_end..] else "";
-                    const dest_arg = parseImapArg(rest) orelse ParsedImapArg{ .value = "INBOX", .rest = "" };
+                    const uid_set = parts.next() orelse {
+                        try self.sendResponse(tag, "BAD", "UID MOVE requires a sequence set");
+                        return;
+                    };
+                    if (uid_set.len == 0) {
+                        try self.sendResponse(tag, "BAD", "UID MOVE requires a sequence set");
+                        return;
+                    }
+                    const dest_arg = parseImapArg(parts.rest()) orelse {
+                        try self.sendResponse(tag, "BAD", "UID MOVE requires a destination mailbox");
+                        return;
+                    };
                     const dest = dest_arg.value;
                     const seq_set = self.uidSetToSeqSet(uid_set) catch uid_set;
                     defer if (seq_set.ptr != uid_set.ptr) self.allocator.free(seq_set);
                     try self.handleMove(tag, seq_set, dest);
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "COPY")) {
-                    const uid_set = parts.next() orelse "1:*";
-                    const uid_end = @intFromPtr(uid_set.ptr) + uid_set.len - @intFromPtr(line.ptr);
-                    const rest = if (uid_end < line.len) line[uid_end..] else "";
-                    const dest_arg = parseImapArg(rest) orelse ParsedImapArg{ .value = "INBOX", .rest = "" };
+                    const uid_set = parts.next() orelse {
+                        try self.sendResponse(tag, "BAD", "UID COPY requires a sequence set");
+                        return;
+                    };
+                    if (uid_set.len == 0) {
+                        try self.sendResponse(tag, "BAD", "UID COPY requires a sequence set");
+                        return;
+                    }
+                    const dest_arg = parseImapArg(parts.rest()) orelse {
+                        try self.sendResponse(tag, "BAD", "UID COPY requires a destination mailbox");
+                        return;
+                    };
                     const dest = dest_arg.value;
                     const seq_set = self.uidSetToSeqSet(uid_set) catch uid_set;
                     defer if (seq_set.ptr != uid_set.ptr) self.allocator.free(seq_set);
                     try self.handleCopy(tag, seq_set, dest);
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "STORE")) {
-                    const uid_set = parts.next() orelse "1:*";
-                    const uid_end = @intFromPtr(uid_set.ptr) + uid_set.len - @intFromPtr(line.ptr);
-                    const flags_action = if (uid_end < line.len) std.mem.trim(u8, line[uid_end..], " \t") else "";
+                    const uid_set = parts.next() orelse {
+                        try self.sendResponse(tag, "BAD", "UID STORE requires a sequence set");
+                        return;
+                    };
+                    if (uid_set.len == 0) {
+                        try self.sendResponse(tag, "BAD", "UID STORE requires a sequence set");
+                        return;
+                    }
+                    const flags_action = std.mem.trim(u8, parts.rest(), " \t");
                     const seq_set = self.uidSetToSeqSet(uid_set) catch uid_set;
                     defer if (seq_set.ptr != uid_set.ptr) self.allocator.free(seq_set);
                     try self.handleStore(tag, seq_set, flags_action);
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "EXPUNGE")) {
-                    const end = @intFromPtr(sub_cmd.ptr) + sub_cmd.len - @intFromPtr(line.ptr);
-                    try self.handleExpunge(tag, std.mem.trim(u8, line[end..], " \t"));
+                    try self.handleExpunge(tag, std.mem.trim(u8, parts.rest(), " \t"));
                 } else {
                     try self.sendResponse(tag, "BAD", "Unknown UID command");
                 }
@@ -4771,19 +4822,32 @@ pub const ImapSession = struct {
                 try self.sendResponse(tag, "OK", "UNSUBSCRIBE completed");
             },
             .store => {
-                const seq_set = parts.next() orelse "1:*";
+                const seq_set = parts.next() orelse {
+                    try self.sendResponse(tag, "BAD", "STORE requires a sequence set");
+                    return;
+                };
+                if (seq_set.len == 0) {
+                    try self.sendResponse(tag, "BAD", "STORE requires a sequence set");
+                    return;
+                }
                 // Flags action is rest of line after sequence set
-                const seq_end = @intFromPtr(seq_set.ptr) + seq_set.len - @intFromPtr(line.ptr);
-                const flags_action = if (seq_end < line.len) std.mem.trim(u8, line[seq_end..], " \t") else "";
+                const flags_action = std.mem.trim(u8, parts.rest(), " \t");
                 try self.handleStore(tag, seq_set, flags_action);
             },
             .copy => {
-                const seq_set = parts.next() orelse "1:*";
-                const seq_end = @intFromPtr(seq_set.ptr) + seq_set.len - @intFromPtr(line.ptr);
-                const rest = if (seq_end < line.len) line[seq_end..] else "";
-                const dest_arg = parseImapArg(rest) orelse ParsedImapArg{ .value = "INBOX", .rest = "" };
-                const dest = dest_arg.value;
-                try self.handleCopy(tag, seq_set, dest);
+                const seq_set = parts.next() orelse {
+                    try self.sendResponse(tag, "BAD", "COPY requires a sequence set");
+                    return;
+                };
+                if (seq_set.len == 0) {
+                    try self.sendResponse(tag, "BAD", "COPY requires a sequence set");
+                    return;
+                }
+                const dest_arg = parseImapArg(parts.rest()) orelse {
+                    try self.sendResponse(tag, "BAD", "COPY requires a destination mailbox");
+                    return;
+                };
+                try self.handleCopy(tag, seq_set, dest_arg.value);
             },
             .examine => {
                 const cmd_end = @intFromPtr(cmd_str.ptr) + cmd_str.len - @intFromPtr(line.ptr);
@@ -4804,12 +4868,19 @@ pub const ImapSession = struct {
                 try self.handleRename(tag, old.value, new.value);
             },
             .move => {
-                const seq_set = parts.next() orelse "1:*";
-                const seq_end = @intFromPtr(seq_set.ptr) + seq_set.len - @intFromPtr(line.ptr);
-                const rest = if (seq_end < line.len) line[seq_end..] else "";
-                const dest_arg = parseImapArg(rest) orelse ParsedImapArg{ .value = "INBOX", .rest = "" };
-                const dest = dest_arg.value;
-                try self.handleMove(tag, seq_set, dest);
+                const seq_set = parts.next() orelse {
+                    try self.sendResponse(tag, "BAD", "MOVE requires a sequence set");
+                    return;
+                };
+                if (seq_set.len == 0) {
+                    try self.sendResponse(tag, "BAD", "MOVE requires a sequence set");
+                    return;
+                }
+                const dest_arg = parseImapArg(parts.rest()) orelse {
+                    try self.sendResponse(tag, "BAD", "MOVE requires a destination mailbox");
+                    return;
+                };
+                try self.handleMove(tag, seq_set, dest_arg.value);
             },
             .unselect => {
                 if (self.state != .selected) {
@@ -5138,12 +5209,12 @@ pub const ImapServer = struct {
             if (bytes_read == 0) break;
             input_len += bytes_read;
 
-            // Restore configured connection timeout when leaving IDLE (never infinite 0)
-            if (!session.idle_mode) {
+            const was_idle = session.idle_mode;
+            const processed = processInput(session, input[0..input_len]);
+            // Restore configured connection timeout after DONE leaves IDLE (never leave 2s poll timeout).
+            if (was_idle and !session.idle_mode) {
                 self.applyConnectionTimeouts(connection.fd);
             }
-
-            const processed = processInput(session, input[0..input_len]);
             const leftover = input_len - processed;
             if (processed > 0 and leftover > 0) {
                 std.mem.copyForwards(u8, &input, input[processed..input_len]);
@@ -5345,11 +5416,6 @@ pub const ImapServer = struct {
                 };
                 if (bytes_read == 0) break;
 
-                // Restore configured connection timeout when leaving IDLE (never infinite 0)
-                if (!session.idle_mode) {
-                    self.applyConnectionTimeouts(connection.fd);
-                }
-
                 if (ciphertext_len + bytes_read <= ciphertext_accum.len) {
                     @memcpy(ciphertext_accum[ciphertext_len..][0..bytes_read], recv_buf[0..bytes_read]);
                     ciphertext_len += bytes_read;
@@ -5383,7 +5449,11 @@ pub const ImapServer = struct {
                     cleartext_off += copy_len;
                 }
 
+                const was_idle = session.idle_mode;
                 const processed = processInput(session, cleartext_accum[0..cleartext_accum_len]);
+                if (was_idle and !session.idle_mode) {
+                    self.applyConnectionTimeouts(connection.fd);
+                }
                 const leftover = cleartext_accum_len - processed;
                 if (processed > 0 and leftover > 0) {
                     std.mem.copyForwards(u8, &cleartext_accum, cleartext_accum[processed..cleartext_accum_len]);
@@ -6455,4 +6525,37 @@ test "ImapServer enforces max_connections and treats pre-ClientHello EOF as Conn
     defer _ = std.c.close(fds[0]);
     var recv_buf: [tls.input_buffer_len]u8 = undefined;
     try std.testing.expectError(error.ConnectionClosed, server.tlsHandshake(.{ .fd = fds[0] }, &recv_buf, &.{}));
+}
+
+test "security: argumentless FETCH/UID/STORE/COPY/MOVE return BAD instead of crashing and IDLE rejects non-DONE" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+
+    for ([_][]const u8{
+        "a1 FETCH",
+        "a2 UID FETCH",
+        "a3 UID MOVE",
+        "a4 UID COPY",
+        "a5 UID STORE",
+        "a6 STORE",
+        "a7 COPY",
+        "a8 MOVE",
+    }) |cmd| {
+        const resp = try h.run(cmd);
+        defer a.free(resp);
+        try ImapTestHarness.expectContains(resp, " BAD ");
+    }
+
+    const idle_start = try h.run("i1 IDLE");
+    defer a.free(idle_start);
+    try ImapTestHarness.expectContains(idle_start, "+ idling");
+
+    const bad_during_idle = try h.run("i2 NOOP");
+    defer a.free(bad_during_idle);
+    try ImapTestHarness.expectContains(bad_during_idle, "* BAD ");
+
+    const idle_end = try h.run("DONE");
+    defer a.free(idle_end);
+    try ImapTestHarness.expectContains(idle_end, "i1 OK IDLE terminated");
 }
