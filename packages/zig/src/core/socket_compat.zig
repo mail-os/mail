@@ -85,9 +85,69 @@ pub const Address = struct {
         return result;
     }
 
-    fn parseIpv6(_: []const u8) ?[16]u8 {
-        // Simplified - just return null for now
-        return null;
+    fn parseIpv6(raw: []const u8) ?[16]u8 {
+        var s = raw;
+        if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') {
+            s = s[1 .. s.len - 1];
+        }
+        if (s.len == 0 or s.len > 45) return null;
+
+        // Handle optional embedded IPv4 tail (e.g. ::ffff:192.0.2.128)
+        var rewritten_buf: [64]u8 = undefined;
+        if (std.mem.indexOfScalar(u8, s, '.') != null) {
+            const last_colon = std.mem.lastIndexOfScalar(u8, s, ':') orelse return null;
+            const v4 = parseIpv4(s[last_colon + 1 ..]) orelse return null;
+            const hi: u16 = (@as(u16, v4[0]) << 8) | v4[1];
+            const lo: u16 = (@as(u16, v4[2]) << 8) | v4[3];
+            s = std.fmt.bufPrint(&rewritten_buf, "{s}{x}:{x}", .{ s[0 .. last_colon + 1], hi, lo }) catch return null;
+        }
+
+        var groups: [8]u16 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var head_count: usize = 0;
+        var tail: [8]u16 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        var tail_count: usize = 0;
+
+        if (std.mem.indexOf(u8, s, "::")) |dc| {
+            // Only one "::" compression is valid (RFC 4291).
+            if (std.mem.indexOfPos(u8, s, dc + 2, "::") != null) return null;
+            const left = s[0..dc];
+            const right = s[dc + 2 ..];
+            if (left.len > 0) {
+                var it = std.mem.splitScalar(u8, left, ':');
+                while (it.next()) |part| {
+                    if (part.len == 0 or part.len > 4 or head_count >= 8) return null;
+                    groups[head_count] = std.fmt.parseInt(u16, part, 16) catch return null;
+                    head_count += 1;
+                }
+            }
+            if (right.len > 0) {
+                var it = std.mem.splitScalar(u8, right, ':');
+                while (it.next()) |part| {
+                    if (part.len == 0 or part.len > 4 or tail_count >= 8) return null;
+                    tail[tail_count] = std.fmt.parseInt(u16, part, 16) catch return null;
+                    tail_count += 1;
+                }
+            }
+            if (head_count + tail_count > 7) return null;
+            for (0..tail_count) |i| {
+                groups[8 - tail_count + i] = tail[i];
+            }
+        } else {
+            var it = std.mem.splitScalar(u8, s, ':');
+            while (it.next()) |part| {
+                if (part.len == 0 or part.len > 4 or head_count >= 8) return null;
+                groups[head_count] = std.fmt.parseInt(u16, part, 16) catch return null;
+                head_count += 1;
+            }
+            if (head_count != 8) return null;
+        }
+
+        var out: [16]u8 = undefined;
+        for (groups, 0..) |g, i| {
+            out[i * 2] = @truncate(g >> 8);
+            out[i * 2 + 1] = @truncate(g & 0xFF);
+        }
+        return out;
     }
 
     pub fn toSockaddrIn(self: Address) posix.sockaddr.in {
@@ -343,3 +403,31 @@ pub const Connection = struct {
         _ = std.c.close(self.fd);
     }
 };
+
+test "Address.parseIp supports IPv6 loopback, unspecified, compressed, and IPv4-mapped" {
+    const t = std.testing;
+    const lo = try Address.parseIp("::1", 2525);
+    try t.expect(lo.family == .ipv6);
+    try t.expectEqual(@as(u8, 1), lo.addr.ipv6[15]);
+    try t.expectEqual(@as(u8, 0), lo.addr.ipv6[0]);
+
+    const any = try Address.parseIp("::", 25);
+    try t.expect(any.family == .ipv6);
+    try t.expect(std.mem.allEqual(u8, &any.addr.ipv6, 0));
+
+    const v4m = try Address.parseIp("::ffff:127.0.0.1", 587);
+    try t.expect(v4m.family == .ipv6);
+    try t.expectEqual(@as(u8, 0xFF), v4m.addr.ipv6[10]);
+    try t.expectEqual(@as(u8, 0xFF), v4m.addr.ipv6[11]);
+    try t.expectEqual(@as(u8, 127), v4m.addr.ipv6[12]);
+    try t.expectEqual(@as(u8, 1), v4m.addr.ipv6[15]);
+
+    const full = try Address.parseIp("2001:db8::1", 465);
+    try t.expectEqual(@as(u8, 0x20), full.addr.ipv6[0]);
+    try t.expectEqual(@as(u8, 0x01), full.addr.ipv6[1]);
+    try t.expectEqual(@as(u8, 0x0d), full.addr.ipv6[2]);
+    try t.expectEqual(@as(u8, 0xb8), full.addr.ipv6[3]);
+    try t.expectEqual(@as(u8, 0x01), full.addr.ipv6[15]);
+
+    try t.expectError(error.InvalidAddress, Address.parseIp("2001::db8::1", 25));
+}
