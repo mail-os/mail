@@ -289,7 +289,9 @@ pub fn runDue(a: Allocator, db: *Database, now: i64) !void {
     const user = blk: {
         const stmt = try db.prepare(
             \\SELECT u.username FROM mail_retention_rules r JOIN users u ON u.id=r.user_id AND u.enabled=1
-            \\WHERE r.folder IS NOT NULL AND r.next_run<=?1 ORDER BY r.next_run,r.user_id LIMIT 1
+            \\WHERE r.folder IS NOT NULL AND r.next_run<=?1
+            \\AND NOT EXISTS (SELECT 1 FROM provisioned_mailboxes p WHERE p.user_id=u.id AND p.mailbox=u.username AND p.service_until<=?1)
+            \\ORDER BY r.next_run,r.user_id LIMIT 1
         );
         defer stmt.finalize();
         try stmt.bind(1, now);
@@ -298,6 +300,7 @@ pub fn runDue(a: Allocator, db: *Database, now: i64) !void {
     };
     db.lockMailboxes();
     defer db.unlockMailboxes();
+    if ((try db.mailboxAccess(user)) != .full) return;
     const rule = try loadRule(db, user);
     const policy = rule.policy orelse return;
     if (rule.next_run.? > now) return;

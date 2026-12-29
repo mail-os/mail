@@ -240,11 +240,11 @@ pub fn authenticate(a: Allocator, db: *Database, token: []const u8, action: Acti
     if (!tokens.valid(token)) return error.AssistantUnavailable;
     const hash = tokens.digest(token);
     const access: Access = blk: {
-        const stmt = try db.prepare("SELECT g.id,u.username,u.email,g.expires_at,u.enabled,g.revoked_at,g.payload FROM mail_assistant_grants g JOIN users u ON u.id=g.user_id WHERE g.token_hash=?1");
+        const stmt = try db.prepare("SELECT g.id,u.username,u.email,g.expires_at,u.enabled,g.revoked_at,g.payload,u.password_change_required FROM mail_assistant_grants g JOIN users u ON u.id=g.user_id WHERE g.token_hash=?1");
         defer stmt.finalize();
         try stmt.bind(1, @as([]const u8, &hash));
         if (!try stmt.step()) return error.AssistantUnavailable;
-        const active = stmt.columnInt64(3) > now and stmt.columnInt64(4) == 1 and stmt.columnInt64Opt(5) == null;
+        const active = stmt.columnInt64(3) > now and stmt.columnInt64(4) == 1 and stmt.columnInt64Opt(5) == null and stmt.columnInt64(7) == 0;
         break :blk .{
             .grant_id = stmt.columnInt64(0),
             .username = try a.dupe(u8, stmt.columnText(1)),
@@ -276,6 +276,16 @@ pub fn prepareDraft(a: Allocator, svc: *service.Service, access: Access, input: 
     if (!store.validId(input.request_id) or input.subject.len > 512 or input.text.len > 64 * 1024 or
         input.to.len + input.cc.len + input.bcc.len > 50 or
         (input.subject.len == 0 and input.text.len == 0)) return error.InvalidAssistantDraft;
+    for (input.subject) |byte| {
+        if (byte == '\r' or byte == '\n' or byte == 0) return error.InvalidAssistantDraft;
+    }
+    for ([_][]const []const u8{ input.to, input.cc, input.bcc }) |group| {
+        for (group) |addr| {
+            for (addr) |byte| {
+                if (byte == '\r' or byte == '\n' or byte == 0) return error.InvalidAssistantDraft;
+            }
+        }
+    }
     const digest = tokens.digest(try service.json(a, input));
     const id = tokens.digest(try std.fmt.allocPrint(a, "assistant:{d}:{s}", .{ access.grant_id, input.request_id }));
     const draft_id = try a.dupe(u8, id[0..32]);
@@ -312,7 +322,28 @@ pub fn prepareDraft(a: Allocator, svc: *service.Service, access: Access, input: 
         _ = try stmt.step();
         try tx.commit();
     }
-    const ack = try svc.saveDraft(a, access.username, access.email, payload);
+    const ack = svc.saveDraft(a, access.username, access.email, payload) catch |err| {
+        // Release the reserved request slot on deterministic pre-write validation
+        // or quota rejections so failed attempts do not permanently burn the grant.
+        switch (err) {
+            error.InvalidHeader,
+            error.InvalidPayload,
+            error.InvalidAddress,
+            error.AttachmentLimit,
+            error.DraftStorageLimit,
+            error.HostedStorageFull,
+            => {
+                if (svc.db.prepare("DELETE FROM mail_assistant_requests WHERE grant_id=?1 AND request_id=?2 AND acknowledgement IS NULL")) |del| {
+                    defer del.finalize();
+                    del.bind(1, access.grant_id) catch {};
+                    del.bind(2, input.request_id) catch {};
+                    _ = del.step() catch {};
+                } else |_| {}
+            },
+            else => {},
+        }
+        return err;
+    };
     const stmt = try svc.db.prepare("UPDATE mail_assistant_requests SET acknowledgement=?3 WHERE grant_id=?1 AND request_id=?2");
     defer stmt.finalize();
     try stmt.bind(1, access.grant_id);

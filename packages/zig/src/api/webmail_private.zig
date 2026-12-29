@@ -138,7 +138,7 @@ fn matchingAnchors(a: Allocator, graph: *Graph, snapshot: Snapshot, node: usize,
 fn naturalWire(a: Allocator, graph: *Graph, root: usize) ![]const []const u8 {
     var wire: std.ArrayList([]const u8) = .empty;
     for (graph.names.items, 0..) |name, index| {
-        if (name[0] == '<' and graph.root(index) == root) try wire.append(a, name);
+        if (name.len > 0 and name[0] == '<' and graph.root(index) == root) try wire.append(a, try a.dupe(u8, name));
     }
     return wire.toOwnedSlice(a);
 }
@@ -496,6 +496,13 @@ pub fn setMember(db: *Database, user: []const u8, reference: []const u8, collect
         try stmt.bind(2, collection);
         try stmt.bind(3, if (included or exact) reference else current.conversation_anchors);
         _ = try stmt.step();
+    }
+    {
+        const bump = try tx.prepare("UPDATE mail_private_collections SET revision=revision+1 WHERE " ++ owner ++ " AND id=?2");
+        defer bump.finalize();
+        try bump.bind(1, user);
+        try bump.bind(2, collection);
+        _ = try bump.step();
     }
     try tx.commit();
 }

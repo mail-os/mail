@@ -59,13 +59,13 @@ pub fn prepareDocument(a: Allocator, body: []const u8, expected_uid: ?[]const u8
     }
     if (!master) return error.InvalidCalendar;
     var event = (try calendar_import.indexDavEvent(a, body)) orelse return error.InvalidCalendar;
+    try validateFields(.{
+        .summary = event.summary,
+        .description = event.description,
+        .location = event.location,
+        .time = .{ .start = event.dtstart, .end = event.dtend, .allDay = event.all_day },
+    });
     if (expected_uid == null) {
-        try validateFields(.{
-            .summary = event.summary,
-            .description = event.description,
-            .location = event.location,
-            .time = .{ .start = event.dtstart, .end = event.dtend, .allDay = event.all_day },
-        });
         event.uid = try icalendar.resourceUid(a, uid orelse return error.InvalidCalendar);
     }
     return event;
