@@ -4,6 +4,7 @@ const auth = @import("../auth/auth.zig");
 const logger = @import("../core/logger.zig");
 const log_safe = @import("../core/log_safe.zig");
 const fs_compat = @import("../core/fs_compat.zig");
+const time_compat = @import("../core/time_compat.zig");
 const socket = @import("../core/socket_compat.zig");
 const database = @import("../storage/database.zig");
 
@@ -213,10 +214,20 @@ pub const Pop3Session = struct {
         }
 
         const requested = self.username.?;
-        const claimed = try self.auth_backend.canonicalUsername(requested, self.allocator);
-        var owns_claim = true;
-        defer if (owns_claim) self.allocator.free(claimed);
-        const valid = self.auth_backend.verifyCredentials(claimed, password) catch |err| {
+        const account = self.auth_backend.authenticateClient(
+            self.allocator,
+            self.connection.peerIp(),
+            requested,
+            password,
+            null,
+        ) catch |err| {
+            if (err == error.AuthenticationRateLimited) {
+                var name_buf: log_safe.Buffer = undefined;
+                std.log.warn("POP3 authentication rate-limited for user: {s}", .{log_safe.account(&name_buf, requested)});
+                self.clearCredentials();
+                try self.sendErr("Too many authentication attempts; try again later");
+                return;
+            }
             std.log.err("POP3 authentication error: {}", .{err});
             // Clear USER/PASS so the client must re-send both per RFC 1939.
             self.clearCredentials();
@@ -224,12 +235,28 @@ pub const Pop3Session = struct {
             return;
         };
 
-        if (!valid) {
+        if (account == null) {
             var name_buf: log_safe.Buffer = undefined;
-            std.log.warn("Failed POP3 login attempt for user: {s}", .{log_safe.account(&name_buf, self.username.?)});
+            std.log.warn("Failed POP3 login attempt for user: {s}", .{log_safe.account(&name_buf, requested)});
             // Clear USER/PASS so the client must re-send both per RFC 1939.
             self.clearCredentials();
             try self.sendErr("Authentication failed");
+            return;
+        }
+
+        const claimed = account.?.username;
+        var owns_claim = true;
+        defer if (owns_claim) self.allocator.free(claimed);
+
+        const access = self.auth_backend.db.mailboxAccess(claimed) catch |err| {
+            std.log.err("POP3 mailbox access check error: {}", .{err});
+            self.clearCredentials();
+            try self.sendErr("Mailbox is unavailable");
+            return;
+        };
+        if (!access.readable()) {
+            self.clearCredentials();
+            try self.sendErr("Mailbox is unavailable");
             return;
         }
 
@@ -460,16 +487,21 @@ pub const Pop3Session = struct {
         };
         defer self.allocator.free(content);
 
-        // Locate the header/body boundary (header_end marks the end of the
-        // header text; body_start is the first byte of the body).
+        // Locate the earliest header/body blank line regardless of CRLF/LF mix
+        // so LF-normalized headers never leak body lines before a CRLF body block.
         var header_end: usize = content.len;
         var body_start: usize = content.len;
-        if (std.mem.indexOf(u8, content, "\r\n\r\n")) |pos| {
-            header_end = pos + 2;
-            body_start = pos + 4;
-        } else if (std.mem.indexOf(u8, content, "\n\n")) |pos| {
-            header_end = pos + 1;
-            body_start = pos + 2;
+        var scan_pos: usize = 0;
+        while (scan_pos < content.len) {
+            const line_end = std.mem.indexOfScalarPos(u8, content, scan_pos, '\n') orelse content.len;
+            const line = std.mem.trimEnd(u8, content[scan_pos..line_end], "\r");
+            const next_pos = if (line_end < content.len) line_end + 1 else content.len;
+            if (line.len == 0) {
+                header_end = scan_pos;
+                body_start = next_pos;
+                break;
+            }
+            scan_pos = next_pos;
         }
 
         // Collect the first `lines` body lines.
@@ -484,12 +516,21 @@ pub const Pop3Session = struct {
             line_count += 1;
         }
 
-        // Headers (always) plus the selected body lines. When no body lines
-        // were requested/available, send just the header block.
-        const partial = if (body_end > body_start) content[0..body_end] else content[0..header_end];
-
+        // RFC 1939 §7: TOP always sends the headers, the separating blank line,
+        // and the requested number of body lines (including when lines == 0).
         try self.sendOk("Top of message follows");
-        try self.sendMultiLineBody(partial);
+        if (body_start > header_end) {
+            try self.sendMultiLineBody(content[0..body_end]);
+        } else {
+            // Header-only file without a trailing blank line: append one so the
+            // response still conforms to RFC 1939 §7.
+            var with_blank = try self.allocator.alloc(u8, content.len + 2);
+            defer self.allocator.free(with_blank);
+            @memcpy(with_blank[0..content.len], content);
+            with_blank[content.len] = '\r';
+            with_blank[content.len + 1] = '\n';
+            try self.sendMultiLineBody(with_blank);
+        }
     }
 
     /// Handle UIDL command
@@ -768,14 +809,40 @@ pub const Pop3Session = struct {
     }
 };
 
+const Pop3ConnContext = struct {
+    server: *Pop3Server,
+    stream: socket.Connection,
+};
+
+fn pop3ConnectionThread(ctx: Pop3ConnContext) void {
+    defer _ = ctx.server.active_connections.fetchSub(1, .release);
+    ctx.server.handleConnection(ctx.stream) catch |err| {
+        logger.err("POP3 connection error: {}", .{err});
+    };
+}
+
 /// POP3 server
 pub const Pop3Server = struct {
     allocator: std.mem.Allocator,
     config: Pop3Config,
     listener: ?socket.Server = null,
     running: std.atomic.Value(bool),
+    active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     mutex: mutex_compat.Mutex = .{},
     auth_backend: *auth.AuthBackend,
+
+    fn tryReserveConnection(self: *Pop3Server) bool {
+        const limit = @max(self.config.max_connections, 1);
+        var current = self.active_connections.load(.monotonic);
+        while (current < limit) {
+            if (self.active_connections.cmpxchgWeak(current, current + 1, .acq_rel, .monotonic)) |actual| {
+                current = actual;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
 
     pub fn init(allocator: std.mem.Allocator, config: Pop3Config, auth_backend: *auth.AuthBackend) Pop3Server {
         return .{
@@ -796,6 +863,7 @@ pub const Pop3Server = struct {
         self.listener = try socket.Server.listen(address, .{
             .reuse_address = true,
         });
+        try self.listener.?.setNonBlocking(true);
 
         self.running.store(true, .monotonic);
 
@@ -803,14 +871,30 @@ pub const Pop3Server = struct {
 
         while (self.running.load(.monotonic)) {
             const connection = self.listener.?.accept() catch |err| {
+                if (!self.running.load(.monotonic)) break;
+                if (err == error.OperationCancelled or err == error.WouldBlock) {
+                    self.listener.?.waitReadable(1000);
+                    continue;
+                }
                 logger.warn("POP3 accept error: {}", .{err});
+                time_compat.sleepMs(500);
                 continue;
             };
 
-            // handleConnection always takes ownership of and closes `connection`.
-            self.handleConnection(connection) catch |err| {
-                logger.err("POP3 connection error: {}", .{err});
+            if (!self.tryReserveConnection()) {
+                logger.warn("POP3: connection cap ({d}) reached, rejecting", .{self.config.max_connections});
+                connection.close();
+                continue;
+            }
+
+            const ctx = Pop3ConnContext{ .server = self, .stream = connection };
+            const t = std.Thread.spawn(.{}, pop3ConnectionThread, .{ctx}) catch |err| {
+                logger.err("POP3: failed to spawn handler: {}", .{err});
+                _ = self.active_connections.fetchSub(1, .release);
+                connection.close();
+                continue;
             };
+            t.detach();
         }
     }
 
@@ -821,6 +905,10 @@ pub const Pop3Server = struct {
             _ = std.c.shutdown(listener.fd, std.c.SHUT.RDWR);
             listener.close();
             self.listener = null;
+        }
+        var waited_ms: usize = 0;
+        while (self.active_connections.load(.acquire) > 0 and waited_ms < 5000) : (waited_ms += 10) {
+            time_compat.sleepMs(10);
         }
     }
 
@@ -941,4 +1029,44 @@ test "POP3 sendMultiLineBody avoids spurious blank line and UIDL strips Maildir 
         out,
     );
     try testing.expectEqualStrings("12345.1.eml", database.maildirBaseName("12345.1.eml:2,RS"));
+}
+
+test "POP3 handleTop uses earliest blank line and preserves RFC 1939 separator on TOP 0" {
+    const testing = std.testing;
+    var db = try database.Database.init(testing.allocator, ":memory:");
+    defer db.deinit();
+    var backend = auth.AuthBackend.init(testing.allocator, &db);
+    defer backend.deinit();
+
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, @intCast(@as(u32, std.posix.SOCK.STREAM)), 0, &fds) != 0) return error.SocketPairFailed;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    const tmp_path = "/tmp/pop3_top_regression_test.eml";
+    {
+        var f = try fs_compat.cwd().createFile(tmp_path, .{});
+        defer f.close();
+        try f.writeAll("Subject: lf-header\n\nBody line 1\r\n\r\nBody line 2\r\n");
+    }
+    defer fs_compat.cwd().deleteFile(tmp_path) catch {};
+
+    var sess = Pop3Session.init(testing.allocator, .{ .fd = fds[0] }, &backend);
+    defer sess.deinit();
+    sess.state = .transaction;
+    try sess.messages.append(testing.allocator, .{
+        .number = 1,
+        .uid = try testing.allocator.dupe(u8, "top-1"),
+        .path = try testing.allocator.dupe(u8, tmp_path),
+        .size = 48,
+    });
+
+    try sess.handleTop(1, 0);
+    var buf: [512]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    try testing.expect(n > 0);
+    try testing.expectEqualStrings(
+        "+OK Top of message follows\r\nSubject: lf-header\r\n\r\n.\r\n",
+        buf[0..@intCast(n)],
+    );
 }
