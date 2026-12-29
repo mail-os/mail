@@ -212,6 +212,11 @@ async function journey(browser, width, colorScheme) {
     else await page.mouse.click(corner.x, corner.y)
     assert(await checkbox.isChecked(), 'The checkbox can be selected at the edge of its target')
     assert(!await heading(page, handoff).isVisible(), 'Selecting does not open the reader')
+    // A tap releases its pressed state a moment after the click. If that lands
+    // between Space down and up, Chromium drops the keyboard click.
+    await checkbox.evaluate(async (input) => {
+      while (input.matches(':active')) await new Promise(requestAnimationFrame)
+    })
     await checkbox.press('Space')
     assert(!await checkbox.isChecked(), 'Space clears the selection')
     await checkbox.press('Space')
