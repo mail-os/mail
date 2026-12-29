@@ -23,7 +23,8 @@ snapshot, ids, move = eas_suite["snapshot"], eas_suite["ids"], eas_suite["respon
 
 
 def wait_for(condition, description):
-    until = time.monotonic() + 18
+    # The worker retries a failed index write after 15 seconds.
+    until = time.monotonic() + 40
     while time.monotonic() < until:
         if condition():
             return
