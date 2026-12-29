@@ -272,6 +272,18 @@ pub const PolicySummary = struct {
     total_failure_session_count: u64,
     failure_details: []const TLSFailureReport,
     allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *const PolicySummary) void {
+        for (self.policy_string) |line| self.allocator.free(line);
+        self.allocator.free(self.policy_string);
+        self.allocator.free(self.policy_domain);
+        self.allocator.free(self.mx_host);
+        for (self.failure_details) |*failure| {
+            var owned = failure.*;
+            owned.deinit();
+        }
+        self.allocator.free(self.failure_details);
+    }
 };
 
 /// Full TLS-RPT aggregate report per RFC 8460 Section 4
@@ -287,6 +299,9 @@ pub const TLSReport = struct {
         self.allocator.free(self.organization_name);
         self.allocator.free(self.contact_info);
         self.allocator.free(self.report_id);
+        for (self.policies) |*policy| {
+            policy.deinit();
+        }
         self.allocator.free(self.policies);
     }
 };
@@ -1321,4 +1336,44 @@ test "TLSReportAggregator setOrganizationName and setContactInfo" {
 
     try testing.expect(std.mem.indexOf(u8, report, "\"organization-name\": \"My Mail Corp\"") != null);
     try testing.expect(std.mem.indexOf(u8, report, "\"contact-info\": \"admin@mymail.com\"") != null);
+}
+
+test "TLSReport deinit frees nested PolicySummary and failure allocations" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const policy_lines = try alloc.alloc([]const u8, 1);
+    policy_lines[0] = try alloc.dupe(u8, "version: STSv1");
+    const failure = try TLSFailureReport.init(
+        alloc,
+        .certificate_expired,
+        "sender.example",
+        "mx.receiver.example",
+        .sts,
+        &[_][]const u8{"version: STSv1"},
+        "expired",
+        1,
+        "",
+    );
+    const failures = try alloc.alloc(TLSFailureReport, 1);
+    failures[0] = failure;
+    const policies = try alloc.alloc(PolicySummary, 1);
+    policies[0] = .{
+        .policy_type = .sts,
+        .policy_string = policy_lines,
+        .policy_domain = try alloc.dupe(u8, "receiver.example"),
+        .mx_host = try alloc.dupe(u8, "mx.receiver.example"),
+        .total_successful_session_count = 10,
+        .total_failure_session_count = 1,
+        .failure_details = failures,
+        .allocator = alloc,
+    };
+    var report = TLSReport{
+        .organization_name = try alloc.dupe(u8, "Sender Org"),
+        .date_range = .{ .start_datetime = 1700000000, .end_datetime = 1700086400 },
+        .contact_info = try alloc.dupe(u8, "tlsrpt@sender.example"),
+        .report_id = try alloc.dupe(u8, "rep-1"),
+        .policies = policies,
+        .allocator = alloc,
+    };
+    report.deinit();
 }

@@ -24,9 +24,16 @@ const Transport = union(enum) {
     fn readChunk(self: Transport, buf: []u8) !usize {
         switch (self) {
             .plain => |fd| {
-                const n = std.c.read(fd, buf.ptr, buf.len);
-                if (n <= 0) return error.SocketReadFailed;
-                return @intCast(n);
+                while (true) {
+                    const n = std.c.read(fd, buf.ptr, buf.len);
+                    if (n < 0) {
+                        const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+                        if (err == .INTR) continue;
+                        return error.SocketReadFailed;
+                    }
+                    if (n == 0) return error.SocketReadFailed;
+                    return @intCast(n);
+                }
             },
             .tls => |s| {
                 const n = try s.read(buf);
@@ -211,8 +218,9 @@ pub fn deliverToRemote(
     ses_region: []const u8,
 ) !void {
     // Reject addresses containing CR/LF/control/quote chars before they are
-    // interpolated into SMTP commands or JSON payloads downstream.
-    if (!isSafeAddress(from) or !isSafeAddress(to)) {
+    // interpolated into SMTP commands or JSON payloads downstream. Allow empty
+    // `from` for RFC 5321 null reverse-path bounces (`MAIL FROM:<>`).
+    if (!isSafeEnvelopeFrom(from) or !isSafeAddress(to)) {
         std.log.err("Refusing delivery: unsafe characters in envelope address", .{});
         return error.InvalidAddress;
     }
@@ -225,7 +233,11 @@ pub fn deliverToRemote(
     defer if (with_headers) |m| allocator.free(m);
     var base = message_data;
     if (!hasHeader(message_data, "From:")) {
-        with_headers = try std.fmt.allocPrint(allocator, "From: {s}\r\nTo: {s}\r\n{s}", .{ from, to, message_data });
+        if (from.len == 0) {
+            with_headers = try std.fmt.allocPrint(allocator, "From: MAILER-DAEMON@{s}\r\nTo: {s}\r\n{s}", .{ our_hostname, to, message_data });
+        } else {
+            with_headers = try std.fmt.allocPrint(allocator, "From: {s}\r\nTo: {s}\r\n{s}", .{ from, to, message_data });
+        }
         base = with_headers.?;
     }
 
@@ -248,7 +260,15 @@ pub fn deliverToRemote(
 
     switch (delivery_method) {
         .direct => try deliverDirect(allocator, from, to, msg, our_hostname),
-        .ses => try deliverViaSes(allocator, from, to, msg, ses_region),
+        .ses => {
+            if (from.len == 0) {
+                const bounce_src = try std.fmt.allocPrint(allocator, "MAILER-DAEMON@{s}", .{our_hostname});
+                defer allocator.free(bounce_src);
+                try deliverViaSes(allocator, bounce_src, to, msg, ses_region);
+            } else {
+                try deliverViaSes(allocator, from, to, msg, ses_region);
+            }
+        },
     }
 }
 
@@ -479,7 +499,12 @@ fn sendAll(sock: std.posix.socket_t, data: []const u8) !void {
             std.c.send(sock, data[sent..].ptr, data.len - sent, std.c.MSG.NOSIGNAL)
         else
             std.c.write(sock, data[sent..].ptr, data.len - sent);
-        if (n <= 0) return error.SocketWriteFailed;
+        if (n < 0) {
+            const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+            if (err == .INTR) continue;
+            return error.SocketWriteFailed;
+        }
+        if (n == 0) return error.SocketWriteFailed;
         sent += @intCast(n);
     }
 }
@@ -635,6 +660,13 @@ fn deliverViaSes(
 fn hasHeader(data: []const u8, header: []const u8) bool {
     var pos: usize = 0;
     while (pos < data.len) {
+        // Empty line = end of headers (including at pos == 0 when body has no headers)
+        if (data[pos] == '\n' or
+            (pos + 1 < data.len and data[pos] == '\r' and data[pos + 1] == '\n'))
+        {
+            break;
+        }
+
         if (pos + header.len <= data.len) {
             if (std.ascii.startsWithIgnoreCase(data[pos..], header)) {
                 return true;
@@ -643,14 +675,7 @@ fn hasHeader(data: []const u8, header: []const u8) bool {
 
         // Find next line
         while (pos < data.len and data[pos] != '\n') : (pos += 1) {}
-        pos += 1;
-
-        // Empty line = end of headers
-        if (pos < data.len and (data[pos] == '\n' or
-            (pos + 1 < data.len and data[pos] == '\r' and data[pos + 1] == '\n')))
-        {
-            break;
-        }
+        if (pos < data.len) pos += 1;
     }
     return false;
 }
@@ -687,4 +712,15 @@ test "only a reply about the address itself ends the attempts" {
     try testing.expect(!recipientRefusedForGood("550 Requested action not taken"));
     try testing.expect(!recipientRefusedForGood("550 5.2.10 something else"));
     try testing.expect(!recipientRefusedForGood(""));
+}
+
+test "hasHeader stops at leading blank line and never matches body" {
+    const testing = std.testing;
+    try testing.expect(!hasHeader("\r\nFrom: spoofed@example.com\r\n", "From:"));
+    try testing.expect(!hasHeader("\nFrom: spoofed@example.com\n", "From:"));
+    try testing.expect(hasHeader("From: real@example.com\r\n\r\nBody", "From:"));
+    try testing.expect(!hasHeader("Subject: hi\r\n\r\nFrom: body@example.com", "From:"));
+    try testing.expect(isSafeEnvelopeFrom(""));
+    try testing.expect(isSafeEnvelopeFrom("user@example.com"));
+    try testing.expect(!isSafeEnvelopeFrom("bad\r\n@example.com"));
 }

@@ -249,11 +249,24 @@ pub const Plan = struct {
         if (headers.forwarded) return;
         const forward_config = if (config != null and !config.?.catch_all) config else null;
         for (try forwardDestinations(a, user, from)) |recipient| {
-            const mailbox = if (isLocal(recipient, hostname, config)) resolveMailbox(a, self.db, forward_config, recipient) catch |err| switch (err) {
+            const local = isLocal(recipient, hostname, config);
+            // Guard external forwards against bouncing/auto-submitted backscatter.
+            if (!local and (from.len == 0 or headers.automatic)) continue;
+            const mailbox = if (local) resolveMailbox(a, self.db, forward_config, recipient) catch |err| switch (err) {
                 error.UnknownLocalMailbox => continue,
                 else => return err,
             } else "";
-            if (!std.mem.eql(u8, mailbox, user)) try self.addForward(primary, recipient, mailbox, sender, false);
+            if (local and std.mem.eql(u8, mailbox, user)) continue;
+            var duplicate = false;
+            for (self.targets.items) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing.recipient, recipient) or
+                    (local and std.mem.eql(u8, existing.mailbox, mailbox)))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) try self.addForward(primary, recipient, mailbox, sender, false);
         }
         if (from.len == 0 or headers.automatic) return;
         const verified = (try self.db.verifiedForward(a, user)) orelse return;
@@ -318,6 +331,14 @@ pub const Plan = struct {
     }
 };
 
+fn forwardsJsonPath() []const u8 {
+    if (std.c.getenv("MAIL_FORWARDS_PATH")) |p| {
+        const value = std.mem.sliceTo(p, 0);
+        if (value.len > 0) return value;
+    }
+    return "forwards.json";
+}
+
 fn forwardDestinations(a: Allocator, user: []const u8, from: []const u8) ![]const []const u8 {
     var targets: std.ArrayList([]const u8) = .empty;
     if (fs.readFileAlloc(a, "forwards.sieve")) |source| {
@@ -340,13 +361,23 @@ fn forwardDestinations(a: Allocator, user: []const u8, from: []const u8) ![]cons
             }
         }
     } else |_| {
-        const source = fs.readFileAlloc(a, "forwards.json") catch return &.{};
+        const source = fs.readFileAlloc(a, forwardsJsonPath()) catch return &.{};
         const parsed = std.json.parseFromSlice(std.json.Value, a, source, .{}) catch return &.{};
         defer parsed.deinit();
         if (parsed.value != .object) return &.{};
-        const destinations = parsed.value.object.get(user) orelse return &.{};
-        if (destinations != .array) return &.{};
-        for (destinations.array.items) |target| if (target == .string) try targets.append(a, try a.dupe(u8, target.string));
+        var destinations: ?std.json.Value = parsed.value.object.get(user);
+        if (destinations == null) {
+            var it = parsed.value.object.iterator();
+            while (it.next()) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, user)) {
+                    destinations = entry.value_ptr.*;
+                    break;
+                }
+            }
+        }
+        const list = destinations orelse return &.{};
+        if (list != .array) return &.{};
+        for (list.array.items) |target| if (target == .string) try targets.append(a, try a.dupe(u8, target.string));
     }
     return targets.items;
 }

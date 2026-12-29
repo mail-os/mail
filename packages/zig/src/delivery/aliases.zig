@@ -49,12 +49,15 @@ fn clearLocked() void {
 }
 
 fn loadLocked() void {
-    clearLocked();
-    map = std.StringHashMap([]const u8).init(gpa);
-
-    const content = fs_compat.readFileAlloc(gpa, aliasesPath()) catch return;
+    const content = fs_compat.readFileAlloc(gpa, aliasesPath()) catch {
+        // Keep the existing alias table intact on a transient read error;
+        // only initialize an empty map on the first load when no file exists.
+        if (map == null) map = std.StringHashMap([]const u8).init(gpa);
+        return;
+    };
     defer gpa.free(content);
 
+    var next_map = std.StringHashMap([]const u8).init(gpa);
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
@@ -64,12 +67,12 @@ fn loadLocked() void {
         const target = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (alias.len == 0 or target.len == 0) continue;
 
-        const alias_copy = gpa.dupe(u8, alias) catch continue;
+        const alias_copy = std.ascii.allocLowerString(gpa, alias) catch continue;
         const target_copy = gpa.dupe(u8, target) catch {
             gpa.free(alias_copy);
             continue;
         };
-        const gop = map.?.getOrPut(alias_copy) catch {
+        const gop = next_map.getOrPut(alias_copy) catch {
             gpa.free(alias_copy);
             gpa.free(target_copy);
             continue;
@@ -81,6 +84,21 @@ fn loadLocked() void {
         }
         gop.value_ptr.* = target_copy;
     }
+
+    clearLocked();
+    map = next_map;
+}
+
+fn lookupCaseInsensitive(m: std.StringHashMap([]const u8), key: []const u8) ?[]const u8 {
+    if (m.get(key)) |v| return v;
+    var lower_buf: [256]u8 = undefined;
+    if (key.len <= lower_buf.len) {
+        const lower = std.ascii.lowerString(&lower_buf, key);
+        return m.get(lower);
+    }
+    const lower = std.ascii.allocLowerString(gpa, key) catch return null;
+    defer gpa.free(lower);
+    return m.get(lower);
 }
 
 fn resolveLocked(local_part: []const u8) []const u8 {
@@ -92,7 +110,7 @@ fn resolveLocked(local_part: []const u8) []const u8 {
     var current = local_part;
     var hops: usize = 0;
     while (hops < max_hops) : (hops += 1) {
-        const next = map.?.get(current) orelse return current;
+        const next = lookupCaseInsensitive(map.?, current) orelse return current;
         current = next;
     }
     return current;
@@ -152,6 +170,7 @@ test "alias file parsing and chains" {
     mutex.unlock();
 
     try testing.expectEqualStrings("chris", (try resolve(arena.allocator(), "postmaster")));
+    try testing.expectEqualStrings("chris", (try resolve(arena.allocator(), "POSTMASTER")));
     try testing.expectEqualStrings("chris", (try resolve(arena.allocator(), "abuse"))); // chain: abuse -> postmaster -> chris
     try testing.expectEqualStrings("chris", (try resolve(arena.allocator(), "tlsrpt")));
     try testing.expectEqualStrings("nobody-aliased", (try resolve(arena.allocator(), "nobody-aliased")));

@@ -300,8 +300,11 @@ pub const MessageQueue = struct {
         _ = self.index.remove(msg.id);
         _ = self.messages.swapRemove(i);
         if (i < self.messages.items.len) {
-            // The previously-last message now lives at index i.
-            self.index.put(self.allocator, self.messages.items[i].id, i) catch {};
+            // The previously-last message is already in `self.index`; update its
+            // slot in-place so swapRemove cannot silently desync on OOM.
+            if (self.index.getPtr(self.messages.items[i].id)) |slot| {
+                slot.* = i;
+            }
         }
         msg.deinit(self.allocator);
         self.allocator.destroy(msg);
@@ -368,6 +371,15 @@ pub const MessageQueue = struct {
         const msg = self.messages.items[i];
         const now = time_compat.timestamp();
 
+        if (msg.attempts >= msg.max_attempts) {
+            // Permanent failure: never re-queue as `.retry` if DB cleanup fails.
+            msg.status = .failed;
+            msg.updated_at = now;
+            try self.deleteFromDB(id, false);
+            self.removeAt(i);
+            return .permanent;
+        }
+
         // A failed allocation or disk update must release the worker's claim.
         // Keep the prior owned error string, but make this message retryable.
         errdefer {
@@ -382,21 +394,14 @@ pub const MessageQueue = struct {
         updated.error_message = next_error;
         updated.updated_at = now;
 
-        if (msg.attempts >= msg.max_attempts) {
-            try self.deleteFromDB(id, false);
-            self.removeAt(i);
-            self.allocator.free(next_error);
-            return .permanent;
-        } else {
-            const backoff_exp: u32 = @min(msg.attempts, 16);
-            const backoff_seconds: i64 = @as(i64, @intCast(std.math.pow(u32, 2, backoff_exp))) * 60;
-            updated.status = .retry;
-            updated.next_retry = now + backoff_seconds;
-            try self.persistMessage(&updated);
-            if (msg.error_message) |old| self.allocator.free(old);
-            msg.* = updated;
-            return .scheduled;
-        }
+        const backoff_exp: u32 = @min(msg.attempts, 16);
+        const backoff_seconds: i64 = @as(i64, @intCast(std.math.pow(u32, 2, backoff_exp))) * 60;
+        updated.status = .retry;
+        updated.next_retry = now + backoff_seconds;
+        try self.persistMessage(&updated);
+        if (msg.error_message) |old| self.allocator.free(old);
+        msg.* = updated;
+        return .scheduled;
     }
 
     pub fn markRejected(self: *MessageQueue, id: []const u8) !void {
@@ -404,10 +409,10 @@ pub const MessageQueue = struct {
         defer self.mutex.unlock();
         const i = self.index.get(id) orelse return error.MessageNotFound;
         const msg = self.messages.items[i];
-        errdefer {
-            msg.status = .retry;
-            msg.next_retry = time_compat.timestamp() + 60;
-        }
+        // A permanently rejected message (5xx) must not re-enter `.retry` on a
+        // transient DB error, which would re-deliver to a refusing peer.
+        msg.status = .failed;
+        msg.updated_at = time_compat.timestamp();
         try self.deleteFromDB(id, false);
         self.removeAt(i);
     }
