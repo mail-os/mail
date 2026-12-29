@@ -30,6 +30,8 @@ pub const RateLimiter = struct {
 
     /// Run an inline sweep after this many checkAndIncrement* calls.
     const sweep_every_ops: u32 = 4096;
+    /// Hard cap per counter map to prevent unbounded memory growth under flood load.
+    const max_entries_per_map: usize = 65_536;
 
     pub fn init(allocator: std.mem.Allocator, window_seconds: u64, max_requests: u32, max_requests_per_user: u32, cleanup_interval_seconds: u64) RateLimiter {
         return RateLimiter{
@@ -127,6 +129,7 @@ pub const RateLimiter = struct {
             counter.last_request = now;
             window_start = counter.window_start;
         } else {
+            self.ensureMapCapacityLocked(&self.auth_counters, now, self.auth_window_seconds);
             const key = try self.allocator.dupe(u8, ip);
             errdefer self.allocator.free(key);
             try self.auth_counters.put(key, .{ .count = 1, .window_start = now, .last_request = now });
@@ -174,6 +177,7 @@ pub const RateLimiter = struct {
             }
         } else {
             // New IP
+            self.ensureMapCapacityLocked(&self.ip_counters, now, @intCast(self.window_seconds));
             const ip_copy = try self.allocator.dupe(u8, ip);
             errdefer self.allocator.free(ip_copy);
             try self.ip_counters.put(ip_copy, RateCounter{
@@ -218,6 +222,7 @@ pub const RateLimiter = struct {
             }
         } else {
             // New user
+            self.ensureMapCapacityLocked(&self.user_counters, now, @intCast(self.window_seconds));
             const user_copy = try self.allocator.dupe(u8, user);
             errdefer self.allocator.free(user_copy);
             try self.user_counters.put(user_copy, RateCounter{
@@ -233,6 +238,44 @@ pub const RateLimiter = struct {
     /// (one per unique client IP / user, forever) can't grow unboundedly
     /// even when no background cleanup thread is running. Caller holds the
     /// mutex.
+    fn ensureMapCapacityLocked(
+        self: *RateLimiter,
+        map: *std.StringHashMap(RateCounter),
+        now: i64,
+        window_secs: i64,
+    ) void {
+        if (map.count() < max_entries_per_map) return;
+
+        // First evict stale entries from this map
+        const cutoff = now - window_secs * 2;
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(self.allocator);
+
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.last_request < cutoff) {
+                to_remove.append(self.allocator, entry.key_ptr.*) catch break;
+            }
+        }
+        for (to_remove.items) |k| {
+            if (map.fetchRemove(k)) |removed| self.allocator.free(removed.key);
+        }
+
+        // Under active flood where all keys are recent, evict an arbitrary batch
+        if (map.count() >= max_entries_per_map) {
+            to_remove.clearRetainingCapacity();
+            const target = max_entries_per_map / 8;
+            var kit = map.keyIterator();
+            while (kit.next()) |k| {
+                to_remove.append(self.allocator, k.*) catch break;
+                if (to_remove.items.len >= target) break;
+            }
+            for (to_remove.items) |k| {
+                if (map.fetchRemove(k)) |removed| self.allocator.free(removed.key);
+            }
+        }
+    }
+
     fn maybeSweepLocked(self: *RateLimiter, now: i64) void {
         self.ops_since_sweep +%= 1;
         if (self.ops_since_sweep < sweep_every_ops) return;

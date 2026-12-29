@@ -21,6 +21,7 @@ pub const Greylist = struct {
     initial_delay: i64 = 300, // 5 minutes - initial block period
     retry_window: i64 = 14400, // 4 hours - window for retries
     auto_whitelist_after: i64 = 36 * 86400, // 36 days - permanent whitelist
+    max_entries: usize = 100_000,
 
     const GreylistEntry = struct {
         first_seen: i64,
@@ -96,8 +97,10 @@ pub const Greylist = struct {
             try stmt.bind(1, cutoff);
 
             while (try stmt.step()) {
+                if (self.entries.count() >= self.max_entries) break;
                 const key = stmt.columnText(0);
                 const key_copy = try self.allocator.dupe(u8, key);
+                errdefer self.allocator.free(key_copy);
 
                 try self.entries.put(key_copy, .{
                     .first_seen = stmt.columnInt64(1),
@@ -180,6 +183,36 @@ pub const Greylist = struct {
         return ip_addr;
     }
 
+    fn evictIfFullLocked(self: *Greylist, now: i64) void {
+        if (self.entries.count() < self.max_entries) return;
+        const cutoff = now - self.auto_whitelist_after - self.retry_window;
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(self.allocator);
+
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.last_seen < cutoff) {
+                to_remove.append(self.allocator, kv.key_ptr.*) catch break;
+            }
+        }
+        for (to_remove.items) |k| {
+            if (self.entries.fetchRemove(k)) |removed| self.allocator.free(removed.key);
+        }
+
+        if (self.entries.count() >= self.max_entries) {
+            to_remove.clearRetainingCapacity();
+            const target = @max(@as(usize, 1), self.max_entries / 10);
+            var kit = self.entries.keyIterator();
+            while (kit.next()) |k| {
+                to_remove.append(self.allocator, k.*) catch break;
+                if (to_remove.items.len >= target) break;
+            }
+            for (to_remove.items) |k| {
+                if (self.entries.fetchRemove(k)) |removed| self.allocator.free(removed.key);
+            }
+        }
+    }
+
     /// Check if a mail triplet (IP, sender, recipient) should be allowed
     /// Returns true if allowed, false if should be temporarily rejected
     pub fn checkTriplet(
@@ -196,69 +229,72 @@ pub const Greylist = struct {
         );
         defer self.allocator.free(key);
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
         const now = time_compat.timestamp();
+        var allowed_result = false;
+        var persist_entry: ?GreylistEntry = null;
 
-        if (self.entries.get(key)) |entry| {
-            // Entry exists - check if it should be allowed
-            const time_since_first = now - entry.first_seen;
-            _ = now - entry.last_seen; // time_since_last not currently used
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-            if (entry.allowed) {
-                // Already whitelisted - update last seen
-                var updated_entry = entry;
-                updated_entry.last_seen = now;
-                try self.updateEntry(key, updated_entry, now);
-                return true;
-            }
+            if (self.entries.get(key)) |entry| {
+                // Entry exists - check if it should be allowed
+                const time_since_first = now - entry.first_seen;
 
-            // If retry window has elapsed without a timely retry, reset the triplet.
-            if (time_since_first > self.retry_window) {
-                const reset_entry = GreylistEntry{
+                if (entry.allowed) {
+                    var updated_entry = entry;
+                    updated_entry.last_seen = now;
+                    persist_entry = self.updateEntryLocked(key, updated_entry, now);
+                    allowed_result = true;
+                } else if (time_since_first > self.retry_window) {
+                    // If retry window has elapsed without a timely retry, reset the triplet.
+                    const reset_entry = GreylistEntry{
+                        .first_seen = now,
+                        .last_seen = now,
+                        .allowed = false,
+                        .retry_count = 1,
+                    };
+                    persist_entry = self.updateEntryLocked(key, reset_entry, now);
+                    allowed_result = false;
+                } else if (time_since_first >= self.initial_delay) {
+                    // Delay has passed - allow and update
+                    var updated_entry = entry;
+                    updated_entry.allowed = true;
+                    updated_entry.retry_count +|= 1;
+                    updated_entry.last_seen = now;
+                    persist_entry = self.updateEntryLocked(key, updated_entry, now);
+                    allowed_result = true;
+                } else {
+                    // Still within initial delay - reject but update retry count
+                    var updated_entry = entry;
+                    updated_entry.retry_count +|= 1;
+                    updated_entry.last_seen = now;
+                    persist_entry = self.updateEntryLocked(key, updated_entry, now);
+                    allowed_result = false;
+                }
+            } else {
+                // New triplet - add to greylist and reject
+                self.evictIfFullLocked(now);
+                const stored_key = try self.allocator.dupe(u8, key);
+                errdefer self.allocator.free(stored_key);
+                const new_entry = GreylistEntry{
                     .first_seen = now,
                     .last_seen = now,
                     .allowed = false,
                     .retry_count = 1,
                 };
-                try self.updateEntry(key, reset_entry, now);
-                return false;
+                try self.entries.put(stored_key, new_entry);
+                persist_entry = new_entry;
+                allowed_result = false;
             }
-
-            // Check if initial delay has passed
-            if (time_since_first >= self.initial_delay) {
-                // Delay has passed - allow and update
-                var updated_entry = entry;
-                updated_entry.allowed = true;
-                updated_entry.retry_count +|= 1;
-                updated_entry.last_seen = now;
-                try self.updateEntry(key, updated_entry, now);
-                return true;
-            }
-
-            // Still within initial delay - reject but update retry count
-            var updated_entry = entry;
-            updated_entry.retry_count +|= 1;
-            updated_entry.last_seen = now;
-            try self.updateEntry(key, updated_entry, now);
-            return false;
-        } else {
-            // New triplet - add to greylist and reject
-            const stored_key = try self.allocator.dupe(u8, key);
-            const new_entry = GreylistEntry{
-                .first_seen = now,
-                .last_seen = now,
-                .allowed = false,
-                .retry_count = 1,
-            };
-            try self.entries.put(stored_key, new_entry);
-
-            // Persist to database
-            try self.persistEntry(key, new_entry);
-
-            return false;
         }
+
+        // Persist to database outside the mutex
+        if (persist_entry) |entry_to_save| {
+            try self.persistEntry(key, entry_to_save);
+        }
+
+        return allowed_result;
     }
 
     /// Immediately whitelist a triplet, bypassing the initial delay. Used for
@@ -278,29 +314,36 @@ pub const Greylist = struct {
         );
         defer self.allocator.free(key);
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
         const now = time_compat.timestamp();
+        var persist_entry: GreylistEntry = undefined;
 
-        if (self.entries.getPtr(key)) |entry| {
-            entry.allowed = true;
-            entry.last_seen = now;
-            try self.persistEntry(key, entry.*);
-        } else {
-            const stored_key = try self.allocator.dupe(u8, key);
-            const new_entry = GreylistEntry{
-                .first_seen = now,
-                .last_seen = now,
-                .allowed = true,
-                .retry_count = 1,
-            };
-            try self.entries.put(stored_key, new_entry);
-            try self.persistEntry(key, new_entry);
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            if (self.entries.getPtr(key)) |entry| {
+                entry.allowed = true;
+                entry.last_seen = now;
+                persist_entry = entry.*;
+            } else {
+                self.evictIfFullLocked(now);
+                const stored_key = try self.allocator.dupe(u8, key);
+                errdefer self.allocator.free(stored_key);
+                const new_entry = GreylistEntry{
+                    .first_seen = now,
+                    .last_seen = now,
+                    .allowed = true,
+                    .retry_count = 1,
+                };
+                try self.entries.put(stored_key, new_entry);
+                persist_entry = new_entry;
+            }
         }
+
+        try self.persistEntry(key, persist_entry);
     }
 
-    fn updateEntry(self: *Greylist, key: []const u8, entry: GreylistEntry, now: i64) !void {
+    fn updateEntryLocked(self: *Greylist, key: []const u8, entry: GreylistEntry, now: i64) ?GreylistEntry {
         // Check if should be auto-whitelisted
         const time_since_first = now - entry.first_seen;
         var updated = entry;
@@ -312,37 +355,40 @@ pub const Greylist = struct {
 
         if (self.entries.getPtr(key)) |val_ptr| {
             val_ptr.* = updated;
-            try self.persistEntry(key, updated);
+            return updated;
         }
+        return null;
     }
 
     /// Clean up old entries to prevent memory growth
     pub fn cleanup(self: *Greylist) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
         const now = time_compat.timestamp();
         const cutoff = now - self.auto_whitelist_after - self.retry_window;
 
-        var to_remove: std.ArrayList([]const u8) = .empty;
-        defer to_remove.deinit(self.allocator);
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-        // Find entries to remove
-        var it = self.entries.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.last_seen < cutoff) {
-                try to_remove.append(self.allocator, kv.key_ptr.*);
+            var to_remove: std.ArrayList([]const u8) = .empty;
+            defer to_remove.deinit(self.allocator);
+
+            // Find entries to remove
+            var it = self.entries.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.last_seen < cutoff) {
+                    try to_remove.append(self.allocator, kv.key_ptr.*);
+                }
+            }
+
+            // Remove old entries from memory
+            for (to_remove.items) |key| {
+                if (self.entries.fetchRemove(key)) |removed| {
+                    self.allocator.free(removed.key);
+                }
             }
         }
 
-        // Remove old entries from memory
-        for (to_remove.items) |key| {
-            if (self.entries.fetchRemove(key)) |removed| {
-                self.allocator.free(removed.key);
-            }
-        }
-
-        // Cleanup database
+        // Cleanup database outside the mutex
         try self.cleanupDB(cutoff);
     }
 

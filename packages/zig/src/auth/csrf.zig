@@ -55,6 +55,7 @@ pub const CSRFManager = struct {
         const encoder = std.base64.url_safe_no_pad.Encoder;
         const token_b64_len = encoder.calcSize(TOKEN_LENGTH);
         const token = try self.allocator.alloc(u8, token_b64_len);
+        errdefer self.allocator.free(token);
         const encoded = encoder.encode(token, &token_bytes);
 
         const now = time_compat.timestamp();
@@ -69,7 +70,9 @@ pub const CSRFManager = struct {
         }
 
         // Store token with expiration
-        try self.tokens.put(try self.allocator.dupe(u8, encoded), .{
+        const key_copy = try self.allocator.dupe(u8, encoded);
+        errdefer self.allocator.free(key_copy);
+        try self.tokens.put(key_copy, .{
             .expires_at = expires_at,
             .used = false,
         });

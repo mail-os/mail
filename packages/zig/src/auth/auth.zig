@@ -8,6 +8,7 @@ const security = @import("security.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const mutex_compat = @import("../core/mutex_compat.zig");
 const mailbox_domains = @import("../core/mailbox_domains.zig");
+const log_safe = @import("../core/log_safe.zig");
 
 /// Get current unix timestamp in seconds
 fn getCurrentTimestamp() i64 {
@@ -252,10 +253,14 @@ pub const AuthBackend = struct {
         fn key(self: *VerifyCache, username: []const u8, pass: []const u8, stored_hash: []const u8) [32]u8 {
             var h = Sha256.init(.{});
             h.update(&self.salt);
+            const ulen = std.mem.toBytes(std.mem.nativeToLittle(u64, username.len));
+            h.update(&ulen);
             h.update(username);
-            h.update(&[_]u8{0});
+            const plen = std.mem.toBytes(std.mem.nativeToLittle(u64, pass.len));
+            h.update(&plen);
             h.update(pass);
-            h.update(&[_]u8{0});
+            const hlen = std.mem.toBytes(std.mem.nativeToLittle(u64, stored_hash.len));
+            h.update(&hlen);
             h.update(stored_hash);
             var out: [32]u8 = undefined;
             h.final(&out);
@@ -530,6 +535,7 @@ pub const AuthBackend = struct {
         // Decode credentials
         const creds = try decodeBasicAuthCredentials(self.allocator, encoded);
         defer {
+            std.crypto.secureZero(u8, @constCast(creds.password));
             self.allocator.free(creds.username);
             self.allocator.free(creds.password);
         }
@@ -561,8 +567,9 @@ pub const AuthBackend = struct {
         var params = try parseDigestAuthHeader(self.allocator, auth_header[7..]);
         defer params.deinit(self.allocator);
 
-        // SECURITY: Only log username, never log hashes, nonces, or responses
-        log.info("Digest auth: attempt for user={s}", .{params.username});
+        // SECURITY: Only log sanitized username, never log hashes, nonces, or responses
+        var safe_user_buf: log_safe.Buffer = undefined;
+        log.info("Digest auth: attempt for user={s}", .{log_safe.account(&safe_user_buf, params.username)});
 
         // Verify realm matches (constant-time to avoid leaking realm info)
         if (params.realm.len != realm.len or !constantTimeEql(params.realm, realm)) {
@@ -630,21 +637,26 @@ pub const AuthBackend = struct {
 
         // Compute HA2 = Hash(method:uri)
         var ha2_input_buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &ha2_input_buf);
         const ha2_input = std.fmt.bufPrint(&ha2_input_buf, "{s}:{s}", .{ method, params.uri }) catch return null;
 
         var ha2_hex: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &ha2_hex);
         if (use_sha256) {
             var ha2_hash: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &ha2_hash);
             Sha256.hash(ha2_input, &ha2_hash, .{});
             bytesToHex(&ha2_hash, &ha2_hex);
         } else {
             var ha2_hash: [16]u8 = undefined;
+            defer std.crypto.secureZero(u8, &ha2_hash);
             std.crypto.hash.Md5.hash(ha2_input, &ha2_hash, .{});
             bytesToHex(&ha2_hash, ha2_hex[0..32]);
         }
 
         // Compute expected response based on qop
         var expected_response_buf: [1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &expected_response_buf);
         var expected_response: []const u8 = undefined;
 
         if (params.qop) |qop| {
@@ -669,19 +681,18 @@ pub const AuthBackend = struct {
 
         // Hash the expected response string
         var expected_hex: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &expected_hex);
         if (use_sha256) {
             var expected_hash: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &expected_hash);
             Sha256.hash(expected_response, &expected_hash, .{});
             bytesToHex(&expected_hash, &expected_hex);
         } else {
             var expected_hash: [16]u8 = undefined;
+            defer std.crypto.secureZero(u8, &expected_hash);
             std.crypto.hash.Md5.hash(expected_response, &expected_hash, .{});
             bytesToHex(&expected_hash, expected_hex[0..32]);
         }
-
-        // SECURITY: Zero the intermediate buffers containing hash material
-        @memset(&ha2_input_buf, 0);
-        @memset(&expected_response_buf, 0);
 
         // Normalize client response to lowercase
         var client_response_lower: [64]u8 = undefined;
@@ -1009,20 +1020,51 @@ pub const ResetRateLimiter = struct {
     /// Record an attempt
     pub fn recordAttempt(self: *ResetRateLimiter, identifier: []const u8) !void {
         const now = getCurrentTimestamp();
+        const max_attempts_entries: usize = 10_000;
 
-        const result = try self.attempts.getOrPut(identifier);
-        if (result.found_existing) {
-            result.value_ptr.count += 1;
-            result.value_ptr.last_attempt = now;
-        } else {
-            result.key_ptr.* = try self.allocator.dupe(u8, identifier);
-            result.value_ptr.* = .{
-                .count = 1,
-                .first_attempt = now,
-                .last_attempt = now,
-                .locked_until = null,
-            };
+        if (self.attempts.getPtr(identifier)) |info| {
+            info.count += 1;
+            info.last_attempt = now;
+            return;
         }
+
+        // Bound map growth under flood load by sweeping expired windows first
+        if (self.attempts.count() >= max_attempts_entries) {
+            var stale: std.ArrayList([]const u8) = .empty;
+            defer stale.deinit(self.allocator);
+            var it = self.attempts.iterator();
+            while (it.next()) |entry| {
+                const locked_expired = if (entry.value_ptr.locked_until) |lu| now >= lu else true;
+                if (locked_expired and now - entry.value_ptr.first_attempt >= 3600) {
+                    stale.append(self.allocator, entry.key_ptr.*) catch break;
+                }
+            }
+            for (stale.items) |k| {
+                if (self.attempts.fetchRemove(k)) |removed| self.allocator.free(removed.key);
+            }
+            if (self.attempts.count() >= max_attempts_entries) {
+                var evict: std.ArrayList([]const u8) = .empty;
+                defer evict.deinit(self.allocator);
+                var it2 = self.attempts.keyIterator();
+                while (it2.next()) |k| {
+                    evict.append(self.allocator, k.*) catch break;
+                    if (evict.items.len >= max_attempts_entries / 10) break;
+                }
+                for (evict.items) |k| {
+                    if (self.attempts.fetchRemove(k)) |removed| self.allocator.free(removed.key);
+                }
+            }
+        }
+
+        // Duplicate key before inserting so an OOM cannot leave a dangling entry
+        const key_copy = try self.allocator.dupe(u8, identifier);
+        errdefer self.allocator.free(key_copy);
+        try self.attempts.put(key_copy, .{
+            .count = 1,
+            .first_attempt = now,
+            .last_attempt = now,
+            .locked_until = null,
+        });
     }
 
     /// Clear attempts for an identifier (after successful reset)
@@ -1053,6 +1095,7 @@ pub const PasswordResetManager = struct {
     tokens: std.StringHashMap(ResetToken),
     config: ResetConfig,
     audit_callback: ?*const fn (event: AuditEvent) void,
+    mutex: mutex_compat.Mutex = .{},
 
     pub const ResetConfig = struct {
         token_expiry_minutes: u32 = 30,
@@ -1094,6 +1137,9 @@ pub const PasswordResetManager = struct {
     }
 
     pub fn deinit(self: *PasswordResetManager) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         var iter = self.tokens.iterator();
         while (iter.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -1106,6 +1152,8 @@ pub const PasswordResetManager = struct {
 
     /// Set audit callback
     pub fn setAuditCallback(self: *PasswordResetManager, callback: *const fn (AuditEvent) void) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         self.audit_callback = callback;
     }
 
@@ -1117,31 +1165,39 @@ pub const PasswordResetManager = struct {
     ) !ResetRequestResult {
         const now = getCurrentTimestamp();
 
-        // Check rate limiting by email
-        const rate_result = self.rate_limiter.checkAllowed(email);
-        if (!rate_result.allowed) {
-            self.emitAudit(.{
-                .event_type = .rate_limited,
-                .username = "",
-                .email = email,
-                .ip_address = ip_address,
-                .success = false,
-                .details = "Rate limit exceeded",
-                .timestamp = now,
-            });
-
-            return ResetRequestResult{
-                .success = false,
-                .token = null,
-                .error_code = .rate_limited,
-                .retry_after = rate_result.retry_after,
+        // Check rate limiting by email under mutex
+        {
+            self.mutex.lock();
+            const rate_result = self.rate_limiter.checkAllowed(email);
+            if (!rate_result.allowed) {
+                const cb = self.audit_callback;
+                self.mutex.unlock();
+                if (cb) |callback| {
+                    callback(.{
+                        .event_type = .rate_limited,
+                        .username = "",
+                        .email = email,
+                        .ip_address = ip_address,
+                        .success = false,
+                        .details = "Rate limit exceeded",
+                        .timestamp = now,
+                    });
+                }
+                return ResetRequestResult{
+                    .success = false,
+                    .token = null,
+                    .error_code = .rate_limited,
+                    .retry_after = rate_result.retry_after,
+                };
+            }
+            self.rate_limiter.recordAttempt(email) catch |err| {
+                self.mutex.unlock();
+                return err;
             };
+            self.mutex.unlock();
         }
 
-        // Record attempt
-        try self.rate_limiter.recordAttempt(email);
-
-        // Look up user by email
+        // Look up user by email outside the mutex
         const user = self.db.getUserByEmail(email) catch |err| {
             if (err == database.DatabaseError.NotFound) {
                 // Don't reveal that email doesn't exist - return success anyway
@@ -1168,37 +1224,53 @@ pub const PasswordResetManager = struct {
         var token_hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(&token_bytes, &token_hash, .{});
 
+        const username_copy = try self.allocator.dupe(u8, user.username);
+        errdefer self.allocator.free(username_copy);
+        const email_copy = try self.allocator.dupe(u8, email);
+        errdefer self.allocator.free(email_copy);
+        const ip_copy = if (ip_address) |ip| try self.allocator.dupe(u8, ip) else null;
+        errdefer if (ip_copy) |ip| self.allocator.free(ip);
+
         const token = ResetToken{
             .token = token_bytes,
             .token_hash = token_hash,
-            .username = try self.allocator.dupe(u8, user.username),
-            .email = try self.allocator.dupe(u8, email),
+            .username = username_copy,
+            .email = email_copy,
             .created_at = now,
             .expires_at = now + @as(i64, self.config.token_expiry_minutes) * 60,
             .used = false,
-            .ip_address = if (ip_address) |ip| try self.allocator.dupe(u8, ip) else null,
+            .ip_address = ip_copy,
         };
 
-        // Opportunistic sweep: nothing calls cleanupExpiredTokens
-        // periodically, so expired/used tokens would otherwise accumulate
-        // until process restart.
-        if (self.tokens.count() >= 1024) _ = self.cleanupExpiredTokens();
-
-        // Store token (keyed by hash)
         var hash_hex: [64]u8 = undefined;
         bytesToHex(&token_hash, &hash_hex);
         const key = try self.allocator.dupe(u8, &hash_hex);
-        try self.tokens.put(key, token);
+        errdefer self.allocator.free(key);
 
-        self.emitAudit(.{
-            .event_type = .reset_requested,
-            .username = user.username,
-            .email = email,
-            .ip_address = ip_address,
-            .success = true,
-            .details = null,
-            .timestamp = now,
-        });
+        const cb = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            // Opportunistic sweep: nothing calls cleanupExpiredTokens
+            // periodically, so expired/used tokens would otherwise accumulate
+            // until process restart.
+            if (self.tokens.count() >= 1024) _ = self.cleanupExpiredTokensLocked();
+
+            try self.tokens.put(key, token);
+            break :blk self.audit_callback;
+        };
+
+        if (cb) |callback| {
+            callback(.{
+                .event_type = .reset_requested,
+                .username = user.username,
+                .email = email,
+                .ip_address = ip_address,
+                .success = true,
+                .details = null,
+                .timestamp = now,
+            });
+        }
 
         return ResetRequestResult{
             .success = true,
@@ -1240,81 +1312,128 @@ pub const PasswordResetManager = struct {
         var hash_hex: [64]u8 = undefined;
         bytesToHex(&token_hash, &hash_hex);
 
-        // Look up token
-        const token_ptr = self.tokens.getPtr(&hash_hex) orelse {
-            return ResetCompleteResult{
-                .success = false,
-                .error_code = .invalid_token,
-            };
-        };
+        // Validate new password before claiming the token
+        const password_valid = self.validatePassword(new_password);
+        defer if (password_valid.issues.len > 0) self.allocator.free(password_valid.issues);
 
-        // Check if valid
-        if (!token_ptr.isValid(now)) {
-            if (token_ptr.isExpired(now)) {
-                self.emitAudit(.{
-                    .event_type = .token_expired,
-                    .username = token_ptr.username,
-                    .email = token_ptr.email,
-                    .ip_address = ip_address,
+        // Atomically verify and claim the token under the mutex before running KDF/DB I/O
+        var claimed_username: []u8 = undefined;
+        var claimed_email: []u8 = undefined;
+        var cb: ?*const fn (AuditEvent) void = null;
+        {
+            self.mutex.lock();
+            const token_ptr = self.tokens.getPtr(&hash_hex) orelse {
+                self.mutex.unlock();
+                return ResetCompleteResult{
                     .success = false,
-                    .details = "Token expired",
-                    .timestamp = now,
-                });
+                    .error_code = .invalid_token,
+                };
+            };
+
+            if (!token_ptr.isValid(now)) {
+                const expired = token_ptr.isExpired(now);
+                cb = self.audit_callback;
+                const u_dup = if (expired and cb != null) self.allocator.dupe(u8, token_ptr.username) catch null else null;
+                const e_dup = if (expired and cb != null) self.allocator.dupe(u8, token_ptr.email) catch null else null;
+                self.mutex.unlock();
+                defer if (u_dup) |u| self.allocator.free(u);
+                defer if (e_dup) |e| self.allocator.free(e);
+
+                if (expired) {
+                    if (cb) |callback| {
+                        callback(.{
+                            .event_type = .token_expired,
+                            .username = u_dup orelse "",
+                            .email = e_dup,
+                            .ip_address = ip_address,
+                            .success = false,
+                            .details = "Token expired",
+                            .timestamp = now,
+                        });
+                    }
+                    return ResetCompleteResult{
+                        .success = false,
+                        .error_code = .token_expired,
+                    };
+                }
 
                 return ResetCompleteResult{
                     .success = false,
-                    .error_code = .token_expired,
+                    .error_code = .token_used,
                 };
             }
 
-            return ResetCompleteResult{
-                .success = false,
-                .error_code = .token_used,
-            };
-        }
+            if (!password_valid.valid) {
+                self.mutex.unlock();
+                return ResetCompleteResult{
+                    .success = false,
+                    .error_code = .weak_password,
+                };
+            }
 
-        // Validate new password
-        const password_valid = self.validatePassword(new_password);
-        if (!password_valid.valid) {
-            return ResetCompleteResult{
-                .success = false,
-                .error_code = .weak_password,
+            claimed_username = self.allocator.dupe(u8, token_ptr.username) catch |err| {
+                self.mutex.unlock();
+                return err;
             };
+            claimed_email = self.allocator.dupe(u8, token_ptr.email) catch |err| {
+                self.allocator.free(claimed_username);
+                self.mutex.unlock();
+                return err;
+            };
+            // Mark used immediately to prevent concurrent replay while KDF runs
+            token_ptr.used = true;
+            cb = self.audit_callback;
+            self.mutex.unlock();
         }
+        defer self.allocator.free(claimed_username);
+        defer self.allocator.free(claimed_email);
 
-        // Hash and update password
+        // Hash and update password outside the mutex
         var hasher = password_mod.PasswordHasher.init(self.allocator);
-        const password_hash = try hasher.hashPassword(new_password);
+        const password_hash = hasher.hashPassword(new_password) catch |err| {
+            self.mutex.lock();
+            if (self.tokens.getPtr(&hash_hex)) |tp| tp.used = false;
+            self.mutex.unlock();
+            return err;
+        };
         defer self.allocator.free(password_hash);
 
-        self.db.updateUserPassword(token_ptr.username, password_hash) catch |err| {
-            self.emitAudit(.{
-                .event_type = .reset_failed,
-                .username = token_ptr.username,
-                .email = token_ptr.email,
-                .ip_address = ip_address,
-                .success = false,
-                .details = "Database update failed",
-                .timestamp = now,
-            });
+        self.db.updateUserPassword(claimed_username, password_hash) catch |err| {
+            self.mutex.lock();
+            if (self.tokens.getPtr(&hash_hex)) |tp| tp.used = false;
+            self.mutex.unlock();
+            if (cb) |callback| {
+                callback(.{
+                    .event_type = .reset_failed,
+                    .username = claimed_username,
+                    .email = claimed_email,
+                    .ip_address = ip_address,
+                    .success = false,
+                    .details = "Database update failed",
+                    .timestamp = now,
+                });
+            }
             return err;
         };
 
-        // Mark token as used
-        token_ptr.used = true;
+        // Clear rate limiting for this email under mutex
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.rate_limiter.clearAttempts(claimed_email);
+        }
 
-        // Clear rate limiting for this email
-        self.rate_limiter.clearAttempts(token_ptr.email);
-
-        self.emitAudit(.{
-            .event_type = .reset_completed,
-            .username = token_ptr.username,
-            .email = token_ptr.email,
-            .ip_address = ip_address,
-            .success = true,
-            .details = null,
-            .timestamp = now,
-        });
+        if (cb) |callback| {
+            callback(.{
+                .event_type = .reset_completed,
+                .username = claimed_username,
+                .email = claimed_email,
+                .ip_address = ip_address,
+                .success = true,
+                .details = null,
+                .timestamp = now,
+            });
+        }
 
         return ResetCompleteResult{
             .success = true,
@@ -1324,10 +1443,11 @@ pub const PasswordResetManager = struct {
 
     /// Validate password against policy
     pub fn validatePassword(self: *PasswordResetManager, password: []const u8) PasswordValidation {
-        var issues = std.ArrayList([]const u8).init(self.allocator);
+        var issues: std.ArrayList([]const u8) = .empty;
+        errdefer issues.deinit(self.allocator);
 
         if (password.len < self.config.min_password_length) {
-            issues.append("Password too short") catch {};
+            issues.append(self.allocator, "Password too short") catch {};
         }
 
         if (self.config.require_uppercase) {
@@ -1339,7 +1459,7 @@ pub const PasswordResetManager = struct {
                 }
             }
             if (!has_upper) {
-                issues.append("Requires uppercase letter") catch {};
+                issues.append(self.allocator, "Requires uppercase letter") catch {};
             }
         }
 
@@ -1352,7 +1472,7 @@ pub const PasswordResetManager = struct {
                 }
             }
             if (!has_number) {
-                issues.append("Requires number") catch {};
+                issues.append(self.allocator, "Requires number") catch {};
             }
         }
 
@@ -1366,18 +1486,24 @@ pub const PasswordResetManager = struct {
                 }
             }
             if (!has_special) {
-                issues.append("Requires special character") catch {};
+                issues.append(self.allocator, "Requires special character") catch {};
             }
         }
 
         return PasswordValidation{
             .valid = issues.items.len == 0,
-            .issues = issues.toOwnedSlice() catch &[_][]const u8{},
+            .issues = issues.toOwnedSlice(self.allocator) catch &[_][]const u8{},
         };
     }
 
     /// Clean up expired tokens
     pub fn cleanupExpiredTokens(self: *PasswordResetManager) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.cleanupExpiredTokensLocked();
+    }
+
+    fn cleanupExpiredTokensLocked(self: *PasswordResetManager) usize {
         const now = getCurrentTimestamp();
         var removed: usize = 0;
 
