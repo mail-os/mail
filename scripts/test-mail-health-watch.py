@@ -411,6 +411,28 @@ class HealthTests(unittest.TestCase):
                 checks = watch.storage_capacity_checks(runtime, mailbox, database)
             self.assertIn({'name': 'Mail database filesystem free space', 'ok': False}, checks)
 
+    def test_watched_disks_alert_at_their_limit_and_recover_below_it(self):
+        disk = lambda used: types.SimpleNamespace(total=1000, used=used, free=950 - used)  # 5% reserved, as ext4 does.
+        name = 'Watched disk space: /srv/apps'
+        with patch.object(watch.os.path, 'ismount', side_effect=lambda path: path != '/srv/gone'):
+            for active, used, ok in (([], 750, True), ([], 760, False), ([name], 750, False), ([name], 735, True)):
+                with patch.object(watch.shutil, 'disk_usage', return_value=disk(used)):
+                    self.assertEqual(watch.watched_disk_checks('/srv/apps:80', {'active': active}), [{'name': name, 'ok': ok}], (active, used))
+            with patch.object(watch.shutil, 'disk_usage', return_value=disk(100)):
+                self.assertEqual(watch.watched_disk_checks('', {}), [])
+                checks = watch.watched_disk_checks(' /srv/apps , /srv/gone:80, relative:80, /srv/typo:8O, /srv/over:120', {})
+        self.assertEqual([check['ok'] for check in checks], [True, False, False, False, False])
+
+    def test_a_full_watched_disk_alerts_without_failing_a_deploy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            with patch.object(watch, 'watched_disk_checks', return_value=[{'name': 'Watched disk space: /srv/apps', 'ok': False}]) as checks:
+                code, status, state = self.run_gate(root, [{'name': 'IMAPS TLSv1_3', 'ok': True}], [])
+            self.assertEqual(checks.call_count, 1)
+            self.assertEqual(code, 0)
+            self.assertEqual(status['status'], 'degraded')
+            self.assertIn('Watched disk space: /srv/apps', state['active'])
+
     def test_deploy_gate_passes_a_client_tls_error_but_still_alerts_on_it(self):
         # One client's TLS error seconds after the restart failed a deploy
         # whose binary and every protocol probe were fine.

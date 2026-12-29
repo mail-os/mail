@@ -46,6 +46,8 @@ HOSTED_CHECKS = {
 }
 BACKUP_STATUS = pathlib.Path('/var/lib/mail-storage/data/restic/last-success')
 BACKUP_TIMER = pathlib.Path('/etc/systemd/system/mail-restic-backup.timer')
+WATCHED_DISKS_KEY = 'MAIL_HEALTH_WATCHED_DISKS'
+WATCHED_DISK_CHECK = 'Watched disk space: '
 SYNC_MONITOR_CHECK = 'Client synchronization monitor'
 SYNC_CHECKS = {protocol + ' client synchronization' for protocol in ('IMAP', 'CalDAV', 'CardDAV', 'ActiveSync', 'EWS')}
 
@@ -250,7 +252,10 @@ OUTSIDE_DEPLOY_GATE = frozenset(PATTERNS) | {
 
 
 def deploy_gate_failures(checks):
-    return [c['name'] for c in checks if not c['ok'] and c['name'] not in OUTSIDE_DEPLOY_GATE]
+    # A shared disk filling up is worth an alert, but the deploy being judged
+    # may be what fixes it.
+    return [c['name'] for c in checks if not c['ok'] and c['name'] not in OUTSIDE_DEPLOY_GATE
+            and not c['name'].startswith(WATCHED_DISK_CHECK)]
 
 
 def storage_capacity_checks(runtime, mailbox, database):
@@ -267,6 +272,35 @@ def storage_capacity_checks(runtime, mailbox, database):
             disk = shutil.disk_usage(path)
             ok = disk.free > max(512 * 1024 * 1024, disk.total // 20)
         except OSError:
+            ok = False
+        checks.append({'name': name, 'ok': ok})
+    return checks
+
+
+
+def watched_disk_checks(setting, state):
+    """Check disks Mail does not write to itself but its host depends on.
+
+    The setting is comma-separated mount points, each with an optional maximum
+    percentage: /var/lib/stacks-deployments:80,/srv/data
+    """
+    checks = []
+    active = state.get('active', [])
+    for entry in filter(None, (part.strip() for part in setting.split(','))):
+        path, _, limit = entry.partition(':')
+        name = WATCHED_DISK_CHECK + path
+        try:
+            limit = int(limit or 85)
+            if not path.startswith('/') or not 1 <= limit <= 99:
+                raise ValueError('Invalid watched disk')
+            # Unmounted, the path would report the parent filesystem's space.
+            if not os.path.ismount(path):
+                raise ValueError('Watched disk is not mounted')
+            disk = shutil.disk_usage(path)
+            used = math.ceil(disk.used * 100 / (disk.used + disk.free))  # As df counts it.
+            # Recover two points lower, so a disk at its limit alerts once.
+            ok = used <= limit - 2 if name in active else used < limit
+        except (OSError, ValueError, ZeroDivisionError):
             ok = False
         checks.append({'name': name, 'ok': ok})
     return checks
@@ -521,8 +555,9 @@ def run(args):
         checks.append({'name': 'Delivery error monitoring', 'ok': False})
     try:
         configured_database = env_setting(args.env_file, 'SMTP_DB_PATH')
+        watched_disks = env_setting(args.env_file, WATCHED_DISKS_KEY)
     except OSError:
-        configured_database = ''
+        configured_database = watched_disks = ''
     runtime = pathlib.Path(args.storage_path)
     database = args.database_path or runtime / (configured_database or 'smtp.db')
     mailbox = args.mailbox_path or runtime / 'mail'
@@ -532,6 +567,7 @@ def run(args):
     checks += sync_checks(args.env_file, args.host, state)
     checks += scanner_checks()
     checks += storage_capacity_checks(runtime, mailbox, database)
+    checks += watched_disk_checks(watched_disks, state)
     storage_probe = "import os,sys,tempfile; f=tempfile.NamedTemporaryFile(dir=sys.argv[1],prefix='.health-',delete=True); f.write(b'mail health'); f.flush(); os.fsync(f.fileno()); f.close()"
     try:
         subprocess.run(['runuser', '-u', 'mail-server', '--', 'python3', '-c', storage_probe, str(mailbox)], capture_output=True, timeout=10, check=True)

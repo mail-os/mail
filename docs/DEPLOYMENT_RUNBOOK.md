@@ -2035,6 +2035,18 @@ different layout, set `--storage-path` and `--mailbox-path` when invoking
 `mail-health-watch.py`. The runtime keeps a capacity check when the mailboxes and
 database use a separate volume.
 
+To alert on other disks the host depends on, list their mount points in
+`/etc/mail/mail.env`, each with an optional maximum percentage (85 by default):
+
+```sh
+MAIL_HEALTH_WATCHED_DISKS=/var/lib/stacks-deployments:80
+```
+
+A disk raises an incident when it reaches its limit, and recovers two points
+below it. An unmounted path or an invalid entry is a failed check. These disks
+never block a deploy. The next minute's run reads the setting, so Mail does not
+need a restart.
+
 On hosts with the Mail health timer installed, the watchdog reads the SMTP
 database configured by `SMTP_DB_PATH` in `/etc/mail/mail.env`. It raises an
 incident when queued outbound deliveries in pending, processing, or retry
