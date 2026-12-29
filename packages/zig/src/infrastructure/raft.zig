@@ -36,6 +36,15 @@ pub const RaftState = enum(u8) {
     }
 };
 
+pub const RaftStats = struct {
+    state: RaftState,
+    current_term: u64,
+    commit_index: u64,
+    last_applied: u64,
+    log_length: usize,
+    peer_count: usize,
+};
+
 /// Log entry in the Raft log
 pub const LogEntry = struct {
     term: u64,
@@ -410,7 +419,7 @@ pub const RaftNode = struct {
 
         reply.term = self.current_term;
 
-        // Check log consistency
+        // Check log consistency (accounting for snapshot boundary)
         if (args.prev_log_index > 0) {
             if (args.prev_log_index > self.getLastLogIndex()) {
                 // Log is too short
@@ -418,16 +427,21 @@ pub const RaftNode = struct {
                 return reply;
             }
 
-            const prev_entry = self.getLogEntry(args.prev_log_index);
-            if (prev_entry == null or prev_entry.?.term != args.prev_log_term) {
+            const prev_term: ?u64 = if (self.snapshot) |snap| blk: {
+                if (args.prev_log_index == snap.last_included_index) break :blk snap.last_included_term;
+                if (args.prev_log_index < snap.last_included_index) break :blk null;
+                break :blk if (self.getLogEntry(args.prev_log_index)) |e| e.term else null;
+            } else if (self.getLogEntry(args.prev_log_index)) |e| e.term else null;
+
+            if (prev_term == null or prev_term.? != args.prev_log_term) {
                 // Log doesn't contain entry at prevLogIndex with prevLogTerm
-                if (prev_entry) |entry| {
-                    reply.conflict_term = entry.term;
+                if (prev_term) |term| {
+                    reply.conflict_term = term;
                     // Find first index of conflict term
                     var i: u64 = 1;
                     while (i <= args.prev_log_index) : (i += 1) {
                         if (self.getLogEntry(i)) |e| {
-                            if (e.term == entry.term) {
+                            if (e.term == term) {
                                 reply.conflict_index = i;
                                 break;
                             }
@@ -440,24 +454,25 @@ pub const RaftNode = struct {
             }
         }
 
-        // Append new entries
+        // Append new entries (abort with success=false on failure instead of creating log holes)
         for (args.entries) |entry| {
             const existing = self.getLogEntry(entry.index);
             if (existing) |e| {
                 if (e.term != entry.term) {
                     // Conflict: delete existing entry and all that follow
                     self.truncateLogFrom(entry.index);
-                    self.appendEntry(entry) catch continue;
+                    self.appendEntry(entry) catch return reply;
                 }
                 // Entry already exists with same term, skip
             } else {
-                self.appendEntry(entry) catch continue;
+                self.appendEntry(entry) catch return reply;
             }
         }
 
-        // Update commit index
+        // Update commit index per Raft Figure 2 rule 5: clamp to index of last new entry
+        const last_new_index = args.prev_log_index + args.entries.len;
         if (args.leader_commit > self.commit_index) {
-            self.commit_index = @min(args.leader_commit, self.getLastLogIndex());
+            self.commit_index = @min(args.leader_commit, @min(last_new_index, self.getLastLogIndex()));
             self.applyCommittedEntries();
         }
 
@@ -485,7 +500,9 @@ pub const RaftNode = struct {
         self.resetElectionTimeout();
         reply.term = self.current_term;
 
-        // Install snapshot
+        // Allocate new snapshot payload before freeing the previous snapshot
+        // so OOM cannot leave a dangling pointer (UAF / double-free).
+        const new_data = self.allocator.dupe(u8, args.data) catch return reply;
         if (self.snapshot) |*snap| {
             snap.deinit(self.allocator);
         }
@@ -493,7 +510,7 @@ pub const RaftNode = struct {
         self.snapshot = Snapshot{
             .last_included_index = args.last_included_index,
             .last_included_term = args.last_included_term,
-            .data = self.allocator.dupe(u8, args.data) catch return reply,
+            .data = new_data,
         };
 
         // Discard log entries covered by snapshot
@@ -541,6 +558,8 @@ pub const RaftNode = struct {
     }
 
     fn electionTimedOut(self: *RaftNode) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const elapsed = time_compat.milliTimestamp() - self.last_heartbeat;
         return elapsed > @as(i64, @intCast(self.election_timeout_ms));
     }
@@ -735,13 +754,28 @@ pub const RaftNode = struct {
     }
 
     fn appendEntry(self: *RaftNode, entry: LogEntry) !void {
+        const cmd_copy = try self.allocator.dupe(u8, entry.command);
+        errdefer self.allocator.free(cmd_copy);
         const new_entry = LogEntry{
             .term = entry.term,
             .index = entry.index,
-            .command = try self.allocator.dupe(u8, entry.command),
+            .command = cmd_copy,
             .entry_type = entry.entry_type,
         };
-        try self.log.append(new_entry);
+        try self.log.append(self.allocator, new_entry);
+    }
+
+    pub fn getStats(self: *RaftNode) RaftStats {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return .{
+            .state = self.state.load(.acquire),
+            .current_term = self.current_term,
+            .commit_index = self.commit_index,
+            .last_applied = self.last_applied,
+            .log_length = self.log.items.len,
+            .peer_count = self.peers.count(),
+        };
     }
 
     fn truncateLogFrom(self: *RaftNode, index: u64) void {

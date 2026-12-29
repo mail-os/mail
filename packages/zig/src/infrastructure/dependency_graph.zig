@@ -194,6 +194,7 @@ pub const ServiceNode = struct {
     /// Check if health check is due
     pub fn needsHealthCheck(self: *const ServiceNode) bool {
         const now = time_compat.timestamp();
+        if (now <= self.last_check) return false;
         const elapsed_ms: u64 = @intCast((now - self.last_check) * 1000);
         return elapsed_ms >= self.check_interval_ms;
     }

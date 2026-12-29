@@ -271,18 +271,28 @@ pub const ClusterManager = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: ClusterConfig) !*ClusterManager {
         const manager = try allocator.create(ClusterManager);
+        errdefer allocator.destroy(manager);
 
         // Create local node
         const local_node = try allocator.create(ClusterNode);
+        errdefer allocator.destroy(local_node);
+
+        const node_id = try allocator.dupe(u8, config.node_id);
+        errdefer allocator.free(node_id);
+        const bind_addr = try allocator.dupe(u8, config.bind_address);
+        errdefer allocator.free(bind_addr);
+        const ver_copy = try allocator.dupe(u8, version_info.version_display);
+        errdefer allocator.free(ver_copy);
+
         local_node.* = .{
-            .id = try allocator.dupe(u8, config.node_id),
-            .address = try allocator.dupe(u8, config.bind_address),
+            .id = node_id,
+            .address = bind_addr,
             .port = config.bind_port,
             .role = std.atomic.Value(NodeRole).init(.follower), // Start as follower
             .status = std.atomic.Value(NodeStatus).init(.healthy),
             .last_heartbeat = std.atomic.Value(i64).init(time_compat.timestamp()),
             .metadata = .{
-                .version = try allocator.dupe(u8, version_info.version_display),
+                .version = ver_copy,
                 .uptime_seconds = 0,
                 .active_connections = 0,
                 .messages_processed = 0,
@@ -293,13 +303,16 @@ pub const ClusterManager = struct {
             .allocator = allocator,
         };
 
+        const state_store = try DistributedStateStore.init(allocator);
+        errdefer state_store.deinit();
+
         manager.* = .{
             .allocator = allocator,
             .config = config,
             .local_node = local_node,
             .nodes = std.StringHashMap(*ClusterNode).init(allocator),
             .nodes_mutex = mutex_compat.Mutex{},
-            .state_store = try DistributedStateStore.init(allocator),
+            .state_store = state_store,
             .running = std.atomic.Value(bool).init(false),
             .raft_node = null,
             .raft_enabled = config.enable_raft,
@@ -619,7 +632,7 @@ pub const ClusterManager = struct {
             .total_connections = self.local_node.metadata.active_connections,
             .total_messages_processed = self.local_node.metadata.messages_processed,
             .raft_enabled = self.raft_enabled,
-            .raft_term = if (self.raft_node) |rn| rn.current_term else 0,
+            .raft_term = if (self.raft_node) |rn| rn.getTerm() else 0,
             .raft_state = if (self.raft_node) |rn| raft.RaftState.toString(rn.getState()) else "disabled",
         };
 
@@ -713,15 +726,18 @@ pub const DistributedStateStore = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const key_copy = try self.allocator.dupe(u8, key);
         const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
 
-        // Free old value if exists
-        if (self.data.get(key)) |old_value| {
+        if (self.data.getPtr(key)) |existing_val| {
+            const old_value = existing_val.*;
+            existing_val.* = value_copy;
             self.allocator.free(old_value);
+        } else {
+            const key_copy = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(key_copy);
+            try self.data.put(key_copy, value_copy);
         }
-
-        try self.data.put(key_copy, value_copy);
 
         // TODO: Replicate to other nodes
     }
@@ -783,11 +799,11 @@ pub const ClusterRateLimiter = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Get global count from distributed store
-        const global_count_str = self.state_store.get(key) catch "0";
-        defer self.state_store.allocator.free(global_count_str);
-
-        const global_count = try std.fmt.parseInt(u32, global_count_str, 10);
+        // Get global count from distributed store (never free a string literal on miss)
+        const global_count: u32 = if (self.state_store.get(key)) |count_str| blk: {
+            defer self.state_store.allocator.free(count_str);
+            break :blk try std.fmt.parseInt(u32, count_str, 10);
+        } else |_| 0;
 
         if (global_count >= limit) {
             return false; // Rate limit exceeded
@@ -822,21 +838,28 @@ test "cluster manager initialization" {
     defer manager.deinit();
 
     try std.testing.expectEqualStrings("test-node-1", manager.local_node.id);
-    try std.testing.expectEqual(NodeRole.follower, manager.local_node.role);
+    try std.testing.expectEqual(NodeRole.follower, manager.local_node.getRole());
 }
 
-test "distributed state store" {
+test "distributed state store overwrite and cluster rate limiter" {
     const allocator = std.testing.allocator;
 
     const store = try DistributedStateStore.init(allocator);
     defer store.deinit();
 
     try store.set("key1", "value1");
+    try store.set("key1", "value2");
     const value = try store.get("key1");
     defer allocator.free(value);
 
-    try std.testing.expectEqualStrings("value1", value);
+    try std.testing.expectEqualStrings("value2", value);
 
     try std.testing.expect(store.exists("key1"));
     try std.testing.expect(!store.exists("nonexistent"));
+
+    var limiter = ClusterRateLimiter.init(store, allocator);
+    defer limiter.deinit();
+    try std.testing.expect(try limiter.checkAndIncrement("ip:1.2.3.4", 2));
+    try std.testing.expect(try limiter.checkAndIncrement("ip:1.2.3.4", 2));
+    try std.testing.expect(!(try limiter.checkAndIncrement("ip:1.2.3.4", 2)));
 }

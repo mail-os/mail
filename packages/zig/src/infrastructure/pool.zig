@@ -52,28 +52,31 @@ pub const ConnectionPool = struct {
 
         const now = std.time.milliTimestamp();
 
-        // Look for an idle connection
-        for (self.connections.items) |*conn| {
+        // Look for an idle connection, removing any expired ones instead of
+        // leaving them in the slice (which caused FD double-close and pool leaks).
+        var i: usize = 0;
+        while (i < self.connections.items.len) {
+            const conn = &self.connections.items[i];
             if (!conn.in_use) {
-                // Check if connection is still valid (not timed out)
                 const age_ms = now - conn.last_used;
                 if (age_ms < self.idle_timeout_ms) {
                     conn.in_use = true;
                     conn.last_used = now;
                     return conn.stream;
                 } else {
-                    // Connection timed out, close it
                     conn.stream.close();
-                    // We'll create a new one below
-                    break;
+                    _ = self.connections.swapRemove(i);
+                    continue;
                 }
             }
+            i += 1;
         }
 
         // Create new connection if we haven't reached max
         if (self.connections.items.len < self.max_connections) {
             const address = try std.net.Address.parseIp(self.host, self.port);
             const stream = try std.net.tcpConnectToAddress(address);
+            errdefer stream.close();
 
             const pooled = PooledConnection{
                 .stream = stream,

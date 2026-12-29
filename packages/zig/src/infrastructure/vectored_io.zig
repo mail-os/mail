@@ -18,7 +18,7 @@ pub const VectoredWriter = struct {
     pub fn init(allocator: std.mem.Allocator) VectoredWriter {
         return .{
             .allocator = allocator,
-            .iovecs = .{},
+            .iovecs = .empty,
             .total_bytes = 0,
             // IOV_MAX is typically 1024 on Linux, 1024 on macOS
             .max_iovecs = 1024,
@@ -113,7 +113,7 @@ pub const SMTPResponseBuilder = struct {
         return .{
             .allocator = allocator,
             .writer = VectoredWriter.init(allocator),
-            .buffers = .{},
+            .buffers = .empty,
         };
     }
 
@@ -135,6 +135,7 @@ pub const SMTPResponseBuilder = struct {
         errdefer self.allocator.free(status_line);
 
         try self.buffers.append(self.allocator, status_line);
+        errdefer _ = self.buffers.pop();
         try self.writer.addBuffer(status_line);
     }
 
@@ -162,6 +163,7 @@ pub const SMTPResponseBuilder = struct {
         errdefer self.allocator.free(data_copy);
 
         try self.buffers.append(self.allocator, data_copy);
+        errdefer _ = self.buffers.pop();
         try self.writer.addBuffer(data_copy);
     }
 

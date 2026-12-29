@@ -224,11 +224,8 @@ pub const ArenaPool = struct {
             self.backing_allocator.destroy(arena);
         }
         self.arenas.deinit();
-
-        for (self.free_arenas.items) |arena| {
-            arena.deinit();
-            self.backing_allocator.destroy(arena);
-        }
+        // Every element in `free_arenas` is also tracked in `arenas`; only free
+        // the list storage here to avoid double-freeing the arenas themselves.
         self.free_arenas.deinit();
     }
 

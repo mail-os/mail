@@ -217,8 +217,8 @@ pub const DNSResolver = struct {
         errdefer self.allocator.free(results);
 
         var success_count: usize = 0;
-        for (hostnames, 0..) |hostname, i| {
-            results[i] = self.resolve(hostname, port, family) catch |err| {
+        for (hostnames) |hostname| {
+            results[success_count] = self.resolve(hostname, port, family) catch |err| {
                 // Log error but continue with other hostnames
                 std.log.warn("Failed to resolve {s}: {}", .{ hostname, err });
                 continue;

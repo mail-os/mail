@@ -42,6 +42,7 @@ pub const CircuitBreaker = struct {
     last_failure_time: i64,
     last_success_time: i64,
     last_state_change: i64,
+    half_open_in_flight: bool = false,
     mutex: mutex_compat.Mutex,
 
     pub fn init(allocator: std.mem.Allocator, name: []const u8, config: CircuitConfig) !CircuitBreaker {
@@ -78,6 +79,7 @@ pub const CircuitBreaker = struct {
                 if (elapsed >= self.config.timeout_seconds) {
                     self.state = .half_open;
                     self.success_count = 0;
+                    self.half_open_in_flight = true;
                     self.last_state_change = now;
                     std.log.info("Circuit breaker '{s}' transitioning to half-open", .{self.name});
                     return true;
@@ -85,7 +87,9 @@ pub const CircuitBreaker = struct {
                 return error.CircuitOpen;
             },
             .half_open => {
-                // Allow one request at a time in half-open
+                // Allow only one probe request in flight at a time in half-open.
+                if (self.half_open_in_flight) return error.CircuitHalfOpen;
+                self.half_open_in_flight = true;
                 return true;
             },
         }
@@ -105,6 +109,7 @@ pub const CircuitBreaker = struct {
                 self.failure_count = 0;
             },
             .half_open => {
+                self.half_open_in_flight = false;
                 self.success_count += 1;
                 if (self.success_count >= self.config.success_threshold) {
                     self.state = .closed;
@@ -140,6 +145,7 @@ pub const CircuitBreaker = struct {
             },
             .half_open => {
                 // Single failure in half-open returns to open
+                self.half_open_in_flight = false;
                 self.state = .open;
                 self.success_count = 0;
                 self.last_state_change = now;
@@ -267,6 +273,7 @@ pub const CircuitBreakerManager = struct {
         errdefer self.allocator.destroy(breaker);
 
         breaker.* = try CircuitBreaker.init(self.allocator, name, config);
+        errdefer breaker.deinit();
 
         const name_copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(name_copy);
@@ -289,15 +296,15 @@ pub const CircuitBreakerManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var stats_list = std.ArrayList(CircuitStats).init(allocator);
-        errdefer stats_list.deinit();
+        var stats_list: std.ArrayList(CircuitStats) = .empty;
+        errdefer stats_list.deinit(allocator);
 
         var it = self.breakers.valueIterator();
         while (it.next()) |breaker| {
-            try stats_list.append(breaker.*.getStats());
+            try stats_list.append(allocator, breaker.*.getStats());
         }
 
-        return stats_list.toOwnedSlice();
+        return stats_list.toOwnedSlice(allocator);
     }
 
     /// Reset all circuit breakers
@@ -357,7 +364,7 @@ test "circuit breaker recovery" {
     try testing.expectEqual(CircuitState.open, breaker.state);
 
     // Wait for transition to half-open
-    std.time.sleep(std.time.ns_per_ms);
+    time_compat.sleepMs(1);
 
     // Should transition to half-open
     try testing.expect(try breaker.allowRequest());
@@ -378,10 +385,10 @@ test "circuit breaker manager" {
     try manager.register("database", .{});
     try manager.register("webhook", .{});
 
-    const db_breaker = manager.get("database").?;
+    const db_breaker = manager.get("database");
     try testing.expect(db_breaker != null);
 
-    const webhook_breaker = manager.get("webhook").?;
+    const webhook_breaker = manager.get("webhook");
     try testing.expect(webhook_breaker != null);
 
     const stats = try manager.getAllStats(testing.allocator);

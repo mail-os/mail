@@ -45,11 +45,11 @@ pub const UnixAddress = struct {
         };
     }
 
-    /// Validate path length (typically 108 bytes max)
+    /// Validate path length against the platform's sockaddr_un.path capacity
+    /// (104 bytes on macOS/BSD, 108 bytes on Linux).
     pub fn validate(self: UnixAddress) !void {
-        // Unix socket path is limited by sun_path size
-        // Most systems: 108 bytes (including null terminator)
-        const max_len = if (self.abstract) 107 else 107; // Reserve one byte for null/abstract marker
+        const sun_path_len = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
+        const max_len = sun_path_len - 1; // Reserve one byte for null/abstract marker
         if (self.path.len > max_len) {
             return UnixSocketError.PathTooLong;
         }
@@ -81,7 +81,6 @@ pub const UnixListener = struct {
         if (!address.abstract) {
             std.fs.deleteFileAbsolute(address.path) catch |err| {
                 if (err != error.FileNotFound) {
-                    _ = std.c.close(sockfd);
                     return err;
                 }
             };
@@ -273,7 +272,6 @@ pub const UnixDatagram = struct {
             if (!addr.abstract) {
                 std.fs.deleteFileAbsolute(addr.path) catch |err| {
                     if (err != error.FileNotFound) {
-                        _ = std.c.close(sockfd);
                         return err;
                     }
                 };
@@ -398,14 +396,15 @@ fn fillUnixAddr(addr: *posix.sockaddr.un, address: UnixAddress) void {
 }
 
 fn parseUnixAddr(addr: *const posix.sockaddr.un, allocator: std.mem.Allocator) !UnixAddress {
-    const path_len = std.mem.indexOfScalar(u8, &addr.path, 0) orelse addr.path.len;
-
-    if (path_len > 0 and addr.path[0] == 0) {
-        // Abstract namespace
-        const name = try allocator.dupe(u8, addr.path[1..path_len]);
+    if (addr.path.len > 1 and addr.path[0] == 0) {
+        // Abstract namespace (Linux): leading NUL followed by name
+        const rest = addr.path[1..];
+        const name_len = std.mem.indexOfScalar(u8, rest, 0) orelse rest.len;
+        const name = try allocator.dupe(u8, rest[0..name_len]);
         return UnixAddress.initAbstract(name);
     } else {
         // Filesystem path
+        const path_len = std.mem.indexOfScalar(u8, &addr.path, 0) orelse addr.path.len;
         const path = try allocator.dupe(u8, addr.path[0..path_len]);
         return UnixAddress.init(path);
     }
