@@ -102,3 +102,19 @@ test "deleteUser clears IMAP mailboxes and UIDs and advances UIDVALIDITY" {
     const after = try db.getOrCreateMailbox("bob@test.local", "INBOX");
     try std.testing.expect(after.uidvalidity > before.uidvalidity);
 }
+
+test "updateUserPassword preserves IMAP mailboxes and UIDs" {
+    const allocator = std.testing.allocator;
+    var db = try database.Database.init(allocator, ":memory:");
+    defer db.deinit();
+
+    _ = try db.createUser("carol@test.local", "old-hash", "carol@test.local");
+    const before = try db.getOrCreateMailbox("carol@test.local", "INBOX");
+    const uid = try db.assignUid("carol@test.local", "INBOX", "100.eml");
+
+    try db.updateUserPassword("carol@test.local", "new-hash");
+
+    const after = try db.getOrCreateMailbox("carol@test.local", "INBOX");
+    try std.testing.expectEqual(before.uidvalidity, after.uidvalidity);
+    try std.testing.expectEqual(uid, (try db.getUidForFile("carol@test.local", "INBOX", "100.eml")).?);
+}

@@ -4476,20 +4476,6 @@ pub const Database = struct {
         }
         try self.deleteUserSessionsLocked(username);
         try self.deleteUserResetTokensLocked(username);
-        {
-            const del_uids = try tx.prepare("DELETE FROM imap_uids WHERE username = ?1");
-            defer del_uids.finalize();
-            try del_uids.bind(1, username);
-            _ = try del_uids.step();
-        }
-        {
-            // Deleting imap_mailboxes fires imap_mailbox_deleted_generation so
-            // recreating the username never resurrects a prior UIDVALIDITY.
-            const del_mb = try tx.prepare("DELETE FROM imap_mailboxes WHERE username = ?1");
-            defer del_mb.finalize();
-            try del_mb.bind(1, username);
-            _ = try del_mb.step();
-        }
         try tx.commit();
     }
 
