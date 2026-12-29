@@ -64,13 +64,17 @@ describe('webmail regressions', () => {
       'END:VCALENDAR',
     ].join('\r\n')
     const event: CalendarEvent = {
-      id: 'gap-until',
-      calendar_id: 'cal',
+      id: 1,
+      calendar_id: 1,
       summary: 'Gap Until',
+      location: null,
       start: 0,
       end: 0,
       all_day: false,
+      recurrence_rule: 'FREQ=DAILY;UNTIL=20260308T023000',
+      recurring: true,
       status: 'confirmed',
+      etag: '',
     }
     const start = Date.parse('2026-03-05T00:00:00Z') / 1000
     const end = Date.parse('2026-03-20T00:00:00Z') / 1000
@@ -96,13 +100,17 @@ describe('webmail regressions', () => {
       'END:VCALENDAR',
     ].join('\r\n')
     const event: CalendarEvent = {
-      id: 'gap-alarm',
-      calendar_id: 'cal',
+      id: 1,
+      calendar_id: 1,
       summary: 'Morning check',
+      location: null,
       start: 0,
       end: 0,
       all_day: false,
+      recurrence_rule: null,
+      recurring: false,
       status: 'confirmed',
+      etag: '',
     }
     const start = Date.parse('2026-03-08T00:00:00Z') / 1000
     const end = Date.parse('2026-03-09T12:00:00Z') / 1000
