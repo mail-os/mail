@@ -1,4 +1,5 @@
 const std = @import("std");
+const time_compat = @import("../core/time_compat.zig");
 
 /// CHUNKING extension (RFC 3030) implementation
 /// Allows binary message transmission using BDAT command instead of DATA
@@ -18,6 +19,10 @@ pub const ChunkingHandler = struct {
     /// Process BDAT command
     /// Format: BDAT <chunk-size> [LAST]
     pub fn handleBDAT(self: *ChunkingHandler, command: []const u8, stream: anytype) !BDATResult {
+        return self.handleBDATWithDeadline(command, stream, null);
+    }
+
+    pub fn handleBDATWithDeadline(self: *ChunkingHandler, command: []const u8, stream: anytype, deadline_sec: ?i64) !BDATResult {
         // Parse BDAT command (case-insensitive LAST, tolerate multiple spaces)
         var parts = std.mem.tokenizeAny(u8, command, " \t\r\n");
         _ = parts.next(); // Skip "BDAT"
@@ -40,12 +45,16 @@ pub const ChunkingHandler = struct {
             return error.ChunkTooLarge;
         }
 
-        // Read the chunk data
+        // Read the chunk data, checking the transaction deadline on every iteration
+        // so slow-drip peers cannot pin a worker indefinitely.
         var chunk_data = try self.allocator.alloc(u8, chunk_size);
         errdefer self.allocator.free(chunk_data);
 
         var total_read: usize = 0;
         while (total_read < chunk_size) {
+            if (deadline_sec) |deadline| {
+                if (time_compat.timestamp() > deadline) return error.DataTimeout;
+            }
             const bytes_read = try stream.read(chunk_data[total_read..]);
             if (bytes_read == 0) {
                 return error.UnexpectedEOF;
@@ -155,10 +164,15 @@ pub const BDATSession = struct {
     completed: bool,
 
     pub fn init(allocator: std.mem.Allocator) BDATSession {
+        return initWithLimit(allocator, 50 * 1024 * 1024);
+    }
+
+    pub fn initWithLimit(allocator: std.mem.Allocator, max_message_size: usize) BDATSession {
         return .{
             .allocator = allocator,
             .chunks = .empty,
             .total_size = 0,
+            .max_message_size = max_message_size,
             .completed = false,
         };
     }

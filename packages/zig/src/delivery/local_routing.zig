@@ -55,7 +55,7 @@ pub fn newId() [32]u8 {
 }
 
 pub fn isLocal(address: []const u8, hostname: []const u8, config: ?*const config_mod.Config) bool {
-    const at = std.mem.indexOfScalar(u8, address, '@') orelse return true;
+    const at = std.mem.indexOfScalar(u8, address, '@') orelse return std.ascii.eqlIgnoreCase(address, "postmaster");
     const domain = address[at + 1 ..];
     if (config) |cfg| return cfg.isLocalDomain(domain);
     if (std.ascii.eqlIgnoreCase(domain, hostname)) return true;

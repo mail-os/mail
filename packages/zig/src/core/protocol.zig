@@ -56,6 +56,13 @@ fn sanitizedSlice(buf: *const [256]u8, len: usize) []const u8 {
 /// The stored verdict comes from this server. Drop any supplied verdict fields
 /// and their continuation lines while leaving the MIME body untouched.
 fn removeScanHeaders(message: *std.ArrayList(u8)) void {
+    removeUntrustedInboundHeaders(message, null);
+}
+
+/// Strip untrusted inbound spam/virus verdict headers and any pre-existing
+/// `Authentication-Results` header naming this server's authserv-id (RFC 8601 §5)
+/// so remote senders cannot forge clean verdicts or poison downstream parsers.
+fn removeUntrustedInboundHeaders(message: *std.ArrayList(u8), our_hostname: ?[]const u8) void {
     const bytes = message.items;
     var read: usize = 0;
     var kept: usize = 0;
@@ -66,10 +73,25 @@ fn removeScanHeaders(message: *std.ArrayList(u8)) void {
         const field = std.mem.trimEnd(u8, line, "\r\n");
         if (field.len == 0) break;
         if (field[0] != ' ' and field[0] != '\t') {
-            dropping = if (std.mem.indexOfScalar(u8, field, ':')) |colon|
-                std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, field[0..colon], " \t"), "X-Virus-Scanned")
-            else
-                false;
+            dropping = if (std.mem.indexOfScalar(u8, field, ':')) |colon| blk: {
+                const name = std.mem.trimEnd(u8, field[0..colon], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "X-Virus-Scanned")) break :blk true;
+                if (our_hostname != null) {
+                    if (std.ascii.eqlIgnoreCase(name, "X-Spam-Flag") or
+                        std.ascii.eqlIgnoreCase(name, "X-Spam-Score") or
+                        std.ascii.eqlIgnoreCase(name, "X-Spam-Status")) break :blk true;
+                    if (std.ascii.eqlIgnoreCase(name, "Authentication-Results")) {
+                        const val = std.mem.trimStart(u8, field[colon + 1 ..], " \t");
+                        if (std.ascii.startsWithIgnoreCase(val, our_hostname.?)) {
+                            const after = val[our_hostname.?.len..];
+                            if (after.len == 0 or after[0] == ';' or after[0] == ' ' or after[0] == '\t') {
+                                break :blk true;
+                            }
+                        }
+                    }
+                }
+                break :blk false;
+            } else false;
         }
         if (!dropping) {
             if (kept != read) std.mem.copyForwards(u8, bytes[kept .. kept + line.len], line);
@@ -141,18 +163,71 @@ fn localRecipientKnown(users: anytype, rcpt: []const u8, hasAlias: *const fn ([]
     return users.userExists(local) catch true;
 }
 
-/// Extract the domain from the first `From:` header line, if present.
-fn extractFromDomain(headers: []const u8) ?[]const u8 {
+/// Extract the domain from the first unfolded `From:` header, ignoring
+/// RFC 5322 comments and quoted display names.
+fn extractFromDomain(headers: []const u8, out_buf: []u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, headers, '\n');
-    while (it.next()) |line| {
-        if (line.len >= 5 and std.ascii.eqlIgnoreCase(line[0..5], "From:")) {
-            const at = std.mem.lastIndexOfScalar(u8, line, '@') orelse return null;
-            const d = line[at + 1 ..];
-            var end: usize = 0;
-            while (end < d.len and d[end] != '>' and d[end] != ' ' and d[end] != '\t' and d[end] != '\r' and d[end] != ';') {
-                end += 1;
+    var found = false;
+    var len: usize = 0;
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!found) {
+            if (line.len >= 5 and std.ascii.eqlIgnoreCase(line[0..5], "From:")) {
+                const value = std.mem.trim(u8, line[5..], " \t");
+                const n = @min(value.len, out_buf.len);
+                @memcpy(out_buf[0..n], value[0..n]);
+                len = n;
+                found = true;
             }
-            return d[0..end];
+            continue;
+        }
+        if (line.len == 0 or (line[0] != ' ' and line[0] != '\t')) break;
+        const cont = std.mem.trim(u8, line, " \t");
+        if (cont.len == 0 or len >= out_buf.len) continue;
+        if (len > 0) {
+            out_buf[len] = ' ';
+            len += 1;
+        }
+        const n = @min(cont.len, out_buf.len - len);
+        @memcpy(out_buf[len .. len + n], cont[0..n]);
+        len += n;
+    }
+    if (!found) return null;
+    return spam_filter.domainOfHeaderValue(out_buf[0..len]);
+}
+
+fn mapDmarcPolicy(p: dmarc_mod.DMARCPolicy) spam_filter.DmarcPolicy {
+    return switch (p) {
+        .none => .none,
+        .quarantine => .quarantine,
+        .reject => .reject,
+    };
+}
+
+fn isValidEnvelopeAddress(addr: []const u8, allow_postmaster: bool) bool {
+    if (addr.len == 0 or addr.len > 320) return false;
+    for (addr) |c| {
+        if (c <= 0x20 or c >= 0x7F) return false;
+        switch (c) {
+            '<', '>', '"', ',', ';', '\\' => return false,
+            else => {},
+        }
+    }
+    if (allow_postmaster and std.ascii.eqlIgnoreCase(addr, "postmaster")) return true;
+    const at = std.mem.indexOfScalar(u8, addr, '@') orelse return false;
+    if (at == 0 or at + 1 >= addr.len) return false;
+    if (std.mem.indexOfScalarPos(u8, addr, at + 1, '@') != null) return false;
+    const domain = addr[at + 1 ..];
+    if (domain[0] == '.' or domain[domain.len - 1] == '.') return false;
+    if (std.mem.indexOf(u8, domain, "..") != null) return false;
+    return true;
+}
+
+fn firstLocalRecipientDomain(rcpts: []const []const u8, cfg: *const config.Config) ?[]const u8 {
+    for (rcpts) |rcpt| {
+        if (std.mem.lastIndexOfScalar(u8, rcpt, '@')) |at| {
+            const dom = rcpt[at + 1 ..];
+            if (dom.len > 0 and cfg.isLocalDomain(dom)) return dom;
         }
     }
     return null;
@@ -202,15 +277,17 @@ fn heloNotFqdn(helo: []const u8) bool {
     return true; // digits and dots only -> a bare IPv4, not a hostname
 }
 
-/// Best-effort reverse-DNS check: does the connecting IP have a PTR record?
-/// Fails OPEN (returns true) on any resolver error so a transient DNS hiccup
-/// never penalizes legitimate mail. The IP string is turned into a sockaddr via
-/// getaddrinfo(AI_NUMERICHOST) (no DNS), then getnameinfo does the reverse
-/// lookup; with no NI flags it echoes the numeric address when no PTR exists,
-/// which we detect explicitly. (std.net was removed in this Zig, so we go
-/// straight to libc — mirroring antispam/dnsbl.zig.)
-fn hasReverseDns(allocator: std.mem.Allocator, ip: []const u8) bool {
-    const ip_z = allocator.dupeSentinel(u8, ip, 0) catch return true;
+const ReverseDnsCheck = struct {
+    no_ptr: bool = false,
+    ptr_not_confirmed: bool = false,
+};
+
+/// Best-effort FCrDNS (PTR + forward-confirm) check. Fails OPEN on resolver
+/// errors so transient DNS hiccups never penalize legitimate mail. Compares
+/// against the canonical numeric IP from getnameinfo(NI_NUMERICHOST) so IPv6
+/// and IPv4-mapped IPv6 forms are handled accurately.
+fn checkReverseDns(allocator: std.mem.Allocator, ip: []const u8) ReverseDnsCheck {
+    const ip_z = allocator.dupeSentinel(u8, ip, 0) catch return .{};
     defer allocator.free(ip_z);
 
     var res: ?*std.c.addrinfo = null;
@@ -221,15 +298,48 @@ fn hasReverseDns(allocator: std.mem.Allocator, ip: []const u8) bool {
     });
     const rc1 = std.c.getaddrinfo(ip_z.ptr, null, &hints, &res);
     defer if (res) |r| std.c.freeaddrinfo(r);
-    if (@backingInt(rc1) != 0) return true; // unparseable -> don't penalize
-    const node = res orelse return true;
-    const sa = node.addr orelse return true;
+    if (@backingInt(rc1) != 0) return .{};
+    const node = res orelse return .{};
+    const sa = node.addr orelse return .{};
+
+    var canon_buf: [128]u8 = undefined;
+    const rc_num = std.c.getnameinfo(sa, node.addrlen, &canon_buf, @intCast(canon_buf.len), null, 0, .{ .NUMERICHOST = true });
+    const canonical_ip = if (@backingInt(rc_num) == 0) std.mem.sliceTo(&canon_buf, 0) else ip;
 
     var host_buf: [256]u8 = undefined;
     const rc2 = std.c.getnameinfo(sa, node.addrlen, &host_buf, @intCast(host_buf.len), null, 0, .{});
-    if (@backingInt(rc2) != 0) return true; // lookup error -> don't penalize
+    if (@backingInt(rc2) != 0) return .{};
     const host = std.mem.sliceTo(&host_buf, 0);
-    return !std.mem.eql(u8, host, ip); // numeric echo means no PTR
+    if (host.len == 0 or std.ascii.eqlIgnoreCase(host, ip) or std.ascii.eqlIgnoreCase(host, canonical_ip)) {
+        return .{ .no_ptr = true };
+    }
+
+    // Forward-confirm (FCrDNS): resolve PTR hostname and verify it points back to this IP.
+    const host_z = allocator.dupeSentinel(u8, host, 0) catch return .{};
+    defer allocator.free(host_z);
+    var fwd: ?*std.c.addrinfo = null;
+    const fwd_hints = std.mem.zeroInit(std.c.addrinfo, .{
+        .family = node.family,
+        .socktype = std.posix.SOCK.STREAM,
+    });
+    const rc3 = std.c.getaddrinfo(host_z.ptr, null, &fwd_hints, &fwd);
+    defer if (fwd) |f| std.c.freeaddrinfo(f);
+    if (rc3 == .AGAIN) return .{}; // transient DNS error -> fail open
+    if (@backingInt(rc3) != 0) return .{ .ptr_not_confirmed = true };
+
+    var cur = fwd;
+    while (cur) |fnode| : (cur = fnode.next) {
+        const fsa = fnode.addr orelse continue;
+        var fcanon_buf: [128]u8 = undefined;
+        if (@backingInt(std.c.getnameinfo(fsa, fnode.addrlen, &fcanon_buf, @intCast(fcanon_buf.len), null, 0, .{ .NUMERICHOST = true })) != 0) continue;
+        const fip = std.mem.sliceTo(&fcanon_buf, 0);
+        if (std.ascii.eqlIgnoreCase(fip, canonical_ip)) return .{};
+    }
+    return .{ .ptr_not_confirmed = true };
+}
+
+fn hasReverseDns(allocator: std.mem.Allocator, ip: []const u8) bool {
+    return !checkReverseDns(allocator, ip).no_ptr;
 }
 
 pub const SMTPCommand = enum {
@@ -439,22 +549,14 @@ fn formatReceivedHeader(
 }
 
 /// Extract the domain from the From header's address: `X <a@b.com>` -> `b.com`,
-/// `a@b.com` -> `b.com`. Returns null when there's no From header or address.
+/// `a@b.com` -> `b.com`. Properly handles folded headers and ignores RFC 5322 comments.
 fn fromHeaderDomain(headers: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, headers, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (line.len > 5 and std.ascii.eqlIgnoreCase(line[0..5], "from:")) {
-            const at = std.mem.lastIndexOfScalar(u8, line, '@') orelse return null;
-            var end = at + 1;
-            while (end < line.len) : (end += 1) {
-                switch (line[end]) {
-                    '>', ' ', '\t', ',', ';', ')', '"' => break,
-                    else => {},
-                }
-            }
-            const dom = line[at + 1 .. end];
-            return if (dom.len > 0) dom else null;
+            if (spam_filter.domainOfHeaderValue(line[5..])) |dom| return dom;
+            return null;
         }
     }
     return null;
@@ -957,18 +1059,18 @@ pub const ConnectionWrapper = struct {
                         return error.TlsDecryptFailed;
                     }
 
-                    // Need to read more ciphertext bytes from the TCP socket
-                    const bytes_read = self.tcp_conn.read(recv_buf[0..]) catch |err| {
+                    // Need to read more ciphertext bytes from the TCP socket, clamped
+                    // to remaining accumulator space to avoid spurious BufferOverflow.
+                    const avail = self.ciphertext_accum.len - self.ciphertext_len;
+                    if (avail == 0) return error.BufferOverflow;
+                    const read_len = @min(recv_buf.len, avail);
+                    const bytes_read = self.tcp_conn.read(recv_buf[0..read_len]) catch |err| {
                         return err;
                     };
                     if (bytes_read == 0) return 0;
 
-                    if (self.ciphertext_len + bytes_read <= self.ciphertext_accum.len) {
-                        @memcpy(self.ciphertext_accum[self.ciphertext_len..][0..bytes_read], recv_buf[0..bytes_read]);
-                        self.ciphertext_len += bytes_read;
-                    } else {
-                        return error.BufferOverflow;
-                    }
+                    @memcpy(self.ciphertext_accum[self.ciphertext_len..][0..bytes_read], recv_buf[0..bytes_read]);
+                    self.ciphertext_len += bytes_read;
                 }
             }
             return error.TlsNotActive;
@@ -1291,19 +1393,23 @@ pub const Session = struct {
             try self.sendResponse(writer, 421, "4.7.0 App password is no longer available", null);
             return true;
         }
-        // Per-connection command rate limiting (max 50 commands per 10 seconds)
+        const cmd = self.parseCommand(line);
+
+        // Per-connection command rate limiting (max 50 non-RCPT commands per 10 seconds).
+        // RFC 5321 §4.5.3.1.8 requires accepting at least 100 RCPT commands per
+        // transaction; RCPT is separately bounded by `self.config.max_recipients`.
         const now = time_compat.timestamp();
         if (now - self.command_window_start >= 10) {
             self.command_count = 0;
             self.command_window_start = now;
         }
-        self.command_count += 1;
-        if (self.command_count > 50) {
-            try self.sendResponse(writer, 421, "Too many commands, slow down", null);
-            return true;
+        if (cmd != .RCPT) {
+            self.command_count += 1;
+            if (self.command_count > 50) {
+                try self.sendResponse(writer, 421, "Too many commands, slow down", null);
+                return true;
+            }
         }
-
-        const cmd = self.parseCommand(line);
 
         switch (cmd) {
             .HELO => try self.handleHelo(writer, line),
@@ -1556,10 +1662,16 @@ pub const Session = struct {
             return;
         }
 
-        if (addr.len > 0) maildir_path.validate(addr) catch {
-            try self.sendResponse(writer, 501, "Invalid sender address", null);
-            return;
-        };
+        if (addr.len > 0) {
+            if (!isValidEnvelopeAddress(addr, false)) {
+                try self.sendResponse(writer, 501, "Invalid sender address", null);
+                return;
+            }
+            maildir_path.validate(addr) catch {
+                try self.sendResponse(writer, 501, "Invalid sender address", null);
+                return;
+            };
+        }
 
         if (self.authenticated and addr.len > 0 and !try self.maySendAs(addr)) {
             try self.sendResponse(writer, 553, "5.7.1 Sender address is not authorized for this account", null);
@@ -1626,16 +1738,22 @@ pub const Session = struct {
             return;
         }
 
+        if (!isValidEnvelopeAddress(addr, true)) {
+            try self.sendResponse(writer, 501, "Invalid recipient address", null);
+            return;
+        }
+
         maildir_path.validate(addr) catch {
             try self.sendResponse(writer, 501, "Invalid recipient address", null);
             return;
         };
 
-        // A recipient with no '@' (or an empty domain) is NOT a local recipient.
+        // Bare `postmaster` is always local per RFC 5321 §4.5.1; all other
+        // recipients must carry `@domain` and match a configured local domain.
         const is_local = if (std.mem.indexOf(u8, addr, "@")) |at_pos|
             self.config.isLocalDomain(addr[at_pos + 1 ..])
         else
-            false;
+            std.ascii.eqlIgnoreCase(addr, "postmaster");
 
         // Prevent open relay: unauthenticated clients can only send to local domain.
         // The no-'@' case above must be rejected here — otherwise it would bypass
@@ -1936,6 +2054,9 @@ pub const Session = struct {
         // and is advisory unless SMTP_ANTISPAM_ENFORCE is set.
         var to_junk = false;
         var verified_author = self.authenticated;
+        if (!self.authenticated) {
+            removeUntrustedInboundHeaders(&message_data, self.config.hostname);
+        }
         if (shouldRunInboundPipeline(self.authenticated, self.config.antispam_check, self.config.spam_filter_enabled)) {
             const auth_res: InboundAuth = if (self.config.antispam_check)
                 self.runInboundAntispam(&message_data)
@@ -1995,6 +2116,8 @@ pub const Session = struct {
         spf: spf_mod.SPFResult = .none,
         dkim: dkim_mod.DKIMResult = .neutral,
         dmarc: dmarc_mod.DMARCResult = .none,
+        dmarc_policy: dmarc_mod.DMARCPolicy = .none,
+        from_header_count: u8 = 0,
         verified_author: bool = false,
         /// True only when enforcement is on AND DMARC failed AND the From
         /// domain publishes p=reject.
@@ -2014,9 +2137,14 @@ pub const Session = struct {
         const mail_from = self.mail_from orelse "";
         const helo = self.client_hostname orelse "";
         const spf_domain = domainOf(mail_from);
+        const from_count = spam_filter.countHeader(headers, "From");
         const author = submission_headers.author(self.allocator, message_data.items) catch null;
         defer if (author) |value| self.allocator.free(value);
-        const from_domain = if (author) |value| domainOf(value) else extractFromDomain(headers) orelse spf_domain;
+        var unfolded_from_buf: [1024]u8 = undefined;
+        const from_domain = if (author) |value|
+            domainOf(value)
+        else
+            extractFromDomain(headers, &unfolded_from_buf) orelse spf_domain;
 
         var spf_v = spf_mod.SPFValidator.init(self.allocator);
         const spf_res = spf_v.validate(self.remote_addr, mail_from, helo) catch spf_mod.SPFResult.temperror;
@@ -2032,26 +2160,25 @@ pub const Session = struct {
 
         // DMARC's DKIM alignment checks EVERY verified d= signing domain
         // (RFC 7489 §3.1.1) so dual-signed ESP mail passes when any valid
-        // signature aligns with Header-From.
+        // signature aligns with Header-From. Per RFC 7489 §6.6.1, multiple
+        // From headers fail DMARC explicitly rather than trusting the first.
         var dmarc_v = dmarc_mod.DMARCValidator.init(self.allocator);
-        const dmarc_eval = dmarc_v.validateWithPolicyDomains(from_domain, spf_res, spf_domain, dkim_res, dkim_check.domains) catch
-            dmarc_mod.DMARCValidator.DMARCEval{ .result = .temperror };
+        const dmarc_eval: dmarc_mod.DMARCValidator.DMARCEval = if (from_count > 1)
+            .{ .result = .fail, .policy = .none }
+        else
+            dmarc_v.validateWithPolicyDomains(from_domain, spf_res, spf_domain, dkim_res, dkim_check.domains) catch
+                dmarc_mod.DMARCValidator.DMARCEval{ .result = .temperror };
         const dmarc_res = dmarc_eval.result;
 
         self.logger.info("inbound auth ip={s} mailfrom_domain={s} header_from={s}: spf={s} dkim={s} dmarc={s} arc={s}", .{ self.remote_addr, spf_domain, from_domain, spf_res.toString(), dkim_res.toString(), dmarc_res.toString(), arc_res.toString() });
 
-        // Reject only when enforcement is on, DMARC failed, AND the sender's
-        // OWN published policy is p=reject. A domain publishing p=none (or
-        // p=quarantine) is not asking us to reject on its behalf, so honoring
-        // that avoids bouncing legitimate mail (e.g. forwarded messages whose
-        // SPF/DKIM broke in transit). Quarantine-worthy mail is still
-        // delivered with the Authentication-Results header for downstream
-        // filtering.
         const result = InboundAuth{
             .spf = spf_res,
             .dkim = dkim_res,
             .dmarc = dmarc_res,
-            .verified_author = author != null and dmarc_res == .pass,
+            .dmarc_policy = dmarc_eval.policy,
+            .from_header_count = from_count,
+            .verified_author = from_count == 1 and author != null and dmarc_res == .pass,
             .reject_policy = self.config.antispam_enforce and dmarc_res == .fail and dmarc_eval.policy == .reject,
         };
 
@@ -2062,31 +2189,38 @@ pub const Session = struct {
         return result;
     }
 
-    /// Look up the connecting IP against DNS blocklists once per session and
-    /// memoize the count. Fails open (returns 0) on any resolver error.
+    /// Look up the connecting IP against all DNS blocklists once per session and
+    /// memoize the hit count. Fails open (returns 0) on any resolver error.
     fn dnsblHits(self: *Session) u8 {
         if (self.dnsbl_hits_cache) |c| return c;
         var checker = dnsbl_mod.DnsblChecker.init(self.allocator, null);
-        const listed = checker.isBlacklisted(self.remote_addr) catch false;
-        const hits: u8 = if (listed) 1 else 0;
+        const hits = checker.countListings(self.remote_addr) catch 0;
         self.dnsbl_hits_cache = hits;
         return hits;
     }
 
     /// Score an inbound message for spam, reusing the SPF/DKIM/DMARC verdicts
     /// already computed by runInboundAntispam. Gathers connection-reputation
-    /// signals (DNSBL, reverse DNS, HELO), prepends X-Spam-* headers, logs the
-    /// verdict, and returns the report (disposition: accept / junk / reject).
+    /// signals (DNSBL, reverse DNS/FCrDNS, HELO), prepends X-Spam-* headers,
+    /// logs the verdict, and returns the report (disposition: accept / junk / reject).
     fn scoreSpam(self: *Session, message_data: *std.ArrayList(u8), auth_res: InboundAuth) spam_filter.Report {
+        const mail_from = self.mail_from orelse "";
+        const mail_from_dom = domainOf(mail_from);
+        const rdns = checkReverseDns(self.allocator, self.remote_addr);
         var signals = spam_filter.Signals{
             .spf = mapSpf(auth_res.spf),
             .dkim = mapDkim(auth_res.dkim),
             .dmarc = mapDmarc(auth_res.dmarc),
+            .dmarc_policy = mapDmarcPolicy(auth_res.dmarc_policy),
+            .mail_from_domain = if (mail_from_dom.len > 0) mail_from_dom else null,
+            .recipient_domain = firstLocalRecipientDomain(self.rcpt_to.items, &self.config),
+            .from_header_count = auth_res.from_header_count,
+            .no_ptr = rdns.no_ptr,
+            .ptr_not_confirmed = rdns.ptr_not_confirmed,
         };
         if (self.config.enable_dnsbl) {
             signals.dnsbl_hits = self.dnsblHits();
         }
-        signals.no_ptr = !hasReverseDns(self.allocator, self.remote_addr);
 
         const helo = self.client_hostname orelse "";
         signals.helo_forges_us = helo.len > 0 and std.ascii.eqlIgnoreCase(helo, self.config.hostname);
@@ -2166,22 +2300,24 @@ pub const Session = struct {
 
         // Initialize BDAT session if not already started
         if (self.bdat_session == null) {
-            self.bdat_session = chunking.BDATSession.init(self.allocator);
+            self.bdat_session = chunking.BDATSession.initWithLimit(self.allocator, self.config.max_message_size);
             self.bdat_start_time = now;
             self.state = .Data;
         }
 
-        // Process BDAT command
-        const result = self.chunking_handler.handleBDAT(line, &self.conn_wrapper) catch |err| {
-            // ChunkTooLarge fails before any payload byte is read — drain so
-            // the oversized chunk doesn't get parsed as commands. If the chunk
-            // exceeds max_message_size and cannot be drained cleanly, close
-            // the session to prevent SMTP command smuggling.
+        const bdat_deadline = (self.bdat_start_time orelse now) + @as(i64, @intCast(self.config.data_timeout_seconds));
+
+        // Process BDAT command. On any error other than a cleanly drained
+        // ChunkTooLarge, close the session immediately so unread chunk bytes
+        // cannot be smuggled/parsed as subsequent SMTP commands.
+        const result = self.chunking_handler.handleBDATWithDeadline(line, &self.conn_wrapper, bdat_deadline) catch |err| {
             self.logger.err("BDAT error: {}", .{err});
-            var close_session = false;
+            var close_session = true;
             if (err == error.ChunkTooLarge) {
                 close_session = !self.chunking_handler.drainBDATComplete(line, &self.conn_wrapper);
                 try self.sendResponse(writer, 552, "5.3.4 Message size exceeds fixed maximum message size", null);
+            } else if (err == error.DataTimeout) {
+                try self.sendResponse(writer, 421, "4.4.2 DATA transfer timeout exceeded", null);
             } else {
                 try self.sendResponse(writer, 500, "BDAT command failed", null);
             }
@@ -2242,6 +2378,9 @@ pub const Session = struct {
                 defer sent_arena.deinit();
                 const sent = self.captureSentEvidence(sent_arena.allocator(), msg_buf.items);
                 self.stampAcceptedMessage(&msg_buf);
+                if (!self.authenticated) {
+                    removeUntrustedInboundHeaders(&msg_buf, self.config.hostname);
+                }
                 if (shouldRunInboundPipeline(
                     self.authenticated,
                     self.config.antispam_check,
@@ -2327,7 +2466,13 @@ pub const Session = struct {
             self.bdat_session = null;
         }
 
-        self.state = if (self.authenticated) .Authenticated else .Greeted;
+        if (self.authenticated) {
+            self.state = .Authenticated;
+        } else if (self.client_hostname != null) {
+            self.state = .Greeted;
+        } else {
+            self.state = .Initial;
+        }
     }
 
     fn handleRset(self: *Session, writer: anytype) !void {
@@ -2338,6 +2483,11 @@ pub const Session = struct {
     fn handleAuth(self: *Session, writer: anytype, line: []const u8) !void {
         if (!self.config.enable_auth) {
             try self.sendResponse(writer, 502, "Command not implemented", null);
+            return;
+        }
+
+        if (self.state == .Initial) {
+            try self.sendResponse(writer, 503, "5.5.1 Send EHLO first", null);
             return;
         }
 
