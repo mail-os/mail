@@ -237,6 +237,15 @@ pub const ResponseFormatter = struct {
         return try a.dupe(u8, buf.items);
     }
 
+    /// Encode a server-to-client literal per RFC 5804 §4 (`literal-s2c = "{" number "}" CRLF *OCTET`),
+    /// which omits the `+` marker used only in client-to-server literals.
+    pub fn encodeServerLiteral(a: std.mem.Allocator, data: []const u8) ![]const u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.print(a, "{{{d}}}\r\n{s}", .{ data.len, data });
+        return try a.dupe(u8, buf.items);
+    }
+
     pub fn encodeQuoted(a: std.mem.Allocator, data: []const u8) ![]const u8 {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
@@ -467,7 +476,9 @@ pub const ManageSieveSession = struct {
     }
 
     fn processLine(self: *ManageSieveSession, line: []const u8) !bool {
-        const t = std.mem.trim(u8, line, " \t");
+        // Trim only leading whitespace so trailing spaces inside a literal
+        // script payload (PUTSCRIPT / CHECKSCRIPT) are preserved intact.
+        const t = std.mem.trimStart(u8, line, " \t");
         if (t.len == 0) return true;
         var parts = std.mem.splitScalar(u8, t, ' ');
         const cs = parts.next() orelse return true;
@@ -549,6 +560,11 @@ pub const ManageSieveSession = struct {
             return;
         };
         defer creds.deinit(self.allocator);
+        // RFC 4616 §2: reject proxy authorization identities that differ from authcid.
+        if (creds.authzid.len > 0 and !std.mem.eql(u8, creds.authzid, creds.authcid)) {
+            try self.sendNo(null, "Proxy authorization not permitted");
+            return;
+        }
         const auth = self.server.auth_backend orelse {
             try self.sendNo(.TRYLATER, "No auth backend configured");
             return;
@@ -623,7 +639,7 @@ pub const ManageSieveSession = struct {
             try self.sendNo(null, "Script name must not be empty");
             return;
         }
-        const rem = std.mem.trim(u8, args[nm.end..], " \t");
+        const rem = std.mem.trimStart(u8, args[nm.end..], " \t");
         var content: []const u8 = undefined;
         if (LiteralParser.parse(rem)) |lit| {
             if (lit.prefix_len + lit.length > rem.len) {
@@ -654,11 +670,17 @@ pub const ManageSieveSession = struct {
         errdefer self.allocator.free(nc);
         const cc = try self.allocator.dupe(u8, content);
         errdefer self.allocator.free(cc);
+        // RFC 5804 §2.6: overwriting an existing script preserves its active
+        // status and original creation timestamp.
+        var was_active = false;
+        var created_at = now;
         if (self.scripts.fetchRemove(nm.value)) |old| {
+            was_active = old.value.active;
+            created_at = old.value.created_at;
             var s = old.value;
             s.deinit(self.allocator);
         }
-        try self.scripts.put(nc, .{ .name = nc, .content = cc, .active = false, .size = cc.len, .created_at = now, .modified_at = now });
+        try self.scripts.put(nc, .{ .name = nc, .content = cc, .active = was_active, .size = cc.len, .created_at = created_at, .modified_at = now });
         try self.sendOk(null, "Script stored");
     }
 
@@ -718,7 +740,7 @@ pub const ManageSieveSession = struct {
             try self.sendNo(.NONEXISTENT, "No such script");
             return;
         };
-        const lit = try ResponseFormatter.encodeLiteral(self.allocator, sc.content);
+        const lit = try ResponseFormatter.encodeServerLiteral(self.allocator, sc.content);
         defer self.allocator.free(lit);
         try self.send(lit);
         try self.send("\r\n");
@@ -788,7 +810,7 @@ pub const ManageSieveSession = struct {
     }
 
     fn handleCheckScript(self: *ManageSieveSession, args: []const u8) !void {
-        const tr = std.mem.trim(u8, args, " \t");
+        const tr = std.mem.trimStart(u8, args, " \t");
         var content: []const u8 = undefined;
         if (LiteralParser.parse(tr)) |lit| {
             if (lit.prefix_len + lit.length > tr.len) {
@@ -813,10 +835,9 @@ pub const ManageSieveSession = struct {
         const tr = std.mem.trim(u8, args, " \t");
         if (tr.len > 0) {
             if (extractQuotedString(tr)) |tag| {
-                var buf: std.ArrayList(u8) = .empty;
-                defer buf.deinit(self.allocator);
-                try buf.print(self.allocator, "OK (TAG \"{s}\") \"NOOP completed\"\r\n", .{tag.value});
-                const r = try self.allocator.dupe(u8, buf.items);
+                const quoted = try ResponseFormatter.encodeQuoted(self.allocator, tag.value);
+                defer self.allocator.free(quoted);
+                const r = try std.fmt.allocPrint(self.allocator, "OK (TAG {s}) \"NOOP completed\"\r\n", .{quoted});
                 defer self.allocator.free(r);
                 try self.send(r);
                 return;
@@ -898,6 +919,10 @@ pub const ManageSieveServer = struct {
             self.listener = null;
         }
         self.mutex.unlock();
+        if (self.cert_key_pair) |*ckp| {
+            ckp.deinit(self.allocator);
+            self.cert_key_pair = null;
+        }
     }
 
     pub fn start(self: *ManageSieveServer) !void {
@@ -991,7 +1016,9 @@ pub const ManageSieveServer = struct {
         }
         sess.handleConnection() catch |err| {
             std.log.err("ManageSieve session: {}", .{err});
-            sess.sendBye(.TRYLATER, "Internal error") catch {};
+            if (sess.state != .closing) {
+                sess.sendBye(.TRYLATER, "Internal error") catch {};
+            }
         };
     }
 
@@ -1316,4 +1343,40 @@ test "STARTTLS is not advertised and is rejected when no TLS cert is loaded" {
     const out = buf[0..@intCast(n)];
     try std.testing.expect(std.mem.indexOf(u8, out, "\"STARTTLS\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "NO \"STARTTLS not available\"") != null);
+}
+
+test "ManageSieve server literals omit +, trailing literal spaces survive, and overwrite keeps active" {
+    const a = std.testing.allocator;
+    const lit = try ResponseFormatter.encodeServerLiteral(a, "keep;");
+    defer a.free(lit);
+    try std.testing.expectEqualStrings("{5}\r\nkeep;", lit);
+
+    var server = ManageSieveServer.init(a, .{ .enable_tls = false }, null);
+    defer server.deinit();
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, @intCast(@as(u32, std.posix.SOCK.STREAM)), 0, &fds) != 0) return error.SocketPairFailed;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    var sess = ManageSieveSession.init(a, .{ .fd = fds[0] }, &server);
+    defer sess.deinit();
+    sess.state = .authenticated;
+
+    // Script with trailing space must not fail with "Incomplete literal".
+    _ = try sess.processLine("PUTSCRIPT \"main\" {6+}\r\nkeep; ");
+    try std.testing.expect(sess.scripts.contains("main"));
+    _ = try sess.processLine("SETACTIVE \"main\"");
+    try std.testing.expect(sess.scripts.get("main").?.active);
+
+    // Overwriting active script must preserve active flag and created_at.
+    _ = try sess.processLine("PUTSCRIPT \"main\" {5+}\r\nstop;");
+    try std.testing.expect(sess.scripts.get("main").?.active);
+    try std.testing.expectEqualStrings("stop;", sess.scripts.get("main").?.content);
+
+    // GETSCRIPT must emit RFC 5804 §4 server-to-client literal `{5}\r\n` (no `+`).
+    _ = try sess.processLine("GETSCRIPT \"main\"");
+    var buf: [4096]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    const out = buf[0..@intCast(n)];
+    try std.testing.expect(std.mem.indexOf(u8, out, "{5}\r\nstop;\r\nOK\r\n") != null);
 }

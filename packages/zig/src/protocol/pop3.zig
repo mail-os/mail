@@ -4,6 +4,8 @@ const auth = @import("../auth/auth.zig");
 const logger = @import("../core/logger.zig");
 const log_safe = @import("../core/log_safe.zig");
 const fs_compat = @import("../core/fs_compat.zig");
+const socket = @import("../core/socket_compat.zig");
+const database = @import("../storage/database.zig");
 
 /// POP3 Server Implementation (RFC 1939)
 /// Provides simple mail retrieval via POP3 protocol
@@ -83,14 +85,14 @@ pub const Pop3Message = struct {
 /// POP3 session
 pub const Pop3Session = struct {
     allocator: std.mem.Allocator,
-    stream: std.net.Stream,
+    stream: socket.Connection,
     state: Pop3State,
     username: ?[]const u8 = null,
     messages: std.ArrayList(Pop3Message),
     maildrop_locked: bool = false,
     auth_backend: *auth.AuthBackend,
 
-    pub fn init(allocator: std.mem.Allocator, stream: std.net.Stream, auth_backend: *auth.AuthBackend) Pop3Session {
+    pub fn init(allocator: std.mem.Allocator, stream: socket.Connection, auth_backend: *auth.AuthBackend) Pop3Session {
         return .{
             .allocator = allocator,
             .stream = stream,
@@ -98,6 +100,15 @@ pub const Pop3Session = struct {
             .messages = .empty,
             .auth_backend = auth_backend,
         };
+    }
+
+    fn writeAll(self: *Pop3Session, data: []const u8) !void {
+        var sent: usize = 0;
+        while (sent < data.len) {
+            const n = try self.stream.write(data[sent..]);
+            if (n == 0) return error.WriteFailed;
+            sent += n;
+        }
     }
 
     pub fn deinit(self: *Pop3Session) void {
@@ -116,24 +127,16 @@ pub const Pop3Session = struct {
 
     /// Send +OK response
     pub fn sendOk(self: *Pop3Session, message: []const u8) !void {
-        var response: std.ArrayList(u8) = .empty;
-        defer response.deinit(self.allocator);
-
-        const writer = response.writer(self.allocator);
-        try writer.print("+OK {s}\r\n", .{message});
-
-        try self.stream.writeAll(response.items);
+        const response = try std.fmt.allocPrint(self.allocator, "+OK {s}\r\n", .{message});
+        defer self.allocator.free(response);
+        try self.writeAll(response);
     }
 
     /// Send -ERR response
     pub fn sendErr(self: *Pop3Session, message: []const u8) !void {
-        var response: std.ArrayList(u8) = .empty;
-        defer response.deinit(self.allocator);
-
-        const writer = response.writer(self.allocator);
-        try writer.print("-ERR {s}\r\n", .{message});
-
-        try self.stream.writeAll(response.items);
+        const response = try std.fmt.allocPrint(self.allocator, "-ERR {s}\r\n", .{message});
+        defer self.allocator.free(response);
+        try self.writeAll(response);
     }
 
     /// Send a raw message body as a multi-line response, applying byte-stuffing
@@ -141,22 +144,34 @@ pub const Pop3Session = struct {
     /// terminating with the "." octet line. `body` is the raw message bytes;
     /// it is split on CRLF/LF boundaries.
     fn sendMultiLineBody(self: *Pop3Session, body: []const u8) !void {
-        var it = std.mem.splitScalar(u8, body, '\n');
-        while (it.next()) |raw_line| {
-            // Strip a trailing CR so we can re-emit canonical CRLF endings.
-            const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
-                raw_line[0 .. raw_line.len - 1]
-            else
-                raw_line;
+        // Strip a single trailing CRLF/LF before splitting so a normally
+        // newline-terminated message does not gain a spurious blank line
+        // before the POP3 "." terminator.
+        const trimmed_body = if (std.mem.endsWith(u8, body, "\r\n"))
+            body[0 .. body.len - 2]
+        else if (std.mem.endsWith(u8, body, "\n"))
+            body[0 .. body.len - 1]
+        else
+            body;
 
-            if (std.mem.startsWith(u8, line, ".")) {
-                try self.stream.writeAll(".");
+        if (body.len > 0) {
+            var it = std.mem.splitScalar(u8, trimmed_body, '\n');
+            while (it.next()) |raw_line| {
+                // Strip a trailing CR so we can re-emit canonical CRLF endings.
+                const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+                    raw_line[0 .. raw_line.len - 1]
+                else
+                    raw_line;
+
+                if (std.mem.startsWith(u8, line, ".")) {
+                    try self.writeAll(".");
+                }
+                try self.writeAll(line);
+                try self.writeAll("\r\n");
             }
-            try self.stream.writeAll(line);
-            try self.stream.writeAll("\r\n");
         }
         // End with termination octet
-        try self.stream.writeAll(".\r\n");
+        try self.writeAll(".\r\n");
     }
 
     /// Send greeting
@@ -326,12 +341,12 @@ pub const Pop3Session = struct {
                     );
                     defer self.allocator.free(line);
 
-                    try self.stream.writeAll(line);
-                    try self.stream.writeAll("\r\n");
+                    try self.writeAll(line);
+                    try self.writeAll("\r\n");
                 }
             }
 
-            try self.stream.writeAll(".\r\n");
+            try self.writeAll(".\r\n");
         }
     }
 
@@ -410,8 +425,12 @@ pub const Pop3Session = struct {
         try self.sendOk("Maildrop has been reset");
     }
 
-    /// Handle NOOP command
+    /// Handle NOOP command (RFC 1939 §5: valid only in TRANSACTION state)
     fn handleNoop(self: *Pop3Session) !void {
+        if (self.state != .transaction) {
+            try self.sendErr("Not in TRANSACTION state");
+            return;
+        }
         try self.sendOk("NOOP");
     }
 
@@ -514,12 +533,12 @@ pub const Pop3Session = struct {
                     );
                     defer self.allocator.free(line);
 
-                    try self.stream.writeAll(line);
-                    try self.stream.writeAll("\r\n");
+                    try self.writeAll(line);
+                    try self.writeAll("\r\n");
                 }
             }
 
-            try self.stream.writeAll(".\r\n");
+            try self.writeAll(".\r\n");
         }
     }
 
@@ -581,8 +600,14 @@ pub const Pop3Session = struct {
     /// Load messages from the authenticated user's real maildir.
     /// Scans both slots of the authenticated account's Maildir root,
     /// recording each message's full path, on-disk size, and a stable UID
-    /// (the maildir filename).
+    /// (the Maildir base name without `:2,FLAGS`, so IMAP flag changes do not
+    /// cause duplicate POP3 downloads).
     fn loadMessages(self: *Pop3Session) !void {
+        for (self.messages.items) |*msg| {
+            msg.deinit(self.allocator);
+        }
+        self.messages.clearRetainingCapacity();
+
         const username = self.username orelse return;
 
         try @import("../core/maildir_path.zig").validate(username);
@@ -609,7 +634,7 @@ pub const Pop3Session = struct {
 
             const size = fs_compat.getFileSize(path) catch 0;
 
-            const uid = try self.allocator.dupe(u8, filename);
+            const uid = try self.allocator.dupe(u8, database.maildirBaseName(filename));
             errdefer self.allocator.free(uid);
 
             try self.messages.append(self.allocator, .{
@@ -623,15 +648,15 @@ pub const Pop3Session = struct {
 
     /// Process a single command
     pub fn processCommand(self: *Pop3Session, line: []const u8, config: *const Pop3Config) !bool {
-        // Split into command verb and the remaining argument string. Splitting
-        // only on the first space keeps argument values (notably PASS, which may
-        // contain spaces) intact.
-        const trimmed = std.mem.trim(u8, line, " \t");
-        if (trimmed.len == 0) return true;
+        // Trim only leading whitespace before locating the verb so PASS
+        // preserves leading and trailing spaces verbatim per RFC 1939 §7.
+        const trimmed_start = std.mem.trimStart(u8, line, " \t");
+        if (trimmed_start.len == 0) return true;
 
-        const sp = std.mem.indexOfScalar(u8, trimmed, ' ');
-        const cmd_str = if (sp) |i| trimmed[0..i] else trimmed;
-        const args = if (sp) |i| std.mem.trimLeft(u8, trimmed[i + 1 ..], " ") else "";
+        const sp = std.mem.indexOfScalar(u8, trimmed_start, ' ');
+        const cmd_str = if (sp) |i| trimmed_start[0..i] else trimmed_start;
+        const raw_args = if (sp) |i| trimmed_start[i + 1 ..] else "";
+        const args = std.mem.trim(u8, raw_args, " \t");
 
         // Convert command verb to uppercase
         const cmd_upper = try self.allocator.alloc(u8, cmd_str.len);
@@ -657,18 +682,21 @@ pub const Pop3Session = struct {
             }
             try self.handleUser(args);
         } else if (std.mem.eql(u8, cmd_upper, "PASS")) {
-            // PASS argument is the rest of the line verbatim (passwords may
-            // legitimately contain spaces).
-            if (args.len == 0) {
+            // PASS argument is everything after the single separating space,
+            // verbatim (passwords may legitimately start or end with spaces).
+            if (raw_args.len == 0) {
                 try self.sendErr("Missing password");
                 return true;
             }
-            try self.handlePass(args);
+            try self.handlePass(raw_args);
         } else if (std.mem.eql(u8, cmd_upper, "STAT")) {
             try self.handleStat();
         } else if (std.mem.eql(u8, cmd_upper, "LIST")) {
-            const msg_num = if (args.len > 0)
-                (std.fmt.parseInt(usize, args, 10) catch null)
+            const msg_num: ?usize = if (args.len > 0)
+                std.fmt.parseInt(usize, args, 10) catch {
+                    try self.sendErr("Invalid message number");
+                    return true;
+                }
             else
                 null;
             try self.handleList(msg_num);
@@ -703,8 +731,11 @@ pub const Pop3Session = struct {
             };
             try self.handleTop(msg_num, lines);
         } else if (std.mem.eql(u8, cmd_upper, "UIDL")) {
-            const msg_num = if (args.len > 0)
-                (std.fmt.parseInt(usize, args, 10) catch null)
+            const msg_num: ?usize = if (args.len > 0)
+                std.fmt.parseInt(usize, args, 10) catch {
+                    try self.sendErr("Invalid message number");
+                    return true;
+                }
             else
                 null;
             try self.handleUidl(msg_num);
@@ -730,10 +761,10 @@ pub const Pop3Session = struct {
             "UIDL",
         };
         for (caps) |cap| {
-            try self.stream.writeAll(cap);
-            try self.stream.writeAll("\r\n");
+            try self.writeAll(cap);
+            try self.writeAll("\r\n");
         }
-        try self.stream.writeAll(".\r\n");
+        try self.writeAll(".\r\n");
     }
 };
 
@@ -741,7 +772,7 @@ pub const Pop3Session = struct {
 pub const Pop3Server = struct {
     allocator: std.mem.Allocator,
     config: Pop3Config,
-    listener: ?std.net.Server = null,
+    listener: ?socket.Server = null,
     running: std.atomic.Value(bool),
     mutex: mutex_compat.Mutex = .{},
     auth_backend: *auth.AuthBackend,
@@ -761,8 +792,8 @@ pub const Pop3Server = struct {
 
     /// Start the POP3 server
     pub fn start(self: *Pop3Server) !void {
-        const address = std.net.Address.parseIp("0.0.0.0", self.config.port) catch unreachable;
-        self.listener = try address.listen(.{
+        const address = try socket.Address.parseIp("0.0.0.0", self.config.port);
+        self.listener = try socket.Server.listen(address, .{
             .reuse_address = true,
         });
 
@@ -776,9 +807,9 @@ pub const Pop3Server = struct {
                 continue;
             };
 
-            self.handleConnection(connection.stream) catch |err| {
+            // handleConnection always takes ownership of and closes `connection`.
+            self.handleConnection(connection) catch |err| {
                 logger.err("POP3 connection error: {}", .{err});
-                connection.stream.close();
             };
         }
     }
@@ -787,13 +818,21 @@ pub const Pop3Server = struct {
     pub fn stop(self: *Pop3Server) void {
         self.running.store(false, .monotonic);
         if (self.listener) |*listener| {
-            listener.deinit();
+            _ = std.c.shutdown(listener.fd, std.c.SHUT.RDWR);
+            listener.close();
             self.listener = null;
         }
     }
 
     /// Handle a client connection
-    fn handleConnection(self: *Pop3Server, stream: std.net.Stream) !void {
+    fn handleConnection(self: *Pop3Server, stream: socket.Connection) !void {
+        stream.setBlocking();
+        const rcv_secs: i64 = @intCast(@max(self.config.connection_timeout_seconds, 1));
+        const rcv_tv: std.posix.timeval = .{ .sec = @intCast(rcv_secs), .usec = 0 };
+        const snd_tv: std.posix.timeval = .{ .sec = 60, .usec = 0 };
+        std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+        std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+
         var session = try self.allocator.create(Pop3Session);
         session.* = Pop3Session.init(self.allocator, stream, self.auth_backend);
         defer {
@@ -821,7 +860,7 @@ pub const Pop3Server = struct {
             // Extract and process every complete line currently buffered.
             while (std.mem.indexOfScalar(u8, line_buf.items, '\n')) |nl| {
                 const raw_line = line_buf.items[0..nl];
-                const line = std.mem.trimRight(u8, raw_line, "\r");
+                const line = std.mem.trimEnd(u8, raw_line, "\r");
 
                 const continue_processing = session.processCommand(line, &self.config) catch |err| {
                     logger.err("POP3 command processing error: {}", .{err});
@@ -836,8 +875,11 @@ pub const Pop3Server = struct {
                 if (!continue_processing) break :outer;
             }
 
-            // Guard against unbounded buffering of a never-terminated line.
-            if (line_buf.items.len > self.config.max_message_size) break;
+            // Guard against unbounded buffering of a never-terminated command line.
+            if (line_buf.items.len > 4096) {
+                session.sendErr("Line too long") catch {};
+                break;
+            }
         }
     }
 };
@@ -867,4 +909,36 @@ test "POP3 message" {
     try testing.expectEqual(@as(usize, 1), msg.number);
     try testing.expectEqual(@as(usize, 1024), msg.size);
     try testing.expect(!msg.deleted);
+}
+
+test "POP3 sendMultiLineBody avoids spurious blank line and UIDL strips Maildir flags" {
+    const testing = std.testing;
+    var db = try database.Database.init(testing.allocator, ":memory:");
+    defer db.deinit();
+    var backend = auth.AuthBackend.init(testing.allocator, &db);
+    defer backend.deinit();
+
+    var fds: [2]c_int = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, @intCast(@as(u32, std.posix.SOCK.STREAM)), 0, &fds) != 0) return error.SocketPairFailed;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    var sess = Pop3Session.init(testing.allocator, .{ .fd = fds[0] }, &backend);
+    defer sess.deinit();
+
+    // NOOP must be rejected before TRANSACTION state per RFC 1939 §5.
+    const cfg = Pop3Config{};
+    _ = try sess.processCommand("NOOP", &cfg);
+    // sendMultiLineBody must not append an extra CRLF after a trailing CRLF.
+    try sess.sendMultiLineBody("Subject: hi\r\n\r\n.dot\r\n");
+
+    var buf: [512]u8 = undefined;
+    const n = std.c.read(fds[1], &buf, buf.len);
+    try testing.expect(n > 0);
+    const out = buf[0..@intCast(n)];
+    try testing.expectEqualStrings(
+        "-ERR Not in TRANSACTION state\r\nSubject: hi\r\n\r\n..dot\r\n.\r\n",
+        out,
+    );
+    try testing.expectEqualStrings("12345.1.eml", database.maildirBaseName("12345.1.eml:2,RS"));
 }
