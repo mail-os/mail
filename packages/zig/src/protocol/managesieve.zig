@@ -247,10 +247,13 @@ pub const ResponseFormatter = struct {
     }
 
     pub fn encodeQuoted(a: std.mem.Allocator, data: []const u8) ![]const u8 {
+        if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidQuotedString;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         try buf.append(a, '"');
         for (data) |c| {
+            // RFC 5804 §4: quoted-safe forbids CR, LF, and NUL.
+            if (c == '\r' or c == '\n' or c == 0) return error.InvalidQuotedString;
             if (c == '\\' or c == '"') try buf.append(a, '\\');
             try buf.append(a, c);
         }
@@ -292,11 +295,20 @@ fn extractQuotedString(input: []const u8) ?QStr {
     const off = @intFromPtr(tr.ptr) - @intFromPtr(input.ptr);
     var i: usize = 1;
     while (i < tr.len) {
-        if (tr[i] == '\\' and i + 1 < tr.len) {
+        const c = tr[i];
+        // RFC 5804 §4: quoted-safe forbids CR, LF, and NUL.
+        if (c == '\r' or c == '\n' or c == 0) return null;
+        if (c == '\\' and i + 1 < tr.len) {
+            const next = tr[i + 1];
+            if (next == '\r' or next == '\n' or next == 0) return null;
             i += 2;
             continue;
         }
-        if (tr[i] == '"') return .{ .value = tr[1..i], .end = off + i + 1 };
+        if (c == '"') {
+            const val = tr[1..i];
+            if (!std.unicode.utf8ValidateSlice(val)) return null;
+            return .{ .value = val, .end = off + i + 1 };
+        }
         i += 1;
     }
     return null;
@@ -304,13 +316,83 @@ fn extractQuotedString(input: []const u8) ?QStr {
 
 fn validateSieveScript(script: []const u8) bool {
     if (script.len == 0 or !std.unicode.utf8ValidateSlice(script)) return false;
-    var d: i32 = 0;
-    for (script) |c| {
-        if (c == '{') d += 1;
-        if (c == '}') d -= 1;
-        if (d < 0) return false;
+    var depth: i32 = 0;
+    var i: usize = 0;
+    while (i < script.len) {
+        const c = script[i];
+        // Skip # line comments (RFC 5228 §2.3)
+        if (c == '#') {
+            while (i < script.len and script[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        // Skip /* ... */ bracketed comments
+        if (c == '/' and i + 1 < script.len and script[i + 1] == '*') {
+            i += 2;
+            var closed = false;
+            while (i + 1 < script.len) : (i += 1) {
+                if (script[i] == '*' and script[i + 1] == '/') {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) return false;
+            continue;
+        }
+        // Skip quoted strings (handling \" and \\)
+        if (c == '"') {
+            i += 1;
+            var closed = false;
+            while (i < script.len) {
+                if (script[i] == '\\' and i + 1 < script.len) {
+                    i += 2;
+                    continue;
+                }
+                if (script[i] == '"') {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed) return false;
+            continue;
+        }
+        // Skip multiline text: blocks (terminated by ".\r\n" or ".\n" on its own line)
+        if ((c == 't' or c == 'T') and i + 5 <= script.len and
+            std.ascii.eqlIgnoreCase(script[i .. i + 5], "text:") and
+            (i == 0 or !std.ascii.isAlphanumeric(script[i - 1])))
+        {
+            var j = i + 5;
+            while (j < script.len and (script[j] == ' ' or script[j] == '\t')) : (j += 1) {}
+            if (j < script.len and script[j] == '#') {
+                while (j < script.len and script[j] != '\n') : (j += 1) {}
+            }
+            if (j < script.len and (script[j] == '\r' or script[j] == '\n')) {
+                if (script[j] == '\r' and j + 1 < script.len and script[j + 1] == '\n') j += 2 else j += 1;
+                var terminated = false;
+                while (j < script.len) {
+                    const line_end = std.mem.indexOfScalarPos(u8, script, j, '\n') orelse script.len;
+                    const line = std.mem.trimEnd(u8, script[j..line_end], "\r");
+                    j = if (line_end < script.len) line_end + 1 else script.len;
+                    if (std.mem.eql(u8, line, ".")) {
+                        terminated = true;
+                        break;
+                    }
+                }
+                if (!terminated) return false;
+                i = j;
+                continue;
+            }
+        }
+        if (c == '{') depth += 1;
+        if (c == '}') {
+            depth -= 1;
+            if (depth < 0) return false;
+        }
+        i += 1;
     }
-    return d == 0;
+    return depth == 0;
 }
 
 pub fn checkScriptSize(size: usize, max: usize) bool {
@@ -394,6 +476,8 @@ pub const ManageSieveSession = struct {
     fn sendCapabilities(self: *ManageSieveSession) !void {
         var cap = ManageSieveCapability.init(&self.server.config);
         if (self.tls_active or self.server.cert_key_pair == null) cap.starttls = false;
+        // RFC 5804 §1.7: do not advertise cleartext SASL PLAIN before STARTTLS when TLS is enabled.
+        if (self.server.config.enable_tls and !self.tls_active) cap.sasl_mechanisms = "";
         const s = try cap.format(self.allocator);
         defer self.allocator.free(s);
         try self.send(s);
@@ -535,6 +619,11 @@ pub const ManageSieveSession = struct {
             try self.sendNo(null, "Already authenticated");
             return;
         }
+        // RFC 5804 §1.7 / §2.1: require TLS before accepting cleartext PLAIN credentials.
+        if (self.server.config.enable_tls and !self.tls_active) {
+            try self.sendNo(.ENCRYPT_NEEDED, "TLS required before authentication");
+            return;
+        }
         const mech = extractQuotedString(args) orelse {
             try self.sendNo(null, "Missing authentication mechanism");
             return;
@@ -670,6 +759,8 @@ pub const ManageSieveSession = struct {
         errdefer self.allocator.free(nc);
         const cc = try self.allocator.dupe(u8, content);
         errdefer self.allocator.free(cc);
+        // Reserve capacity BEFORE removing any existing script so OOM cannot destroy it.
+        try self.scripts.ensureUnusedCapacity(1);
         // RFC 5804 §2.6: overwriting an existing script preserves its active
         // status and original creation timestamp.
         var was_active = false;
@@ -680,7 +771,7 @@ pub const ManageSieveSession = struct {
             var s = old.value;
             s.deinit(self.allocator);
         }
-        try self.scripts.put(nc, .{ .name = nc, .content = cc, .active = was_active, .size = cc.len, .created_at = created_at, .modified_at = now });
+        self.scripts.putAssumeCapacity(nc, .{ .name = nc, .content = cc, .active = was_active, .size = cc.len, .created_at = created_at, .modified_at = now });
         try self.sendOk(null, "Script stored");
     }
 
@@ -797,11 +888,13 @@ pub const ManageSieveSession = struct {
         const cr = old.created_at;
         const new_active = if (wa) try self.allocator.dupe(u8, nn.value) else null;
         errdefer if (new_active) |na| self.allocator.free(na);
+        // Reserve capacity BEFORE removing the old script so OOM cannot lose it.
+        try self.scripts.ensureUnusedCapacity(1);
         if (self.scripts.fetchRemove(on.value)) |o| {
             var s = o.value;
             s.deinit(self.allocator);
         }
-        try self.scripts.put(nk, .{ .name = nk, .content = cc, .active = wa, .size = cc.len, .created_at = cr, .modified_at = time_compat.timestamp() });
+        self.scripts.putAssumeCapacity(nk, .{ .name = nk, .content = cc, .active = wa, .size = cc.len, .created_at = cr, .modified_at = time_compat.timestamp() });
         if (new_active) |na| {
             if (self.active_script) |a| self.allocator.free(a);
             self.active_script = na;
@@ -862,6 +955,7 @@ pub const ManageSieveServer = struct {
     listener: ?socket.Server,
     cert_key_pair: ?tls.config.CertKeyPair = null,
     running: std.atomic.Value(bool),
+    accept_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mutex: mutex_compat.Mutex,
     active_sessions: usize,
     auth_backend: ?*AuthBackendInterface,
@@ -913,6 +1007,12 @@ pub const ManageSieveServer = struct {
 
     pub fn deinit(self: *ManageSieveServer) void {
         self.stop();
+        // Wait for the accept loop and active TLS/session workers to finish
+        // before closing the listener or freeing cert_key_pair.
+        var waited_ms: usize = 0;
+        while ((self.accept_active.load(.acquire) or self.getActiveSessionCount() > 0) and waited_ms < 5000) : (waited_ms += 10) {
+            time_compat.sleepMs(10);
+        }
         self.mutex.lock();
         if (self.listener) |*l| {
             l.close();
@@ -941,6 +1041,7 @@ pub const ManageSieveServer = struct {
         self.mutex.lock();
         self.listener = listener;
         self.mutex.unlock();
+        self.accept_active.store(true, .release);
         self.running.store(true, .release);
         defer {
             self.running.store(false, .release);
@@ -951,6 +1052,7 @@ pub const ManageSieveServer = struct {
             }
             self.mutex.unlock();
             while (self.getActiveSessionCount() > 0) time_compat.sleepMs(10);
+            self.accept_active.store(false, .release);
         }
         std.log.info("ManageSieve listening on port {d}", .{self.config.port});
         while (self.running.load(.acquire)) {
