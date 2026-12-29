@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const cli = @import("zig-cli");
+const io_compat = @import("../core/io_compat.zig");
 const version = @import("../core/version.zig");
 
 pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
@@ -18,15 +19,20 @@ pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
 }
 
 fn versionAction(ctx: *cli.BaseCommand.ParseContext) !void {
+    const io = io_compat.getIo();
+    var buf: [256]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     if (ctx.hasOption("short")) {
-        std.debug.print("{s}\n", .{version.version});
+        try stdout.interface.print("{s}\n", .{version.version});
+        try stdout.interface.flush();
         return;
     }
     const info = version.getBuildInfo();
-    std.debug.print("mail {s} ({s}, zig {s}, {s})\n", .{
+    try stdout.interface.print("mail {s} ({s}, zig {s}, {s})\n", .{
         version.version_display,
         info.target,
         info.zig_version,
         info.build_mode,
     });
+    try stdout.interface.flush();
 }

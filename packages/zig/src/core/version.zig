@@ -52,7 +52,7 @@ pub const VersionComparison = enum {
     greater_than,
 };
 
-/// Parse a version string into components
+/// Parse a version string into components (requires valid major.minor.patch).
 pub fn parseVersion(ver_string: []const u8) ?struct { major: u32, minor: u32, patch: u32 } {
     var parts: [3]u32 = .{ 0, 0, 0 };
     var part_idx: usize = 0;
@@ -60,20 +60,20 @@ pub fn parseVersion(ver_string: []const u8) ?struct { major: u32, minor: u32, pa
 
     // Skip leading 'v' if present
     const str = if (ver_string.len > 0 and ver_string[0] == 'v') ver_string[1..] else ver_string;
+    if (str.len == 0) return null;
 
     for (str, 0..) |c, i| {
         if (c == '.') {
-            if (part_idx >= 2) return null;
+            if (part_idx >= 2 or i == start) return null;
             parts[part_idx] = std.fmt.parseInt(u32, str[start..i], 10) catch return null;
             part_idx += 1;
             start = i + 1;
         }
     }
 
-    // Parse last part
-    if (start < str.len) {
-        parts[part_idx] = std.fmt.parseInt(u32, str[start..], 10) catch return null;
-    }
+    // Require all three numeric components (major.minor.patch) with non-empty patch.
+    if (part_idx != 2 or start >= str.len) return null;
+    parts[part_idx] = std.fmt.parseInt(u32, str[start..], 10) catch return null;
 
     return .{ .major = parts[0], .minor = parts[1], .patch = parts[2] };
 }
@@ -201,6 +201,12 @@ test "parseVersion" {
     try std.testing.expectEqual(@as(u32, 0), v2.patch);
 
     try std.testing.expect(parseVersion("invalid") == null);
+    try std.testing.expect(parseVersion("") == null);
+    try std.testing.expect(parseVersion("v") == null);
+    try std.testing.expect(parseVersion("1.") == null);
+    try std.testing.expect(parseVersion("1.2") == null);
+    try std.testing.expect(parseVersion("1.2.") == null);
+    try std.testing.expect(parseVersion("1..3") == null);
 }
 
 test "compareVersions" {

@@ -548,11 +548,26 @@ fn upgradeAction(ctx: *cli.BaseCommand.ParseContext) !void {
         std.debug.print("Skipping service restart (--no-restart).\n", .{});
         return;
     }
-    if (!restartService(allocator, service) and had_existing) {
+    if (!restartService(allocator, service, false) and had_existing) {
         std.debug.print("Rolling back to the previous binary.\n", .{});
-        var restore = execCommand(allocator, &[_][]const u8{ "cp", "-p", backup_path, target }) catch null;
-        if (restore) |*r| freeExec(allocator, r);
-        _ = restartService(allocator, service);
+        // Stage and atomically rename the backup so a restarting systemd unit
+        // cannot cause ETXTBSY ("Text file busy") on an in-place `cp`.
+        const rollback_stage = std.fmt.allocPrint(allocator, "{s}.rollback", .{target}) catch null;
+        defer if (rollback_stage) |p| allocator.free(p);
+        if (rollback_stage) |stage| {
+            var cp_res = execCommand(allocator, &[_][]const u8{ "cp", "-p", backup_path, stage }) catch null;
+            const copied = if (cp_res) |r| r.success else false;
+            if (cp_res) |*r| freeExec(allocator, r);
+            if (copied) {
+                var mv_res = execCommand(allocator, &[_][]const u8{ "mv", "-f", stage, target }) catch null;
+                if (mv_res) |*r| freeExec(allocator, r);
+            } else {
+                var rm_res = execCommand(allocator, &[_][]const u8{ "rm", "-f", stage }) catch null;
+                if (rm_res) |*r| freeExec(allocator, r);
+            }
+        }
+        // Force-start the service even though it just crashed and is inactive.
+        _ = restartService(allocator, service, true);
         return error.UpgradeRolledBack;
     }
 }
@@ -563,26 +578,32 @@ fn verifyBinary(allocator: std.mem.Allocator, path: []const u8) bool {
     var result = execCommand(allocator, &[_][]const u8{ path, "version", "--short" }) catch return false;
     defer freeExec(allocator, &result);
     if (!result.success) return false;
-    // A release old enough to predate `mail version` still exits non-zero
-    // above, so reaching here means the new binary answered.
-    return ver.parseVersion(std.mem.trim(u8, result.stdout, " \t\r\n")) != null;
+    // Prefer stdout (current releases); tolerate stderr for older releases that
+    // printed `version --short` via std.debug.print. Empty output never passes.
+    const out = std.mem.trim(u8, result.stdout, " \t\r\n");
+    const text = if (out.len > 0) out else std.mem.trim(u8, result.stderr, " \t\r\n");
+    return ver.parseVersion(text) != null;
 }
 
 /// Returns true when the service is running afterwards (or when there is no
 /// service to manage). False means the caller should roll back.
-fn restartService(allocator: std.mem.Allocator, service: []const u8) bool {
+/// When `force` is true (rollback path), restart unconditionally even if the
+/// failed upgrade left the unit inactive.
+fn restartService(allocator: std.mem.Allocator, service: []const u8, force: bool) bool {
     // Probe systemctl by invoking it directly: `command -v` is a shell
     // builtin and cannot be exec'd without a shell. A spawn failure here
     // means systemctl is absent (e.g. macOS or a minimal container).
-    var active_result = execCommand(allocator, &[_][]const u8{ "systemctl", "is-active", "--quiet", service }) catch {
-        std.debug.print("systemctl not available; restart the service manually.\n", .{});
-        return true;
-    };
-    const is_active = active_result.success;
-    freeExec(allocator, &active_result);
-    if (!is_active) {
-        std.debug.print("Service {s} is not active; nothing to restart.\n", .{service});
-        return true;
+    if (!force) {
+        var active_result = execCommand(allocator, &[_][]const u8{ "systemctl", "is-active", "--quiet", service }) catch {
+            std.debug.print("systemctl not available; restart the service manually.\n", .{});
+            return true;
+        };
+        const is_active = active_result.success;
+        freeExec(allocator, &active_result);
+        if (!is_active) {
+            std.debug.print("Service {s} is not active; nothing to restart.\n", .{service});
+            return true;
+        }
     }
 
     var restart_result = execCommand(allocator, &[_][]const u8{ "systemctl", "restart", service }) catch {

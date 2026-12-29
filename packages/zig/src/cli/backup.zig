@@ -287,6 +287,10 @@ fn createAction(ctx: *cli.BaseCommand.ParseContext) !void {
         \\systemctl stop mail 2>/dev/null || true
         \\sleep 2
         \\echo 'Backing up database...'
+        \\if command -v sqlite3 >/dev/null 2>&1; then
+        \\    [ -f '{0s}/mail.db' ] && sqlite3 '{0s}/mail.db' 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
+        \\    [ -f '{0s}/smtp.db' ] && sqlite3 '{0s}/smtp.db' 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
+        \\fi
         \\cp -a '{0s}/mail.db' "$BACKUP_DIR/" 2>/dev/null || cp -a '{0s}/smtp.db' "$BACKUP_DIR/" 2>/dev/null || echo 'No database found'
         \\echo 'Backing up mailboxes...'
         \\tar czf "$BACKUP_DIR/mailboxes.tar.gz" -C '{1s}' . 2>/dev/null || echo 'No mailboxes found'
@@ -362,6 +366,7 @@ fn restoreAction(ctx: *cli.BaseCommand.ParseContext) !void {
         \\    if [ "$was_active" = yes ]; then systemctl start mail; fi
         \\    exit 1
         \\fi
+        \\rm -f '{2s}/mail.db-wal' '{2s}/mail.db-shm' '{2s}/smtp.db-wal' '{2s}/smtp.db-shm'
         \\cp -a "$snapshot" '{2s}/mail.db'
         \\chown mail-server:mail-server '{2s}/mail.db'
         \\if [ -f "$backup/mailboxes.tar.gz" ]; then
