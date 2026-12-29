@@ -220,6 +220,10 @@ pub fn build(b: *std.Build) void {
             .filters = if (test_filter) |filter| &.{filter} else if (std.mem.eql(u8, test_file, "src/security_regression_test.zig")) &.{"security:"} else &.{},
         });
 
+        // The sources embed the generated webmail files, which a fresh
+        // checkout does not have yet.
+        if (webmail_build_step) |step| unit_tests.step.dependOn(step);
+
         const run_unit_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit_tests.step);
         installTestProgram(b, test_bins_step, unit_tests, test_file);
@@ -254,6 +258,8 @@ pub fn build(b: *std.Build) void {
         const compliance_tests = b.addTest(.{
             .root_module = test_module,
         });
+
+        if (webmail_build_step) |step| compliance_tests.step.dependOn(step);
 
         const run_compliance_tests = b.addRunArtifact(compliance_tests);
         rfc_test_step.dependOn(&run_compliance_tests.step);
@@ -293,9 +299,12 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         fuzz_module.addImport("mail", mail_test_module);
-        const run_fuzz_tests = b.addRunArtifact(b.addTest(.{
+        const fuzz_program = b.addTest(.{
             .root_module = fuzz_module,
-        }));
+        });
+        if (webmail_build_step) |step| fuzz_program.step.dependOn(step);
+
+        const run_fuzz_tests = b.addRunArtifact(fuzz_program);
         fuzz_step.dependOn(&run_fuzz_tests.step);
     }
 
