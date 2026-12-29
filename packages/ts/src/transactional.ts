@@ -117,7 +117,7 @@ export class MailTransactionalClient {
           : Math.floor(Date.now() / 1000),
         recipients: typeof body.recipients === 'number' && Number.isFinite(body.recipients)
           ? body.recipients
-          : request.to.length,
+          : request.to.length + (request.cc?.length ?? 0) + (request.bcc?.length ?? 0),
       }
     }
     finally {
