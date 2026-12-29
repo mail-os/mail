@@ -62,3 +62,43 @@ test "maildirBaseName strips the suffix" {
     try std.testing.expectEqualStrings("123.msg.eml", database.maildirBaseName("123.msg.eml:2,FS"));
     try std.testing.expectEqualStrings("123.msg.eml", database.maildirBaseName("123.msg.eml"));
 }
+
+test "syncMailboxUids advances UIDVALIDITY across deletions and recovers behind uidnext" {
+    const allocator = std.testing.allocator;
+    var db = try database.Database.init(allocator, ":memory:");
+    defer db.deinit();
+
+    const first_mb = try db.getOrCreateMailbox("alice", "Projects");
+    try db.exec("DELETE FROM imap_mailboxes WHERE username = 'alice' AND mailbox = 'Projects'");
+
+    // Seed an existing UID without a mailbox row so uidnext starts behind MAX(uid).
+    try db.exec("INSERT INTO imap_uids (username, mailbox, filename, uid) VALUES ('alice', 'Projects', '100.eml', 10)");
+
+    const keys = [_][]const u8{ "100.eml:2,S", "200.eml" };
+    const uids = try db.syncMailboxUids(allocator, "alice", "Projects", &keys);
+    defer allocator.free(uids);
+
+    try std.testing.expectEqual(@as(i64, 10), uids[0]);
+    try std.testing.expectEqual(@as(i64, 11), uids[1]);
+    try std.testing.expectEqual(@as(i64, 12), try db.getUidNext("alice", "Projects"));
+
+    const recreated = try db.getOrCreateMailbox("alice", "Projects");
+    try std.testing.expect(recreated.uidvalidity > first_mb.uidvalidity);
+}
+
+test "deleteUser clears IMAP mailboxes and UIDs and advances UIDVALIDITY" {
+    const allocator = std.testing.allocator;
+    var db = try database.Database.init(allocator, ":memory:");
+    defer db.deinit();
+
+    _ = try db.createUser("bob@test.local", "hash", "bob@test.local");
+    const before = try db.getOrCreateMailbox("bob@test.local", "INBOX");
+    _ = try db.assignUid("bob@test.local", "INBOX", "100.eml");
+
+    try db.deleteUser("bob@test.local");
+    try std.testing.expect((try db.getUidForFile("bob@test.local", "INBOX", "100.eml")) == null);
+
+    // Recreating the same user must get a strictly greater UIDVALIDITY.
+    const after = try db.getOrCreateMailbox("bob@test.local", "INBOX");
+    try std.testing.expect(after.uidvalidity > before.uidvalidity);
+}

@@ -277,6 +277,7 @@ pub const Database = struct {
         var database = try open(allocator, db_path, sqlite.SQLITE_OPEN_READWRITE);
         errdefer database.deinit();
         try database.exec("PRAGMA busy_timeout=5000;");
+        try database.exec("PRAGMA foreign_keys=ON;");
         return database;
     }
 
@@ -336,6 +337,11 @@ pub const Database = struct {
         // (SQLite ignores them unless this pragma is on, per connection)
         const fk_pragma = "PRAGMA foreign_keys=ON;";
         try self.exec(fk_pragma);
+
+        // Keep temporary sorts/CTEs in RAM and give SQLite a 16 MB page cache
+        // instead of the 2 MB default.
+        try self.exec("PRAGMA temp_store=MEMORY;");
+        try self.exec("PRAGMA cache_size=-16000;");
     }
 
     /// exec without taking the mutex — for use inside methods that already
@@ -4470,6 +4476,20 @@ pub const Database = struct {
         }
         try self.deleteUserSessionsLocked(username);
         try self.deleteUserResetTokensLocked(username);
+        {
+            const del_uids = try tx.prepare("DELETE FROM imap_uids WHERE username = ?1");
+            defer del_uids.finalize();
+            try del_uids.bind(1, username);
+            _ = try del_uids.step();
+        }
+        {
+            // Deleting imap_mailboxes fires imap_mailbox_deleted_generation so
+            // recreating the username never resurrects a prior UIDVALIDITY.
+            const del_mb = try tx.prepare("DELETE FROM imap_mailboxes WHERE username = ?1");
+            defer del_mb.finalize();
+            try del_mb.bind(1, username);
+            _ = try del_mb.step();
+        }
         try tx.commit();
     }
 
@@ -4491,6 +4511,20 @@ pub const Database = struct {
 
         try self.deleteUserSessionsLocked(username);
         try self.deleteUserResetTokensLocked(username);
+        {
+            const del_uids = try tx.prepare("DELETE FROM imap_uids WHERE username = ?1");
+            defer del_uids.finalize();
+            try del_uids.bind(1, username);
+            _ = try del_uids.step();
+        }
+        {
+            // Deleting imap_mailboxes fires imap_mailbox_deleted_generation so
+            // recreating the username never resurrects a prior UIDVALIDITY.
+            const del_mb = try tx.prepare("DELETE FROM imap_mailboxes WHERE username = ?1");
+            defer del_mb.finalize();
+            try del_mb.bind(1, username);
+            _ = try del_mb.step();
+        }
 
         const sql = "DELETE FROM users WHERE username = ?1";
 
@@ -5667,12 +5701,77 @@ pub const Database = struct {
         const uids = try allocator.alloc(i64, uid_keys.len);
         errdefer allocator.free(uids);
 
+        const sel_sql: [:0]const u8 = "SELECT uid FROM imap_uids WHERE username = ?1 AND mailbox = ?2 AND filename = ?3";
+        var sel_stmt: ?*sqlite.sqlite3_stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sel_sql.ptr, -1, &sel_stmt, null) != sqlite.SQLITE_OK)
+            return DatabaseError.PrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(sel_stmt);
+
+        // Fast read-only path: when the mailbox already exists and every key
+        // already has a UID, avoid taking a BEGIN IMMEDIATE write lock.
+        var had_mailbox = false;
+        {
+            const mb_sql: [:0]const u8 = "SELECT 1 FROM imap_mailboxes WHERE username = ?1 AND mailbox = ?2";
+            var mb_stmt: ?*sqlite.sqlite3_stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, mb_sql.ptr, -1, &mb_stmt, null) != sqlite.SQLITE_OK)
+                return DatabaseError.PrepareFailed;
+            defer _ = sqlite.sqlite3_finalize(mb_stmt);
+            try checkBind(sqlite3_bind_text_raw(mb_stmt, 1, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
+            try checkBind(sqlite3_bind_text_raw(mb_stmt, 2, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
+            const step_rc = sqlite.sqlite3_step(mb_stmt);
+            if (step_rc == sqlite.SQLITE_ROW) {
+                had_mailbox = true;
+            } else if (step_rc != sqlite.SQLITE_DONE) {
+                return DatabaseError.StepFailed;
+            }
+        }
+
+        if (had_mailbox) {
+            var all_found = true;
+            for (uid_keys, 0..) |key, i| {
+                const base = maildirBaseName(key);
+                _ = sqlite.sqlite3_reset(sel_stmt);
+                try checkBind(sqlite3_bind_text_raw(sel_stmt, 1, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
+                try checkBind(sqlite3_bind_text_raw(sel_stmt, 2, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
+                try checkBind(sqlite3_bind_text_raw(sel_stmt, 3, base.ptr, @intCast(base.len), SQLITE_TRANSIENT_PTR));
+                const step_rc = sqlite.sqlite3_step(sel_stmt);
+                if (step_rc == sqlite.SQLITE_ROW) {
+                    uids[i] = sqlite.sqlite3_column_int64(sel_stmt, 0);
+                } else if (step_rc == sqlite.SQLITE_DONE) {
+                    all_found = false;
+                    break;
+                } else {
+                    return DatabaseError.StepFailed;
+                }
+            }
+            if (all_found) return uids;
+        }
+
         try self.execLocked("BEGIN IMMEDIATE");
         errdefer self.execLocked("ROLLBACK") catch {};
 
+        // Ensure mailbox exists with monotonic UIDVALIDITY across deletions
+        // and bound uidnext from below by MAX(uid) + 1 so new inserts cannot
+        // collide on UNIQUE(username, mailbox, uid).
+        {
+            const ensure_sql: [:0]const u8 =
+                \\INSERT INTO imap_mailboxes(username,mailbox,uidvalidity,uidnext)
+                \\VALUES(?1,?2,MAX(?3,COALESCE((SELECT uidvalidity+1 FROM imap_mailbox_generations WHERE username=?1 AND mailbox=?2),0)),
+                \\       (SELECT COALESCE(MAX(uid),0)+1 FROM imap_uids WHERE username=?1 AND mailbox=?2))
+                \\ON CONFLICT(username,mailbox) DO UPDATE SET uidnext=MAX(imap_mailboxes.uidnext,excluded.uidnext)
+            ;
+            var ensure_stmt: ?*sqlite.sqlite3_stmt = null;
+            if (sqlite.sqlite3_prepare_v2(self.db, ensure_sql.ptr, -1, &ensure_stmt, null) != sqlite.SQLITE_OK)
+                return DatabaseError.PrepareFailed;
+            defer _ = sqlite.sqlite3_finalize(ensure_stmt);
+            try checkBind(sqlite3_bind_text_raw(ensure_stmt, 1, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
+            try checkBind(sqlite3_bind_text_raw(ensure_stmt, 2, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
+            try checkBind(sqlite.sqlite3_bind_int64(ensure_stmt, 3, @max(@as(i64, 1), time_compat.timestamp())));
+            if (sqlite.sqlite3_step(ensure_stmt) != sqlite.SQLITE_DONE) return DatabaseError.StepFailed;
+        }
+
         // Current uidnext for the mailbox
         var uidnext: i64 = 1;
-        var had_mailbox = false;
         {
             const sql: [:0]const u8 = "SELECT uidnext FROM imap_mailboxes WHERE username = ?1 AND mailbox = ?2";
             var stmt: ?*sqlite.sqlite3_stmt = null;
@@ -5684,18 +5783,11 @@ pub const Database = struct {
             const step_rc = sqlite.sqlite3_step(stmt);
             if (step_rc == sqlite.SQLITE_ROW) {
                 uidnext = sqlite.sqlite3_column_int64(stmt, 0);
-                had_mailbox = true;
             } else if (step_rc != sqlite.SQLITE_DONE) {
                 return DatabaseError.StepFailed;
             }
         }
         const start_uidnext = uidnext;
-
-        const sel_sql: [:0]const u8 = "SELECT uid FROM imap_uids WHERE username = ?1 AND mailbox = ?2 AND filename = ?3";
-        var sel_stmt: ?*sqlite.sqlite3_stmt = null;
-        if (sqlite.sqlite3_prepare_v2(self.db, sel_sql.ptr, -1, &sel_stmt, null) != sqlite.SQLITE_OK)
-            return DatabaseError.PrepareFailed;
-        defer _ = sqlite.sqlite3_finalize(sel_stmt);
 
         const ins_sql: [:0]const u8 = "INSERT OR IGNORE INTO imap_uids (username, mailbox, filename, uid) VALUES (?1, ?2, ?3, ?4)";
         var ins_stmt: ?*sqlite.sqlite3_stmt = null;
@@ -5740,24 +5832,33 @@ pub const Database = struct {
             }
         }
 
-        // Persist uidnext once for the whole batch (upsert if mailbox row did not exist yet)
-        if (uidnext != start_uidnext or !had_mailbox) {
+        // Persist bumped uidnext once for the whole batch
+        if (uidnext != start_uidnext) {
             const upd_sql: [:0]const u8 =
-                "INSERT INTO imap_mailboxes (username, mailbox, uidvalidity, uidnext) VALUES (?1, ?2, ?3, ?4) " ++
-                "ON CONFLICT(username, mailbox) DO UPDATE SET uidnext = excluded.uidnext";
+                "UPDATE imap_mailboxes SET uidnext = MAX(uidnext, ?1) WHERE username = ?2 AND mailbox = ?3";
             var upd_stmt: ?*sqlite.sqlite3_stmt = null;
             if (sqlite.sqlite3_prepare_v2(self.db, upd_sql.ptr, -1, &upd_stmt, null) != sqlite.SQLITE_OK)
                 return DatabaseError.PrepareFailed;
             defer _ = sqlite.sqlite3_finalize(upd_stmt);
-            try checkBind(sqlite3_bind_text_raw(upd_stmt, 1, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
-            try checkBind(sqlite3_bind_text_raw(upd_stmt, 2, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
-            try checkBind(sqlite.sqlite3_bind_int64(upd_stmt, 3, @max(@as(i64, 1), time_compat.timestamp())));
-            try checkBind(sqlite.sqlite3_bind_int64(upd_stmt, 4, uidnext));
+            try checkBind(sqlite.sqlite3_bind_int64(upd_stmt, 1, uidnext));
+            try checkBind(sqlite3_bind_text_raw(upd_stmt, 2, username.ptr, @intCast(username.len), SQLITE_TRANSIENT_PTR));
+            try checkBind(sqlite3_bind_text_raw(upd_stmt, 3, mailbox.ptr, @intCast(mailbox.len), SQLITE_TRANSIENT_PTR));
             if (sqlite.sqlite3_step(upd_stmt) != sqlite.SQLITE_DONE) return DatabaseError.StepFailed;
         }
 
         try self.execLocked("COMMIT");
         return uids;
+    }
+
+    /// Delete a single filename's UID row after a message is moved out or purged.
+    pub fn removeUidForFile(self: *Database, username: []const u8, mailbox: []const u8, filename: []const u8) !void {
+        const base = maildirBaseName(filename);
+        const stmt = try self.prepare("DELETE FROM imap_uids WHERE username = ?1 AND mailbox = ?2 AND filename = ?3");
+        defer stmt.finalize();
+        try stmt.bind(1, username);
+        try stmt.bind(2, mailbox);
+        try stmt.bind(3, base);
+        _ = try stmt.step();
     }
 
     /// Assign a UID to a filename and bump uidnext. Returns the assigned UID.
