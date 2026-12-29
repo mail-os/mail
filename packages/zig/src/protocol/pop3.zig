@@ -216,7 +216,7 @@ pub const Pop3Session = struct {
         const requested = self.username.?;
         const account = self.auth_backend.authenticateClient(
             self.allocator,
-            self.connection.peerIp(),
+            self.stream.peerIp(),
             requested,
             password,
             null,
@@ -267,6 +267,7 @@ pub const Pop3Session = struct {
 
         // Lock maildrop and load messages
         self.lockMaildrop() catch |err| {
+            self.clearCredentials();
             if (err == error.MaildropLocked) {
                 // RFC 1939 §3: the maildrop must be locked by exactly one
                 // session; tell the second client it's busy.
@@ -522,13 +523,15 @@ pub const Pop3Session = struct {
         if (body_start > header_end) {
             try self.sendMultiLineBody(content[0..body_end]);
         } else {
-            // Header-only file without a trailing blank line: append one so the
-            // response still conforms to RFC 1939 §7.
-            var with_blank = try self.allocator.alloc(u8, content.len + 2);
+            // Header-only file without a trailing blank line: append CRLF (or
+            // double CRLF if no trailing newline) so the RFC 1939 §7 blank
+            // separator line survives sendMultiLineBody framing.
+            const has_nl = content.len > 0 and content[content.len - 1] == '\n';
+            const pad: []const u8 = if (has_nl) "\r\n" else "\r\n\r\n";
+            var with_blank = try self.allocator.alloc(u8, content.len + pad.len);
             defer self.allocator.free(with_blank);
             @memcpy(with_blank[0..content.len], content);
-            with_blank[content.len] = '\r';
-            with_blank[content.len + 1] = '\n';
+            @memcpy(with_blank[content.len..], pad);
             try self.sendMultiLineBody(with_blank);
         }
     }
@@ -591,24 +594,31 @@ pub const Pop3Session = struct {
 
             if (config.delete_on_quit and try self.auth_backend.db.mailboxAccess(self.username.?) == .full) {
                 var deleted_count: usize = 0;
+                var delete_failed = false;
                 for (self.messages.items) |msg| {
                     if (msg.deleted) {
                         fs_compat.cwd().deleteFile(msg.path) catch |err| {
                             std.log.warn("POP3 failed to delete message {s}: {}", .{ msg.path, err });
+                            delete_failed = true;
                             continue;
                         };
                         deleted_count += 1;
                     }
                 }
 
-                const response = try std.fmt.allocPrint(
-                    self.allocator,
-                    "POP3 server signing off ({d} messages deleted)",
-                    .{deleted_count},
-                );
-                defer self.allocator.free(response);
+                if (delete_failed) {
+                    // RFC 1939 §6: must respond -ERR if any deleted message could not be removed.
+                    try self.sendErr("Some deleted messages were not removed");
+                } else {
+                    const response = try std.fmt.allocPrint(
+                        self.allocator,
+                        "POP3 server signing off ({d} messages deleted)",
+                        .{deleted_count},
+                    );
+                    defer self.allocator.free(response);
 
-                try self.sendOk(response);
+                    try self.sendOk(response);
+                }
             } else {
                 try self.sendOk("POP3 server signing off");
             }

@@ -93,6 +93,16 @@ pub const TomlParser = struct {
             }
             return null;
         }
+
+        pub fn getFloat(self: *const TomlTable, key: []const u8) ?f64 {
+            if (self.values.get(key)) |val| {
+                return switch (val) {
+                    .float => |f| f,
+                    else => null,
+                };
+            }
+            return null;
+        }
     };
 
     pub const TomlDocument = struct {
@@ -156,9 +166,14 @@ pub const TomlParser = struct {
             // Skip empty lines and comments
             if (trimmed.len == 0 or trimmed[0] == '#') continue;
 
+            // Strip unquoted inline '#' comments so `port = 587 # submission`
+            // and `enabled = true # TLS` parse with their true types.
+            const stripped = stripInlineComment(trimmed);
+            if (stripped.len == 0) continue;
+
             // Check for section header [section]
-            if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
-                const section_name = trimmed[1 .. trimmed.len - 1];
+            if (stripped[0] == '[' and stripped[stripped.len - 1] == ']') {
+                const section_name = std.mem.trim(u8, stripped[1 .. stripped.len - 1], " \t");
                 if (doc.sections.getKey(section_name)) |existing_key| {
                     self.current_section = existing_key;
                 } else {
@@ -171,9 +186,9 @@ pub const TomlParser = struct {
             }
 
             // Parse key = value
-            if (std.mem.indexOf(u8, trimmed, "=")) |eq_pos| {
-                const key = std.mem.trim(u8, trimmed[0..eq_pos], " \t");
-                const value_str = std.mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
+            if (std.mem.indexOf(u8, stripped, "=")) |eq_pos| {
+                const key = std.mem.trim(u8, stripped[0..eq_pos], " \t");
+                const value_str = std.mem.trim(u8, stripped[eq_pos + 1 ..], " \t");
 
                 const value = try self.parseValue(value_str);
                 errdefer if (value == .string) self.allocator.free(value.string);
@@ -247,6 +262,28 @@ pub const TomlParser = struct {
         return Value{ .string = try self.allocator.dupe(u8, value_str) };
     }
 };
+
+fn stripInlineComment(line: []const u8) []const u8 {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (quote == '"' and c == '\\' and i + 1 < line.len) {
+            i += 1;
+            continue;
+        }
+        if (quote == 0) {
+            if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '#') {
+                return std.mem.trimEnd(u8, line[0..i], " \t");
+            }
+        } else if (c == quote) {
+            quote = 0;
+        }
+    }
+    return line;
+}
 
 pub const ParseError = error{
     ConfigFileNotFound,
@@ -341,4 +378,26 @@ test "parse duplicate keys and sections without leaking" {
     const server = doc.getSection("server").?;
     try testing.expectEqualStrings("b.example", server.getString("hostname").?);
     try testing.expectEqual(@as(i64, 587), server.getInt("port").?);
+}
+
+test "parse inline comments outside quoted strings" {
+    const testing = std.testing;
+    var parser = TomlParser.init(testing.allocator);
+
+    const content =
+        \\[antispam] # spam config
+        \\enabled = true # enforce
+        \\port = 587 # submission
+        \\junk_score = 4.5 # half point
+        \\tag = "keep # hash inside quotes" # trailing comment
+    ;
+
+    var doc = try parser.parse(content);
+    defer doc.deinit();
+
+    const section = doc.getSection("antispam").?;
+    try testing.expectEqual(true, section.getBool("enabled").?);
+    try testing.expectEqual(@as(i64, 587), section.getInt("port").?);
+    try testing.expectEqual(@as(f64, 4.5), section.getFloat("junk_score").?);
+    try testing.expectEqualStrings("keep # hash inside quotes", section.getString("tag").?);
 }

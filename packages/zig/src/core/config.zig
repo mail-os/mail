@@ -1020,11 +1020,18 @@ fn applyConfigFile(allocator: std.mem.Allocator, cfg: *Config, path: []const u8)
         if (antispam.getBool("dnsbl_reject")) |value| {
             cfg.dnsbl_reject = value;
         }
-        if (antispam.getInt("junk_score")) |value| {
-            cfg.spam_junk_threshold = @floatFromInt(value);
+        if (antispam.getFloat("junk_score")) |value| {
+            if (std.math.isFinite(value) and value >= 0) cfg.spam_junk_threshold = @floatCast(value);
+        } else if (antispam.getInt("junk_score")) |value| {
+            if (value >= 0) cfg.spam_junk_threshold = @floatFromInt(value);
         }
-        if (antispam.getInt("reject_score")) |value| {
-            cfg.spam_reject_threshold = @floatFromInt(value);
+        if (antispam.getFloat("reject_score")) |value| {
+            if (std.math.isFinite(value) and value >= 0) cfg.spam_reject_threshold = @floatCast(value);
+        } else if (antispam.getInt("reject_score")) |value| {
+            if (value >= 0) cfg.spam_reject_threshold = @floatFromInt(value);
+        }
+        if (cfg.spam_reject_threshold < cfg.spam_junk_threshold) {
+            cfg.spam_reject_threshold = cfg.spam_junk_threshold;
         }
         if (antispam.getString("junk_folder")) |value| {
             if (value.len > 0) {

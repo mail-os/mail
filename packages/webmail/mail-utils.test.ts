@@ -18,6 +18,12 @@ describe('recipient entry', () => {
     expect(result[0].name).toBe('Jane')
     for (const value of ['a@b@c', '../x@example.com', 'a\\b@example.com', '.a@example.com', 'a..b@example.com', 'a@example.com\r\nBcc:x@y.test']) expect(recipient(value).valid).toBe(false)
   })
+  test('ignores trailing RFC 5322 comments instead of masking the real address', () => {
+    const parsed = recipient('"Porkbun" <scam@evil.example> (support@porkbun.com)')
+    expect(parsed.valid).toBe(true)
+    expect(parsed.name).toBe('Porkbun')
+    expect(parsed.address).toBe('scam@evil.example')
+  })
 })
 
 test('bulk selection distinguishes folder UIDs and selects both range directions', () => {

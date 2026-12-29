@@ -635,22 +635,27 @@ pub const AuthBackend = struct {
             return null;
         }
 
-        // Compute HA2 = Hash(method:uri)
-        var ha2_input_buf: [512]u8 = undefined;
-        defer std.crypto.secureZero(u8, &ha2_input_buf);
-        const ha2_input = std.fmt.bufPrint(&ha2_input_buf, "{s}:{s}", .{ method, params.uri }) catch return null;
-
+        // Compute HA2 = Hash(method:uri) incrementally so long CalDAV/CardDAV
+        // URIs never fail against a fixed 512-byte stack buffer.
         var ha2_hex: [64]u8 = undefined;
         defer std.crypto.secureZero(u8, &ha2_hex);
         if (use_sha256) {
+            var hasher = Sha256.init(.{});
+            hasher.update(method);
+            hasher.update(":");
+            hasher.update(params.uri);
             var ha2_hash: [32]u8 = undefined;
             defer std.crypto.secureZero(u8, &ha2_hash);
-            Sha256.hash(ha2_input, &ha2_hash, .{});
+            hasher.final(&ha2_hash);
             bytesToHex(&ha2_hash, &ha2_hex);
         } else {
+            var hasher = std.crypto.hash.Md5.init(.{});
+            hasher.update(method);
+            hasher.update(":");
+            hasher.update(params.uri);
             var ha2_hash: [16]u8 = undefined;
             defer std.crypto.secureZero(u8, &ha2_hash);
-            std.crypto.hash.Md5.hash(ha2_input, &ha2_hash, .{});
+            hasher.final(&ha2_hash);
             bytesToHex(&ha2_hash, ha2_hex[0..32]);
         }
 
@@ -840,21 +845,31 @@ pub fn parseDigestAuthHeader(allocator: std.mem.Allocator, header: []const u8) !
         }
         if (pos >= header.len) break;
 
-        // Parse value (quoted or unquoted)
+        // Parse value (quoted or unquoted), unescaping quoted-pairs and
+        // rejecting unterminated quoted strings per RFC 7616 / RFC 9110.
+        var unescaped_buf: std.ArrayList(u8) = .empty;
+        defer unescaped_buf.deinit(allocator);
         var value: []const u8 = undefined;
         if (header[pos] == '"') {
             pos += 1; // Skip opening quote
-            const value_start = pos;
-            while (pos < header.len and header[pos] != '"') {
-                // Handle escaped quotes (backslash-escaped)
-                if (header[pos] == '\\' and pos + 1 < header.len) {
-                    pos += 2; // Skip escaped character
+            var closed = false;
+            while (pos < header.len) {
+                if (header[pos] == '"') {
+                    pos += 1;
+                    closed = true;
+                    break;
+                }
+                if (header[pos] == '\\') {
+                    if (pos + 1 >= header.len) return error.InvalidAuthFormat;
+                    try unescaped_buf.append(allocator, header[pos + 1]);
+                    pos += 2;
                     continue;
                 }
+                try unescaped_buf.append(allocator, header[pos]);
                 pos += 1;
             }
-            value = header[value_start..pos];
-            if (pos < header.len) pos += 1; // Skip closing quote
+            if (!closed) return error.InvalidAuthFormat;
+            value = unescaped_buf.items;
         } else {
             const value_start = pos;
             while (pos < header.len and header[pos] != ',' and header[pos] != ' ') {

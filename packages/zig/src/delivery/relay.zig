@@ -27,10 +27,19 @@ pub const SMTPRelay = struct {
     }
 
     fn isSafeSmtpToken(value: []const u8) bool {
+        if (value.len == 0 or value.len > 320) return false;
         for (value) |c| {
-            if (c == '\r' or c == '\n' or c == 0) return false;
+            if (c <= 0x20 or c >= 0x7F) return false;
+            switch (c) {
+                '<', '>', '"', ',', ';', '\\' => return false,
+                else => {},
+            }
         }
         return true;
+    }
+
+    fn isSafeEnvelopeFrom(value: []const u8) bool {
+        return value.len == 0 or isSafeSmtpToken(value);
     }
 
     pub fn deinit(self: *SMTPRelay) void {
@@ -80,6 +89,13 @@ pub const SMTPRelay = struct {
         const fd: posix.socket_t = @intCast(raw_fd);
         errdefer _ = std.c.close(fd);
 
+        // Apply configured socket timeouts so a stalled peer cannot hang RelayWorker indefinitely.
+        const sec: @TypeOf(@as(posix.timeval, undefined).sec) = @intCast(@max(self.timeout_ms / 1000, 1));
+        const usec: @TypeOf(@as(posix.timeval, undefined).usec) = @intCast((self.timeout_ms % 1000) * 1000);
+        const tv: posix.timeval = .{ .sec = sec, .usec = usec };
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+
         const sockaddr = posix.sockaddr.in{
             .family = posix.AF.INET,
             .port = std.mem.nativeToBig(u16, self.port),
@@ -123,7 +139,7 @@ pub const SMTPRelay = struct {
         to: []const u8,
         data: []const u8,
     ) !void {
-        if (!isSafeSmtpToken(from) or !isSafeSmtpToken(to) or !isSafeSmtpToken(self.our_hostname)) {
+        if (!isSafeEnvelopeFrom(from) or !isSafeSmtpToken(to) or !isSafeSmtpToken(self.our_hostname)) {
             return error.InvalidAddress;
         }
         const fd = try self.ensureConnection();
@@ -151,7 +167,7 @@ pub const SMTPRelay = struct {
         _ = try fdWrite(fd, rcpt_cmd);
 
         const rcpt_response = try readResponse(fd, &buf);
-        if (!std.mem.startsWith(u8, rcpt_response, "250")) {
+        if (!std.mem.startsWith(u8, rcpt_response, "250") and !std.mem.startsWith(u8, rcpt_response, "251")) {
             return error.RcptToFailed;
         }
 
@@ -253,21 +269,48 @@ fn normalizeForSmtp(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
 
 // I/O helpers — posix.write/read were removed in Zig 0.16-dev
 fn fdWrite(fd: posix.socket_t, data: []const u8) !usize {
+    const builtin = @import("builtin");
+    const send_flags: u32 = if (builtin.os.tag == .linux) std.os.linux.MSG.NOSIGNAL else 0;
     var written: usize = 0;
     while (written < data.len) {
-        const rc = std.c.write(fd, data.ptr + written, data.len - written);
-        if (rc < 0) return error.WriteFailed;
+        const rc = std.c.send(fd, data.ptr + written, data.len - written, send_flags);
+        if (rc < 0) {
+            if (std.c.errno(rc) == .INTR) continue;
+            return error.WriteFailed;
+        }
         if (rc == 0) return error.WriteFailed;
         written += @intCast(rc);
     }
     return written;
 }
 
+/// Read a complete (possibly multi-line) SMTP reply terminated by `XYZ <text>\r\n`
+/// (RFC 5321 §4.2.1), handling TCP fragmentation and EINTR cleanly.
 fn readResponse(fd: posix.socket_t, buf: []u8) ![]const u8 {
-    const rc = std.c.read(fd, buf.ptr, buf.len);
-    if (rc < 0) return error.ReadFailed;
-    if (rc == 0) return error.ConnectionClosed;
-    return buf[0..@intCast(rc)];
+    var total: usize = 0;
+    var line_start: usize = 0;
+    while (total < buf.len) {
+        var byte: [1]u8 = undefined;
+        const rc = std.c.read(fd, &byte, 1);
+        if (rc < 0) {
+            if (std.c.errno(rc) == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (rc == 0) return error.ConnectionClosed;
+        buf[total] = byte[0];
+        total += 1;
+        if (byte[0] == '\n') {
+            const line = buf[line_start..total];
+            const is_final = line.len >= 4 and
+                std.ascii.isDigit(line[0]) and
+                std.ascii.isDigit(line[1]) and
+                std.ascii.isDigit(line[2]) and
+                line[3] != '-';
+            if (is_final) return buf[0..total];
+            line_start = total;
+        }
+    }
+    return error.ReadFailed;
 }
 
 /// Relay worker that processes queue messages

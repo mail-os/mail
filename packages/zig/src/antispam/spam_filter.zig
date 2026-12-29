@@ -22,7 +22,8 @@
 //! only calls this for unauthenticated inbound mail.
 
 const std = @import("std");
-const stripHtmlText = @import("html_text.zig").extract;
+const html_text = @import("html_text.zig");
+const stripHtmlText = html_text.extract;
 const ascii_compat = @import("ascii-compat");
 const mime = @import("zig-mime");
 
@@ -30,12 +31,23 @@ const mime = @import("zig-mime");
 /// result enums onto this before calling `evaluate`.
 pub const Verdict = enum { pass, fail, softfail, neutral, none, temperror, permerror };
 
+pub const DmarcPolicy = enum { none, quarantine, reject };
+
 /// Evidence gathered by the SMTP receiver. Defaults are the "clean" values so a
 /// caller only needs to set the signals it actually computed.
 pub const Signals = struct {
     spf: Verdict = .none,
     dkim: Verdict = .none,
     dmarc: Verdict = .none,
+    /// Published DMARC policy (`p=` / `sp=`) when evaluated.
+    dmarc_policy: DmarcPolicy = .none,
+    /// Envelope MAIL FROM domain, if present.
+    mail_from_domain: ?[]const u8 = null,
+    /// Primary local recipient domain (e.g. `stacksjs.com`), used to detect
+    /// "your domain <recipient_domain> expires in 2 days" registrar scams.
+    recipient_domain: ?[]const u8 = null,
+    /// Number of `From:` headers seen in the message (0 = count internally).
+    from_header_count: u8 = 0,
     /// Number of DNS blocklists that listed the connecting IP (0 = clean).
     dnsbl_hits: u8 = 0,
     /// Connecting IP has no PTR (reverse DNS) record at all.
@@ -105,7 +117,9 @@ const spam_phrases = [_][]const u8{
 
 /// URL shorteners frequently used to hide payload links.
 const url_shorteners = [_][]const u8{
-    "bit.ly", "tinyurl.com", "t.co/", "goo.gl/", "ow.ly/", "is.gd/", "buff.ly/", "rebrand.ly/",
+    "bit.ly/",     "tinyurl.com/", "t.co/",        "goo.gl/",   "ow.ly/",
+    "is.gd/",      "buff.ly/",     "rebrand.ly/",  "cutt.ly/",  "rb.gy/",
+    "shorturl.at/", "t.ly/",       "tiny.cc/",     "linktr.ee/", "s.id/",
 };
 
 /// Attachment name suffixes that are almost always malicious in email.
@@ -245,6 +259,9 @@ const impersonated_brands = [_]Brand{
     .{ .name = "amazon", .domains = &.{ "amazon.com", "amazonses.com", "amazonaws.com" }, .check_links = false },
     .{ .name = "apple", .domains = &.{ "apple.com", "icloud.com" }, .check_links = false },
     .{ .name = "microsoft", .domains = &.{ "microsoft.com", "microsoftonline.com", "office.com" } },
+    .{ .name = "google", .domains = &.{ "google.com", "googlemail.com", "accounts.google.com" }, .check_links = false },
+    .{ .name = "stripe", .domains = &.{"stripe.com"} },
+    .{ .name = "github", .domains = &.{"github.com"} },
     .{ .name = "coinbase", .domains = &.{"coinbase.com"} },
     .{ .name = "binance", .domains = &.{"binance.com"} },
     .{ .name = "metamask", .domains = &.{"metamask.io"} },
@@ -257,6 +274,10 @@ const impersonated_brands = [_]Brand{
     .{ .name = "linkedin", .domains = &.{ "linkedin.com", "licdn.com" } },
     .{ .name = "instagram", .domains = &.{"instagram.com"} },
     .{ .name = "quickbooks", .domains = &.{ "quickbooks.com", "intuit.com" } },
+    .{ .name = "shopify", .domains = &.{"shopify.com"} },
+    .{ .name = "adobe", .domains = &.{"adobe.com"} },
+    .{ .name = "fastmail", .domains = &.{"fastmail.com"} },
+    .{ .name = "protonmail", .domains = &.{ "proton.me", "protonmail.com" } },
     // Registrars / hosts / DNS — the "domain expired" lure family.
     .{ .name = "porkbun", .domains = &.{"porkbun.com"} },
     .{ .name = "namecheap", .domains = &.{"namecheap.com"} },
@@ -267,25 +288,82 @@ const impersonated_brands = [_]Brand{
     .{ .name = "dynadot", .domains = &.{"dynadot.com"} },
     .{ .name = "gandi", .domains = &.{ "gandi.net", "gandi.link" }, .check_links = false },
     .{ .name = "squarespace", .domains = &.{"squarespace.com"} },
+    .{ .name = "hover", .domains = &.{"hover.com"}, .check_links = false },
+    .{ .name = "hetzner", .domains = &.{ "hetzner.com", "hetzner.de" } },
+    .{ .name = "digitalocean", .domains = &.{"digitalocean.com"} },
+    .{ .name = "vercel", .domains = &.{"vercel.com"} },
+    .{ .name = "hostinger", .domains = &.{"hostinger.com"} },
+    .{ .name = "ionos", .domains = &.{ "ionos.com", "ionos.de" }, .check_links = false },
+    .{ .name = "dreamhost", .domains = &.{"dreamhost.com"} },
+    .{ .name = "siteground", .domains = &.{"siteground.com"} },
+    .{ .name = "icann", .domains = &.{"icann.org"} },
 };
 
-/// Expiry / suspension lures: the message claims something the recipient owns
-/// is about to stop working. Half of the `EXPIRY_BRAND_PHISH` conjunction.
+/// Authenticated domain registrars and DNS/hosting providers that legitimately
+/// send domain renewal, expiration, and DNS notices.
+const known_registrars = [_][]const u8{
+    "porkbun.com",         "cloudflare.com",      "namecheap.com",    "godaddy.com",
+    "gandi.net",           "gandi.link",          "dynadot.com",      "squarespace.com",
+    "hover.com",           "amazon.com",          "amazonaws.com",    "amazonses.com",
+    "google.com",          "vercel.com",          "hetzner.com",      "hetzner.de",
+    "ovh.com",             "ovhcloud.com",        "ionos.com",        "ionos.de",
+    "hostinger.com",       "dreamhost.com",       "siteground.com",   "bluehost.com",
+    "hostgator.com",       "digitalocean.com",    "registrar-servers.com", "markmonitor.com",
+    "cscglobal.com",       "enom.com",            "tucows.com",       "networksolutions.com",
+    "register.com",        "name.com",            "namesilo.com",     "sav.com",
+    "spaceship.com",       "icann.org",           "dnsimple.com",     "linode.com",
+    "akamai.com",          "netlify.com",         "fastly.com",       "shopify.com",
+    "wix.com",             "webflow.com",         "fly.io",           "render.com",
+};
+
+/// Expiry / suspension / billing-failure lures: the message claims a domain,
+/// service, or payment method is about to fail or stop working.
 const expiry_phrases = [_][]const u8{
-    "has expired",        "have expired",          "is expiring",
-    "will expire",        "expires on",            "expired on",
-    "expiration date",    "expiry date",           "about to expire",
-    "has been suspended", "will be suspended",     "will be deactivated",
-    "will be terminated", "will be deleted",       "has been locked",
-    "no longer active",   "scheduled for removal",
+    "has expired",                    "have expired",                  "is expiring",
+    "will expire",                    "expires on",                    "expired on",
+    "expires in",                     "expiration date",               "expiry date",
+    "about to expire",                "due for renewal",               "domain renewal",
+    "renewal notice",                 "domain expiration",             "expiring soon",
+    "registration expires",           "has been suspended",            "will be suspended",
+    "domain service suspension",      "will be deactivated",           "will be terminated",
+    "will be deleted",                "has been locked",               "no longer active",
+    "scheduled for removal",          "payment method could not be processed",
+    "payment method issue",           "unable to be processed",        "most recent billing attempt",
+    "remains unpaid",                 "is now overdue",                "payment needed to restore",
+    "card on file has reached its expiration",
 };
 
-/// The other half: the "fix it now" call to action every expiry lure carries.
+/// The call to action every expiry / billing phishing lure carries.
 const restore_cta_phrases = [_][]const u8{
-    "renew",               "reactivate",           "restore your",
-    "back online",         "update your billing",  "update your payment",
-    "verify your account", "confirm your account", "avoid suspension",
-    "avoid interruption",  "avoid deactivation",   "reclaim",
+    "renew",                       "reactivate",                  "restore your",
+    "back online",                 "update your billing",         "update your payment",
+    "update billing",              "update payment",              "payment method update",
+    "verify your account",         "confirm your account",        "avoid suspension",
+    "avoid interruption",          "avoid deactivation",          "reclaim",
+    "settle payment",              "settle the outstanding balance", "reinstatement",
+    "keep your domains active",    "keep your domain",            "keep your website and email",
+    "keep your services running",
+};
+
+/// Explicit domain-lifecycle markers used for `DOMAIN_RENEWAL_PHISH` when an
+/// unauthenticated or unrelated third-party domain claims the recipient's
+/// domain is expiring or suspended.
+const domain_lure_phrases = [_][]const u8{
+    "domain renewal",            "renewal notice",            "your domain has expired",
+    "your domain is expiring",   "your domain expires",       "renew domain",
+    "renew your domain",         "domain service suspension", "restore your domain",
+    "keep your domains active",  "domain expiration",         "domain name:",
+    "domain registration",
+};
+
+/// Abused open redirectors commonly wrapped around phishing URLs to pass link
+/// filters. Only flagged when `from_domain` does not belong to the provider
+/// AND the message carries a phishing/billing/domain lure.
+const abused_redirectors = [_]struct { needle: []const u8, provider_domains: []const []const u8 }{
+    .{ .needle = "notifications.googleapis.com/email/redirect", .provider_domains = &.{ "google.com", "googlemail.com" } },
+    .{ .needle = "google.com/url?", .provider_domains = &.{ "google.com", "googlemail.com" } },
+    .{ .needle = "l.facebook.com/l.php", .provider_domains = &.{ "facebook.com", "facebookmail.com", "meta.com" } },
+    .{ .needle = "comms-sl-events.squarespace.com/", .provider_domains = &.{"squarespace.com"} },
 };
 
 /// A From display-name is an identity, not a claim. Real senders put their
@@ -376,8 +454,52 @@ fn decodeQuotedPrintable(in: []const u8, out: []u8) []const u8 {
     return out[0..o];
 }
 
-const decoded_mime_limit = 12288;
-const body_scan_limit = 16384;
+const decoded_mime_limit = 24576;
+const body_scan_limit = 65536;
+
+const HtmlForensics = struct {
+    brand_link_mismatch: bool = false,
+    compromised_cms_url: bool = false,
+    visible_url_mismatch: bool = false,
+    ip_literal_url: bool = false,
+    punycode_url: bool = false,
+    url_shortener: bool = false,
+    data_uri_logo: bool = false,
+    hidden_hits: usize = 0,
+    /// Index into `abused_redirectors` if an open redirector link was found.
+    redirector_idx: ?usize = null,
+    /// Index into `impersonated_brands` if an HTML `<title>` / copyright /
+    /// `mailto:support@<brand>` identity claim was found in the body.
+    body_brand_idx: ?usize = null,
+    /// First non-empty `mailto:support@<domain>` (or billing/help/security)
+    /// domain found in the body, for mismatch checks against `from_domain`.
+    support_domain_buf: [128]u8 = undefined,
+    support_domain_len: usize = 0,
+
+    fn supportDomain(self: *const HtmlForensics) ?[]const u8 {
+        return if (self.support_domain_len > 0) self.support_domain_buf[0..self.support_domain_len] else null;
+    }
+
+    fn mergeFromHtml(self: *HtmlForensics, raw_html: []const u8) void {
+        if (!self.brand_link_mismatch and hasBrandLinkMismatch(raw_html)) self.brand_link_mismatch = true;
+        if (!self.compromised_cms_url and hasCompromisedCmsUrl(raw_html)) self.compromised_cms_url = true;
+        if (!self.visible_url_mismatch and hasVisibleUrlMismatch(raw_html)) self.visible_url_mismatch = true;
+        if (!self.ip_literal_url and hasIpLiteralUrl(raw_html)) self.ip_literal_url = true;
+        if (!self.punycode_url and hasPunycodeUrl(raw_html)) self.punycode_url = true;
+        if (!self.url_shortener and hasUrlShortener(raw_html)) self.url_shortener = true;
+        if (!self.data_uri_logo and hasDataUriImage(raw_html)) self.data_uri_logo = true;
+        self.hidden_hits += countHiddenHtmlMarkers(raw_html);
+        if (self.redirector_idx == null) self.redirector_idx = findAbusedRedirector(raw_html);
+        if (self.body_brand_idx == null) self.body_brand_idx = findBodyIdentityBrand(raw_html);
+        if (self.support_domain_len == 0) {
+            if (findSupportMailtoDomain(raw_html)) |dom| {
+                const n = @min(dom.len, self.support_domain_buf.len);
+                @memcpy(self.support_domain_buf[0..n], dom[0..n]);
+                self.support_domain_len = n;
+            }
+        }
+    }
+};
 
 const MimeScan = struct {
     base64_text: []const u8,
@@ -385,19 +507,22 @@ const MimeScan = struct {
     base64_urls: usize,
     brand_link_mismatch: bool,
     dangerous_attachment: bool,
+    forensics: HtmlForensics = .{},
 };
 
 /// Scan decoded text leaves within the same body window as the raw rules.
 /// Each part is normalized on its own so HTML in one part cannot affect
-/// phrase matching in a later sibling.
+/// phrase matching in a later sibling, and large inline `data:image` base64
+/// logos are stripped before visible-text budgeting so they cannot blind
+/// subsequent body text or links.
 fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_text: []u8) MimeScan {
     const TextView = struct {
         text: []u8,
         len: usize = 0,
-        remaining: usize,
         needs_separator: bool = false,
 
         fn append(self: *@This(), decoded: []const u8) void {
+            if (self.len >= self.text.len) return;
             if (self.needs_separator and self.len < self.text.len) {
                 self.text[self.len] = 0;
                 self.len += 1;
@@ -412,8 +537,8 @@ fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_tex
         part: [body_scan_limit]u8 = undefined,
         part_len: usize = 0,
         base64_urls: usize = 0,
-        brand_link_mismatch: bool = false,
         dangerous_attachment: bool = false,
+        forensics: HtmlForensics = .{},
 
         pub fn onEvent(self: *@This(), event: mime.Event) mime.Sink.Error!void {
             switch (event) {
@@ -431,11 +556,11 @@ fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_tex
                 .body => |chunk| {
                     if (chunk.raw or chunk.region != .content or chunk.part.encoding.isIdentity() or
                         !std.ascii.eqlIgnoreCase(chunk.part.content_type.media_type, "text")) return;
-                    const view = if (chunk.part.encoding == .base64) &self.base64 else &self.qp;
-                    const n = @min(view.remaining, chunk.bytes.len);
+                    const avail = self.part.len - self.part_len;
+                    if (avail == 0) return;
+                    const n = @min(avail, chunk.bytes.len);
                     @memcpy(self.part[self.part_len..][0..n], chunk.bytes[0..n]);
                     self.part_len += n;
-                    view.remaining -= n;
                 },
                 .part_end => |end| {
                     if (self.part_len == 0) return;
@@ -443,7 +568,7 @@ fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_tex
                     // The raw scan already applies QP decoding, so only
                     // base64 URLs are additional for the link-count rule.
                     if (end.part.encoding == .base64) self.base64_urls += countUrls(decoded);
-                    self.brand_link_mismatch = self.brand_link_mismatch or hasBrandLinkMismatch(decoded);
+                    self.forensics.mergeFromHtml(decoded);
                     const view = if (end.part.encoding == .base64) &self.base64 else &self.qp;
                     view.append(decoded);
                     self.part_len = 0;
@@ -454,12 +579,12 @@ fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_tex
     };
 
     var collector: Collector = .{
-        .base64 = .{ .text = base64_text, .remaining = base64_text.len },
-        .qp = .{ .text = qp_text, .remaining = qp_text.len, .needs_separator = true },
+        .base64 = .{ .text = base64_text },
+        .qp = .{ .text = qp_text, .needs_separator = true },
     };
     // The root header allowance plus the entire body window, with room
     // for the walker's decoded header parameters.
-    var scratch: [96 * 1024]u8 = undefined;
+    var scratch: [160 * 1024]u8 = undefined;
     var walker = mime.Walker.init(&scratch, mime.Sink.init(&collector), .{});
     walker.feed(headers) catch unreachable;
     walker.feed(if (headers.len == 0 or headers[headers.len - 1] == '\n') "\n" else "\n\n") catch unreachable;
@@ -469,8 +594,9 @@ fn scanMimeText(headers: []const u8, body: []const u8, base64_text: []u8, qp_tex
         .base64_text = base64_text[0..collector.base64.len],
         .qp_len = collector.qp.len,
         .base64_urls = collector.base64_urls,
-        .brand_link_mismatch = collector.brand_link_mismatch,
+        .brand_link_mismatch = collector.forensics.brand_link_mismatch,
         .dangerous_attachment = collector.dangerous_attachment,
+        .forensics = collector.forensics,
     };
 }
 
@@ -479,9 +605,9 @@ fn countUrls(text: []const u8) usize {
 }
 
 /// Decode RFC 2047 encoded-words ("=?utf-8?B?...?=" / "=?utf-8?Q?...?=") so
-/// subject heuristics see the text the recipient sees. Spam leans on encoded
-/// subjects precisely because naive filters skip them. Plain subjects are
-/// returned as-is.
+/// subject and display-name heuristics see the text the recipient sees.
+/// Per RFC 2047 §6.2, linear whitespace between adjacent encoded-words is
+/// discarded so `=?UTF-8?B?UG9yaw==?= =?UTF-8?B?YnVu?=` decodes to `"Porkbun"`.
 fn decodeEncodedWords(s: []const u8, out: []u8) []const u8 {
     if (std.mem.indexOf(u8, s, "=?") == null) return s;
     var i: usize = 0;
@@ -529,6 +655,12 @@ fn decodeEncodedWords(s: []const u8, out: []u8) []const u8 {
                 }
             } else break :decoded;
             i = dend + 2;
+            // RFC 2047 §6.2: ignore linear whitespace separating adjacent encoded-words.
+            var ws = i;
+            while (ws < s.len and (s[ws] == ' ' or s[ws] == '\t' or s[ws] == '\r' or s[ws] == '\n')) : (ws += 1) {}
+            if (ws + 1 < s.len and s[ws] == '=' and s[ws + 1] == '?') {
+                i = ws;
+            }
             continue;
         }
         out[o] = s[i];
@@ -572,13 +704,33 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
         tl.add("DKIM_FAIL");
     }
     if (signals.dmarc == .fail) {
-        score += 3.5;
-        tl.add("DMARC_FAIL");
+        switch (signals.dmarc_policy) {
+            .reject => {
+                score += 8.0;
+                tl.add("DMARC_FAIL_REJECT");
+            },
+            .quarantine => {
+                score += 6.0;
+                tl.add("DMARC_FAIL_QUARANTINE");
+            },
+            .none => {
+                score += 3.5;
+                tl.add("DMARC_FAIL");
+            },
+        }
     }
     // Neither SPF nor DKIM asserted a pass: weak on its own, common for bots.
     if (signals.spf != .pass and signals.dkim != .pass) {
         score += 1.0;
         tl.add("NO_AUTH");
+    }
+
+    // Multiple From: headers are a classic DMARC/display-name smuggling trick
+    // (RFC 7489 §6.6.1).
+    const from_count = if (signals.from_header_count > 0) signals.from_header_count else countHeader(headers, "From");
+    if (from_count > 1) {
+        score += 6.0;
+        tl.add("MULTI_FROM_HEADER");
     }
 
     // === 2. Connection reputation ===
@@ -605,17 +757,31 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
     }
 
     // === 3. Message structure ===
-    // Subject heuristics run on the RFC 2047-decoded form — encoded-word
-    // subjects otherwise sail past every subject rule.
+    // Subject & From heuristics run on the RFC 2047-decoded, zero-width-stripped
+    // forms so encoded or invisible-char obfuscated subjects cannot evade rules.
     var subj_raw_buf: [1024]u8 = undefined;
-    var subj_buf: [1024]u8 = undefined;
+    var subj_dec_buf: [1024]u8 = undefined;
+    var subj_clean_buf: [1024]u8 = undefined;
     const subject_raw = headerValueUnfolded(headers, "Subject", &subj_raw_buf);
-    const subject: ?[]const u8 = if (subject_raw) |s| decodeEncodedWords(s, &subj_buf) else null;
+    const subject: ?[]const u8 = if (subject_raw) |s|
+        html_text.stripInvisible(decodeEncodedWords(s, &subj_dec_buf), &subj_clean_buf)
+    else
+        null;
     var from_raw_buf: [1024]u8 = undefined;
-    var from_decoded_buf: [1024]u8 = undefined;
+    var from_dec_buf: [1024]u8 = undefined;
+    var from_clean_buf: [1024]u8 = undefined;
     const from_raw = headerValueUnfolded(headers, "From", &from_raw_buf);
-    const from_decoded: ?[]const u8 = if (from_raw) |s| decodeEncodedWords(s, &from_decoded_buf) else null;
+    const from_decoded: ?[]const u8 = if (from_raw) |s|
+        html_text.stripInvisible(decodeEncodedWords(s, &from_dec_buf), &from_clean_buf)
+    else
+        null;
     const from_domain = if (from_raw) |s| domainOfHeaderValue(s) else null;
+    // A sender domain can only exempt a brand/registrar rule when it is not
+    // actively failing DMARC and at least one auth mechanism passed. Otherwise
+    // a spoofed `From: Porkbun <support@porkbun.com>` with `dmarc=fail` would
+    // falsely exempt itself from every brand rule!
+    const from_domain_trusted = signals.dmarc != .fail and
+        (signals.dmarc == .pass or signals.spf == .pass or signals.dkim == .pass);
     if (subject == null or std.mem.trim(u8, subject.?, " \t").len == 0) {
         score += 0.8;
         tl.add("NO_SUBJECT");
@@ -676,17 +842,19 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
         const disp_end = std.mem.indexOfScalar(u8, from_hdr, '<') orelse from_hdr.len;
         break :blk std.mem.trim(u8, from_hdr[0..disp_end], " \t\"'");
     } else null;
+    var brand_spoofed = false;
     if (display_name) |display| {
         for (impersonated_brands) |brand| {
             // Word-matched: a substring test flags "Pineapple Farms" as Apple.
             if (!containsWordIgnoreCase(display, brand.name)) continue;
-            const dom_is_brand = if (from_domain) |fd|
+            const dom_is_brand = from_domain_trusted and if (from_domain) |fd|
                 domainMatchesAny(fd, brand.domains)
             else
                 false;
             if (!dom_is_brand) {
-                score += 4.0;
+                score += 5.5;
                 tl.add("BRAND_SPOOF");
+                brand_spoofed = true;
             }
             break;
         }
@@ -697,54 +865,79 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
         }
     }
 
-    // A From address in a reserved / non-routable TLD cannot have come from a
-    // real correspondent: the domain does not exist outside somebody's LAN, so
-    // the address can never be replied to. Bulk senders hit this when they
-    // blast straight out of a misconfigured appliance.
+    // Lookalike sender domain: `from_domain` embeds a distinctive brand name
+    // outside its official domains (e.g. `porkbun-renew.com`, `paypal-auth.net`).
     if (from_domain) |fd| {
         if (isBogusTld(fd)) {
             score += 4.0;
             tl.add("SENDER_BOGUS_TLD");
         }
+        for (impersonated_brands) |brand| {
+            if (!brand.check_links) continue;
+            if (ascii_compat.indexOfIgnoreCase(fd, brand.name) == null) continue;
+            if (!domainMatchesAny(fd, brand.domains)) {
+                score += 5.5;
+                tl.add("SENDER_LOOKALIKE_DOMAIN");
+                break;
+            }
+        }
     }
 
-    // From / Reply-To domain mismatch (only when DMARC didn't already pass).
-    if (signals.dmarc != .pass) {
+    // From / Reply-To domain mismatch. Even when DMARC passes (compromised
+    // corporate/SMB host), a non-freemail From with a freemail Reply-To is a
+    // classic BEC/phishing redirect.
+    {
         var reply_raw_buf: [1024]u8 = undefined;
         const reply_raw = headerValueUnfolded(headers, "Reply-To", &reply_raw_buf);
         const reply_domain = if (reply_raw) |s| domainOfHeaderValue(s) else null;
         if (from_domain != null and reply_domain != null and
             !std.ascii.eqlIgnoreCase(from_domain.?, reply_domain.?))
         {
-            score += 0.7;
-            tl.add("REPLYTO_MISMATCH");
+            if (!isFreeProvider(from_domain.?) and isFreeProvider(reply_domain.?)) {
+                score += 3.5;
+                tl.add("REPLYTO_FREEMAIL_MISMATCH");
+            } else if (signals.dmarc != .pass) {
+                score += 0.7;
+                tl.add("REPLYTO_MISMATCH");
+            }
         }
     }
 
     // Keep the raw body window for undeclared QP and for rules that need
-    // the markup itself. Decode declared MIME text for phrase matching.
+    // the markup itself. Decode declared MIME text into dedicated buffers so
+    // an inline data:image logo or long first part cannot starve later parts.
     const scan_body = body[0..@min(body.len, body_scan_limit)];
     var qp_buf: [body_scan_limit]u8 = undefined;
-    var text_buf: [body_scan_limit]u8 = undefined;
-    var mime_text_buf: [decoded_mime_limit]u8 = undefined;
+    var text_buf: [decoded_mime_limit]u8 = undefined;
+    var mime_qp_buf: [decoded_mime_limit]u8 = undefined;
+    var mime_b64_buf: [decoded_mime_limit]u8 = undefined;
     const scan_qp = decodeQuotedPrintable(scan_body, &qp_buf);
-    const raw_text_len = stripHtmlText(scan_qp, &text_buf).len;
-    const mime_scan = scanMimeText(headers, scan_body, &mime_text_buf, text_buf[raw_text_len..]);
-    const scan_text = text_buf[0 .. raw_text_len + mime_scan.qp_len];
+    const raw_text = stripHtmlText(scan_qp, &text_buf);
+    const mime_scan = scanMimeText(headers, scan_body, &mime_b64_buf, &mime_qp_buf);
+
+    var forensics = mime_scan.forensics;
+    forensics.mergeFromHtml(scan_qp);
 
     const Scan = struct {
         subject: ?[]const u8,
         text: []const u8,
+        mime_qp: []const u8,
         decoded: []const u8,
         fn hit(self: @This(), phrase: []const u8) bool {
             if (self.subject) |s| {
                 if (ascii_compat.indexOfIgnoreCase(s, phrase) != null) return true;
             }
             if (ascii_compat.indexOfIgnoreCase(self.text, phrase) != null) return true;
+            if (ascii_compat.indexOfIgnoreCase(self.mime_qp, phrase) != null) return true;
             return ascii_compat.indexOfIgnoreCase(self.decoded, phrase) != null;
         }
     };
-    const scan = Scan{ .subject = subject, .text = scan_text, .decoded = mime_scan.base64_text };
+    const scan = Scan{
+        .subject = subject,
+        .text = raw_text,
+        .mime_qp = mime_qp_buf[0..mime_scan.qp_len],
+        .decoded = mime_scan.base64_text,
+    };
 
     // Authenticated-domain parcel phishing. DMARC proves only that the sender
     // controls (or compromised) its own domain; it does not make a claim to be
@@ -767,7 +960,7 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
         if (scan.hit(phrase)) payment_hits += 1;
     }
     if (claimed_carrier) |carrier| {
-        const from_matches = if (from_domain) |fd|
+        const from_matches = from_domain_trusted and if (from_domain) |fd|
             domainIsOrSubdomain(fd, carrier.domain)
         else
             false;
@@ -778,19 +971,47 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
     }
 
     // Brand impersonation also checks payload links before HTML is stripped.
-    if (hasBrandLinkMismatch(scan_qp) or mime_scan.brand_link_mismatch) {
+    if (forensics.brand_link_mismatch) {
         score += 5.0;
         tl.add("BRAND_LINK_MISMATCH");
     }
 
-    // "Your domain has expired — renew now": an expiry/suspension lure wearing
-    // a brand the sender demonstrably is not. All three legs are required, and
-    // the brand claim must sit in the Subject or the From display-name (an
-    // identity position) rather than anywhere in the body — otherwise a
-    // newsletter that merely discusses Cloudflare and mentions a renewal would
-    // score. A real registrar's own renewal notice is exempt because it sends
-    // from the brand's domain.
+    // Expiry / billing / domain-renewal lure flags shared across brand & URL rules.
+    var expiry_hit = false;
+    for (expiry_phrases) |p| {
+        if (scan.hit(p)) {
+            expiry_hit = true;
+            break;
+        }
+    }
+    var cta_hit = false;
+    for (restore_cta_phrases) |p| {
+        if (scan.hit(p)) {
+            cta_hit = true;
+            break;
+        }
+    }
+    var domain_lure_hit = false;
+    for (domain_lure_phrases) |p| {
+        if (scan.hit(p)) {
+            domain_lure_hit = true;
+            break;
+        }
+    }
+    if (!domain_lure_hit) {
+        if (signals.recipient_domain) |rcpt_dom| {
+            if (rcpt_dom.len >= 4 and scan.hit(rcpt_dom) and (expiry_hit or cta_hit)) {
+                domain_lure_hit = true;
+            }
+        }
+    }
+    const any_phish_lure = expiry_hit or domain_lure_hit or cta_hit;
+
+    // Identify whether the message claims a high-value brand in an IDENTITY
+    // position: Subject, From display-name, or HTML identity positions
+    // (<title>, copyright/team footer, or mailto:support@<brand>).
     var claimed_brand: ?Brand = null;
+    var body_identity_brand: ?Brand = null;
     for (impersonated_brands) |b| {
         const in_subject = if (subject) |s| containsWordIgnoreCase(s, b.name) else false;
         const in_display = if (display_name) |d| containsWordIgnoreCase(d, b.name) else false;
@@ -799,40 +1020,105 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
             break;
         }
     }
+    if (forensics.body_brand_idx) |idx| {
+        body_identity_brand = impersonated_brands[idx];
+    } else if (findTextIdentityBrand(scan)) |idx| {
+        body_identity_brand = impersonated_brands[idx];
+    }
+    if (claimed_brand == null) claimed_brand = body_identity_brand;
+
+    var brand_mismatched = brand_spoofed;
     if (claimed_brand) |b| {
-        const from_is_brand = if (from_domain) |fd| domainMatchesAny(fd, b.domains) else false;
+        const from_is_brand = from_domain_trusted and if (from_domain) |fd| domainMatchesAny(fd, b.domains) else false;
         if (!from_is_brand) {
-            // The Subject wears the brand as a sender identity ("MetaMask:
-            // Action Required", or a bare "Porkbun") while the address behind
-            // it belongs to somebody else. Distinct from a passing mention:
-            // "Re: your Apple Developer agreement" is a human talking *about*
-            // a brand and never matches, because the brand must lead the
-            // subject and be followed by a separator or nothing at all.
+            brand_mismatched = true;
             if (subject) |s| {
                 if (subjectClaimsBrand(s, b.name)) {
                     score += 4.0;
                     tl.add("BRAND_SUBJECT_SPOOF");
                 }
             }
-            var expiry_hit = false;
-            for (expiry_phrases) |p| {
-                if (scan.hit(p)) {
-                    expiry_hit = true;
-                    break;
-                }
-            }
-            var cta_hit = false;
-            for (restore_cta_phrases) |p| {
-                if (scan.hit(p)) {
-                    cta_hit = true;
-                    break;
-                }
+            if (body_identity_brand != null) {
+                score += 5.5;
+                tl.add("BODY_BRAND_IDENTITY_SPOOF");
             }
             if (expiry_hit and cta_hit) {
                 score += 6.0;
                 tl.add("EXPIRY_BRAND_PHISH");
             }
         }
+    }
+
+    // `mailto:support@<other-brand-domain>` or `mailto:billing@<other-domain>`
+    // in the body while sending from an unrelated domain (e.g. compromised SMB
+    // host claiming `Support: support@porkbun.com`).
+    if (forensics.supportDomain()) |sup_dom| {
+        const matches_from = from_domain_trusted and if (from_domain) |fd|
+            sameOrgDomain(fd, sup_dom)
+        else
+            false;
+        if (!matches_from) {
+            var is_brand_support = false;
+            for (impersonated_brands) |b| {
+                if (domainMatchesAny(sup_dom, b.domains)) {
+                    is_brand_support = true;
+                    break;
+                }
+            }
+            if (is_brand_support or (any_phish_lure and !isFreeProvider(sup_dom))) {
+                score += 5.5;
+                tl.add("SUPPORT_MAILTO_MISMATCH");
+            }
+        }
+    }
+
+    // Domain renewal / domain suspension phishing from a non-registrar domain
+    // (catches "Domain renewal notice for stacksjs.com" and "Payment Needed to
+    // Restore Your Domain localtunnel.dev" even when no brand name appears).
+    if (domain_lure_hit and (expiry_hit or cta_hit)) {
+        const from_is_registrar = from_domain_trusted and if (from_domain) |fd|
+            domainMatchesAny(fd, &known_registrars)
+        else
+            false;
+        const from_is_rcpt = from_domain_trusted and from_domain != null and signals.recipient_domain != null and
+            sameOrgDomain(from_domain.?, signals.recipient_domain.?);
+        if (!from_is_registrar and !from_is_rcpt) {
+            score += 6.0;
+            tl.add("DOMAIN_RENEWAL_PHISH");
+        }
+    }
+
+    // Link & HTML phishing forensics.
+    if (forensics.visible_url_mismatch) {
+        score += 5.0;
+        tl.add("VISIBLE_URL_MISMATCH");
+    }
+    if (forensics.compromised_cms_url and (any_phish_lure or brand_mismatched)) {
+        score += 5.0;
+        tl.add("PHISH_URL_COMPROMISED");
+    }
+    if (forensics.redirector_idx) |ridx| {
+        const redir = abused_redirectors[ridx];
+        const from_is_provider = from_domain_trusted and if (from_domain) |fd|
+            domainMatchesAny(fd, redir.provider_domains)
+        else
+            false;
+        if (!from_is_provider and (any_phish_lure or brand_mismatched)) {
+            score += 4.5;
+            tl.add("PHISH_OPEN_REDIRECTOR");
+        }
+    }
+    if (forensics.ip_literal_url and (any_phish_lure or brand_mismatched or signals.dmarc != .pass)) {
+        score += 3.0;
+        tl.add("IP_LITERAL_URL");
+    }
+    if (forensics.punycode_url) {
+        score += 3.0;
+        tl.add("PUNYCODE_URL");
+    }
+    if (forensics.data_uri_logo and (domain_lure_hit or brand_mismatched or (expiry_hit and cta_hit))) {
+        score += 2.0;
+        tl.add("DATA_URI_LOGO_LURE");
     }
 
     var phrase_hits: f32 = 0;
@@ -901,20 +1187,16 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
         }
     }
 
-    // Link farm: a wall of URLs is a strong bulk-mail signal. Scanned on the
-    // QP-decoded view so a soft line break can't split "https://" or a
-    // shortener host.
+    // Link farm: a wall of URLs is a strong bulk-mail signal. Scanned across
+    // both QP-decoded and base64-decoded MIME leaves.
     const url_count = countUrls(scan_qp) + mime_scan.base64_urls;
     if (url_count >= 20) {
         score += 1.5;
         tl.add("MANY_URLS");
     }
-    for (url_shorteners) |sh| {
-        if (ascii_compat.indexOfIgnoreCase(scan_qp, sh) != null) {
-            score += 1.0;
-            tl.add("URL_SHORTENER");
-            break;
-        }
+    if (forensics.url_shortener) {
+        score += 1.0;
+        tl.add("URL_SHORTENER");
     }
 
     // Hidden HTML text is a cloaking / image-spam signal, but a *single* hidden
@@ -924,19 +1206,9 @@ pub fn evaluate(signals: Signals, headers: []const u8, body: []const u8, thresho
     // newsletters (Stripe, SingleStore, …) into Junk: DMARC-authenticated mail
     // is exempt (an accountable sender), and unauthenticated mail must hide in
     // bulk (cloaking stacks many declarations; a lone preheader does not).
-    // QP-decoded view: markup intact (not tag-stripped) but soft breaks unsplit.
-    if (signals.dmarc != .pass) {
-        const hidden_markers = [_][]const u8{
-            "display:none",      "display: none",
-            "visibility:hidden", "visibility: hidden",
-            "font-size:0",       "font-size: 0",
-        };
-        var hidden_hits: usize = 0;
-        for (hidden_markers) |m| hidden_hits += countOccurrencesIgnoreCase(scan_qp, m);
-        if (hidden_hits >= 2) {
-            score += 1.5;
-            tl.add("HTML_HIDDEN_TEXT");
-        }
+    if (signals.dmarc != .pass and forensics.hidden_hits >= 2) {
+        score += 1.5;
+        tl.add("HTML_HIDDEN_TEXT");
     }
 
     // Dangerous executable attachment. Inspect only declared MIME filenames
@@ -1015,23 +1287,362 @@ pub fn headerPresent(headers: []const u8, name: []const u8) bool {
     return headerValue(headers, name) != null;
 }
 
+pub fn countHeader(headers: []const u8, name: []const u8) u8 {
+    var count: u8 = 0;
+    var it = std.mem.splitScalar(u8, headers, '\n');
+    while (it.next()) |line| {
+        if (line.len < name.len + 1) continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..name.len], name)) continue;
+        if (line[name.len] != ':') continue;
+        count +|= 1;
+    }
+    return count;
+}
+
 /// Domain portion of an address-bearing header (e.g. From, Reply-To).
 fn headerDomain(headers: []const u8, name: []const u8) ?[]const u8 {
     const v = headerValue(headers, name) orelse return null;
     return domainOfHeaderValue(v);
 }
 
-fn domainOfHeaderValue(v: []const u8) ?[]const u8 {
-    const at = std.mem.lastIndexOfScalar(u8, v, '@') orelse return null;
-    var d = v[at + 1 ..];
+/// Extract the domain of the addr-spec in an RFC 5322 address header while
+/// ignoring trailing/embedded `(...)` comments and quoted display-names.
+/// Defeats `From: "Porkbun" <scam@evil.com> (support@porkbun.com)`.
+pub fn domainOfHeaderValue(v: []const u8) ?[]const u8 {
+    // 1. Prefer an angle-addr `<local@domain>` outside quotes and comments.
+    var in_quote = false;
+    var comment_depth: usize = 0;
+    var angle_start: ?usize = null;
+    var i: usize = 0;
+    while (i < v.len) : (i += 1) {
+        const c = v[i];
+        if (c == '\\' and (in_quote or comment_depth > 0) and i + 1 < v.len) {
+            i += 1;
+            continue;
+        }
+        if (comment_depth == 0 and c == '"') {
+            in_quote = !in_quote;
+            continue;
+        }
+        if (!in_quote) {
+            if (c == '(') {
+                comment_depth += 1;
+                continue;
+            }
+            if (c == ')' and comment_depth > 0) {
+                comment_depth -= 1;
+                continue;
+            }
+        }
+        if (in_quote or comment_depth > 0) continue;
+        if (c == '<') {
+            angle_start = i + 1;
+        } else if (c == '>' and angle_start != null) {
+            const inner = v[angle_start.?..i];
+            if (extractDomainToken(inner)) |dom| return dom;
+            angle_start = null;
+        }
+    }
+
+    // 2. Bare addr-spec outside quotes and comments.
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    in_quote = false;
+    comment_depth = 0;
+    i = 0;
+    while (i < v.len and len < buf.len) : (i += 1) {
+        const c = v[i];
+        if (c == '\\' and (in_quote or comment_depth > 0) and i + 1 < v.len) {
+            i += 1;
+            continue;
+        }
+        if (comment_depth == 0 and c == '"') {
+            in_quote = !in_quote;
+            continue;
+        }
+        if (!in_quote) {
+            if (c == '(') {
+                comment_depth += 1;
+                continue;
+            }
+            if (c == ')' and comment_depth > 0) {
+                comment_depth -= 1;
+                continue;
+            }
+        }
+        if (in_quote or comment_depth > 0) continue;
+        buf[len] = c;
+        len += 1;
+    }
+    const stripped = buf[0..len];
+    const at = std.mem.lastIndexOfScalar(u8, stripped, '@') orelse return null;
+    // Map back to the matching slice inside `v` so we return a slice of `v`.
+    const d_trimmed = trimDomainSlice(stripped[at + 1 ..]);
+    if (d_trimmed.len == 0) return null;
+    if (ascii_compat.indexOfIgnoreCase(v, d_trimmed)) |pos| {
+        return v[pos .. pos + d_trimmed.len];
+    }
+    return null;
+}
+
+fn trimDomainSlice(s: []const u8) []const u8 {
     var end: usize = 0;
-    while (end < d.len and d[end] != '>' and d[end] != ' ' and d[end] != '\t' and
-        d[end] != '\r' and d[end] != ';' and d[end] != ',' and d[end] != ')')
+    while (end < s.len and s[end] != '>' and s[end] != ' ' and s[end] != '\t' and
+        s[end] != '\r' and s[end] != '\n' and s[end] != ';' and s[end] != ',' and s[end] != ')')
     {
         end += 1;
     }
-    d = d[0..end];
+    return std.mem.trimEnd(u8, s[0..end], ".");
+}
+
+fn extractDomainToken(inner: []const u8) ?[]const u8 {
+    const at = std.mem.lastIndexOfScalar(u8, inner, '@') orelse return null;
+    const d = trimDomainSlice(inner[at + 1 ..]);
     return if (d.len == 0) null else d;
+}
+
+fn isFreeProvider(domain: []const u8) bool {
+    for (free_providers) |fp| {
+        if (domainIsOrSubdomain(domain, fp)) return true;
+    }
+    return false;
+}
+
+/// Compare two domains at the organizational-domain level (last 2 labels, or
+/// last 3 for common 2-label ccTLD suffixes like `.com.au` / `.co.uk`).
+fn orgDomain(domain: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, domain, ".");
+    const last_dot = std.mem.lastIndexOfScalar(u8, trimmed, '.') orelse return trimmed;
+    const prev_dot = std.mem.lastIndexOfScalar(u8, trimmed[0..last_dot], '.') orelse return trimmed;
+    const tld = trimmed[last_dot + 1 ..];
+    const sld = trimmed[prev_dot + 1 .. last_dot];
+    const two_part_cc = tld.len == 2 and (std.ascii.eqlIgnoreCase(sld, "co") or
+        std.ascii.eqlIgnoreCase(sld, "com") or std.ascii.eqlIgnoreCase(sld, "org") or
+        std.ascii.eqlIgnoreCase(sld, "net") or std.ascii.eqlIgnoreCase(sld, "gov") or
+        std.ascii.eqlIgnoreCase(sld, "edu"));
+    if (two_part_cc) {
+        const third_dot = std.mem.lastIndexOfScalar(u8, trimmed[0..prev_dot], '.') orelse return trimmed;
+        return trimmed[third_dot + 1 ..];
+    }
+    return trimmed[prev_dot + 1 ..];
+}
+
+fn sameOrgDomain(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(orgDomain(a), orgDomain(b));
+}
+
+fn hasUrlShortener(text: []const u8) bool {
+    for (url_shorteners) |sh| {
+        if (ascii_compat.indexOfIgnoreCase(text, sh) != null) return true;
+    }
+    return false;
+}
+
+fn countHiddenHtmlMarkers(text: []const u8) usize {
+    const hidden_markers = [_][]const u8{
+        "display:none",      "display: none",
+        "visibility:hidden", "visibility: hidden",
+        "font-size:0",       "font-size: 0",
+    };
+    var hidden_hits: usize = 0;
+    for (hidden_markers) |m| hidden_hits += countOccurrencesIgnoreCase(text, m);
+    return hidden_hits;
+}
+
+fn hasDataUriImage(text: []const u8) bool {
+    return ascii_compat.indexOfIgnoreCase(text, "data:image/") != null and
+        ascii_compat.indexOfIgnoreCase(text, ";base64,") != null;
+}
+
+fn hasCompromisedCmsUrl(text: []const u8) bool {
+    const cms_paths = [_][]const u8{ "/wp-content/", "/wp-includes/", "/wp-admin/" };
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, text, i, "://")) |at| {
+        i = at + 3;
+        if (urlHostAt(text, at) == null) continue;
+        var end = at + 3;
+        while (end < text.len) : (end += 1) {
+            switch (text[end]) {
+                '"', '\'', '<', '>', ' ', '\t', '\r', '\n', ')' => break,
+                else => {},
+            }
+        }
+        const url = text[at + 3 .. end];
+        for (cms_paths) |p| {
+            if (ascii_compat.indexOfIgnoreCase(url, p) != null) return true;
+        }
+    }
+    return false;
+}
+
+fn findAbusedRedirector(text: []const u8) ?usize {
+    for (abused_redirectors, 0..) |redir, idx| {
+        if (ascii_compat.indexOfIgnoreCase(text, redir.needle) != null) return idx;
+    }
+    return null;
+}
+
+fn isIpv4Host(host: []const u8) bool {
+    var dots: usize = 0;
+    var digits: usize = 0;
+    for (host) |c| {
+        if (c == '.') {
+            if (digits == 0) return false;
+            dots += 1;
+            digits = 0;
+        } else if (std.ascii.isDigit(c)) {
+            digits += 1;
+        } else return false;
+    }
+    return dots == 3 and digits > 0;
+}
+
+fn hasIpLiteralUrl(text: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, text, i, "://")) |at| {
+        i = at + 3;
+        const host = urlHostAt(text, at) orelse continue;
+        if (isIpv4Host(host)) return true;
+    }
+    return false;
+}
+
+fn hasPunycodeUrl(text: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, text, i, "://")) |at| {
+        i = at + 3;
+        const host = urlHostAt(text, at) orelse continue;
+        if (startsWithCI(host, "xn--") or ascii_compat.indexOfIgnoreCase(host, ".xn--") != null) return true;
+    }
+    return false;
+}
+
+/// Detect `<a href="https://evil.com/...">https://porkbun.com/...</a>` where
+/// the visible anchor text displays a URL belonging to a different domain than
+/// the real `href` target.
+fn hasVisibleUrlMismatch(html: []const u8) bool {
+    var pos: usize = 0;
+    while (ascii_compat.indexOfIgnoreCasePos(html, pos, "<a ")) |a_start| {
+        pos = a_start + 3;
+        const tag_end = std.mem.indexOfScalarPos(u8, html, pos, '>') orelse break;
+        const close_a = ascii_compat.indexOfIgnoreCasePos(html, tag_end + 1, "</a>") orelse break;
+        const tag = html[a_start..tag_end];
+        const href_pos = ascii_compat.indexOfIgnoreCase(tag, "href=") orelse {
+            pos = close_a + 4;
+            continue;
+        };
+        const after_eq = std.mem.trimStart(u8, tag[href_pos + 5 ..], " \t\"'");
+        const href_scheme = std.mem.indexOf(u8, after_eq, "://") orelse {
+            pos = close_a + 4;
+            continue;
+        };
+        const href_host = urlHostAt(after_eq, href_scheme) orelse {
+            pos = close_a + 4;
+            continue;
+        };
+        var visible_buf: [256]u8 = undefined;
+        const visible = std.mem.trim(u8, stripHtmlText(html[tag_end + 1 .. close_a], &visible_buf), " \t\r\n");
+        if (std.mem.indexOf(u8, visible, "://")) |vis_scheme| {
+            if (urlHostAt(visible, vis_scheme)) |vis_host| {
+                if (!sameOrgDomain(href_host, vis_host)) return true;
+            }
+        }
+        pos = close_a + 4;
+    }
+    return false;
+}
+
+/// Extract the domain of a `mailto:support@<dom>` (or `billing@`, `help@`,
+/// `security@`, `noreply@`) link or visible `Support: support@<dom>` line.
+fn findSupportMailtoDomain(text: []const u8) ?[]const u8 {
+    const prefixes = [_][]const u8{
+        "mailto:support@",  "mailto:billing@",  "mailto:help@",
+        "mailto:security@", "mailto:noreply@",  "support: support@",
+        "support: billing@",
+    };
+    for (prefixes) |pref| {
+        if (ascii_compat.indexOfIgnoreCase(text, pref)) |at| {
+            const rest = text[at + pref.len ..];
+            var end: usize = 0;
+            while (end < rest.len) : (end += 1) {
+                const c = rest[end];
+                if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-') break;
+            }
+            const dom = std.mem.trimEnd(u8, rest[0..end], ".");
+            if (dom.len >= 4 and std.mem.indexOfScalar(u8, dom, '.') != null) return dom;
+        }
+    }
+    return null;
+}
+
+/// Check identity-claiming HTML positions (`<title>`, copyright notices, and
+/// `mailto:support@<brand>`). Deliberately ignores arbitrary body prose so a
+/// newsletter mentioning Cloudflare or Porkbun never false-matches.
+fn findBodyIdentityBrand(html: []const u8) ?usize {
+    // 1. HTML <title>...</title>
+    if (ascii_compat.indexOfIgnoreCase(html, "<title")) |t_open| {
+        if (std.mem.indexOfScalarPos(u8, html, t_open, '>')) |gt| {
+            if (ascii_compat.indexOfIgnoreCasePos(html, gt + 1, "</title>")) |t_close| {
+                var title_buf: [256]u8 = undefined;
+                const title = stripHtmlText(html[gt + 1 .. t_close], &title_buf);
+                for (impersonated_brands, 0..) |b, idx| {
+                    if (subjectClaimsBrand(title, b.name)) return idx;
+                    if (containsWordIgnoreCase(title, b.name) and
+                        (containsAnyIgnoreCase(title, &expiry_phrases) or
+                        containsAnyIgnoreCase(title, &display_lure_phrases) or
+                        containsAnyIgnoreCase(title, &restore_cta_phrases)))
+                    {
+                        return idx;
+                    }
+                }
+            }
+        }
+    }
+    // 2. `mailto:support@<brand>` / `mailto:billing@<brand>`
+    if (findSupportMailtoDomain(html)) |sup_dom| {
+        for (impersonated_brands, 0..) |b, idx| {
+            if (domainMatchesAny(sup_dom, b.domains)) return idx;
+        }
+    }
+    return null;
+}
+
+/// Check plain/stripped text for explicit brand ownership signatures:
+/// `© 2026 Porkbun`, `Copyright 2026 Porkbun`, `The Porkbun Team`, `Porkbun LLC`.
+fn findTextIdentityBrand(scan: anytype) ?usize {
+    const texts = [_][]const u8{ scan.text, scan.mime_qp, scan.decoded };
+    for (texts) |txt| {
+        if (txt.len == 0) continue;
+        // Look for copyright / team / LLC identity signatures around a brand name.
+        const markers = [_][]const u8{ "\xC2\xA9", "copyright", "the ", " team", " llc", ", llc" };
+        for (impersonated_brands, 0..) |b, idx| {
+            var pos: usize = 0;
+            while (ascii_compat.indexOfIgnoreCasePos(txt, pos, b.name)) |at| {
+                pos = at + b.name.len;
+                const before_ok = at == 0 or !isWordByte(txt[at - 1]);
+                const after_ok = pos == txt.len or !isWordByte(txt[pos]);
+                if (!before_ok or !after_ok) continue;
+                const win_start = if (at > 20) at - 20 else 0;
+                const win_end = @min(txt.len, pos + 16);
+                const before_win = txt[win_start..at];
+                const after_win = txt[pos..win_end];
+                if (ascii_compat.indexOfIgnoreCase(before_win, markers[0]) != null or
+                    ascii_compat.indexOfIgnoreCase(before_win, markers[1]) != null)
+                {
+                    return idx;
+                }
+                if (ascii_compat.indexOfIgnoreCase(before_win, markers[2]) != null and
+                    ascii_compat.indexOfIgnoreCase(after_win, markers[3]) != null)
+                {
+                    return idx;
+                }
+                if (startsWithCI(after_win, markers[4]) or startsWithCI(after_win, markers[5])) {
+                    return idx;
+                }
+            }
+        }
+    }
+    return null;
 }
 
 fn domainIsOrSubdomain(domain: []const u8, expected: []const u8) bool {
@@ -1135,6 +1746,7 @@ fn scanHitWord(scan: anytype, word: []const u8) bool {
         if (containsWordIgnoreCase(s, word)) return true;
     }
     return containsWordIgnoreCase(scan.text, word) or
+        containsWordIgnoreCase(scan.mime_qp, word) or
         containsWordIgnoreCase(scan.decoded, word);
 }
 
@@ -1920,4 +2532,177 @@ test "DANGEROUS_ATTACHMENT catches quoted filenames with spaces and RFC 2231 con
         "Content-Disposition: attachment; filename*0=\"my invoice\"; filename*1=\".exe\"\n\nMZ\n--b--\n";
     const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, body, .{});
     try std.testing.expect(std.mem.indexOf(u8, r.tests(), "DANGEROUS_ATTACHMENT") != null);
+}
+
+test "real-world chfbees Porkbun domain renewal notice with 10KB data-URI logo is rejected" {
+    // Reproduces the live 0.0-scoring miss: RFC 2047 Q-encoded Subject,
+    // SPF/DKIM/DMARC-passing compromised domain, base64 HTML with a 10 KiB
+    // embedded data:image logo before the visible text, Google redirector CTA,
+    // and Support: support@porkbun.com / &copy; 2026 Porkbun LLC footer.
+    const a = std.testing.allocator;
+    var html: std.ArrayList(u8) = .empty;
+    defer html.deinit(a);
+    try html.appendSlice(a, "<!DOCTYPE html><html><head><title>Your domain stacksjs.com expires in 2 days</title></head><body><img src=\"data:image/jpeg;base64,");
+    try html.appendNTimes(a, 'A', 10240);
+    try html.appendSlice(a, "\"><p>Your domain stacksjs.com is expiring in 2 days. Please renew it on time to keep your website and email services active.</p>" ++
+        "<a href=\"https://notifications.googleapis.com/email/redirect?t=abc\">Renew Domain</a>" ++
+        "<p>Support: support@porkbun.com &copy; 2026 Porkbun LLC</p></body></html>");
+
+    const enc_len = std.base64.standard.Encoder.calcSize(html.items.len);
+    const enc = try a.alloc(u8, enc_len);
+    defer a.free(enc);
+    _ = std.base64.standard.Encoder.encode(enc, html.items);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(a);
+    try body.appendSlice(a, "--b836\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+    try body.appendSlice(a, enc);
+    try body.appendSlice(a, "\r\n--b836--\r\n");
+
+    const headers =
+        "From: service <serviceprkllc@chfbees.com.au>\n" ++
+        "To: hi@stacksjs.com\n" ++
+        "Subject: =?utf-8?q?Domain_renewal_notice_for_stacksjs=2Ecom?=\n" ++
+        "Date: Mon, 28 Dec 2026 23:59:07 +0800\n" ++
+        "Message-ID: <1@chfbees.com.au>\n" ++
+        "MIME-Version: 1.0\n" ++
+        "Content-Type: multipart/alternative; boundary=\"b836\"";
+    const r = evaluate(.{
+        .spf = .pass,
+        .dkim = .pass,
+        .dmarc = .pass,
+        .recipient_domain = "stacksjs.com",
+    }, headers, body.items, .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "DOMAIN_RENEWAL_PHISH") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "BODY_BRAND_IDENTITY_SPOOF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "SUPPORT_MAILTO_MISMATCH") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "PHISH_OPEN_REDIRECTOR") != null);
+    try std.testing.expectEqual(Disposition.reject, r.disposition);
+}
+
+test "real-world Porkbun billing scam on compromised WordPress site is rejected" {
+    const headers =
+        "From: \"Billing Department\" <noreply@notif.omst.it>\n" ++
+        "To: hi@stacksjs.com\n" ++
+        "Subject: Please Update Your Billing Information\n" ++
+        "Date: Sat, 26 Dec 2026 02:51:50 +0100\n" ++
+        "Message-ID: <1@notif.omst.it>\n" ++
+        "Content-Type: text/html\n" ++
+        "Content-Transfer-Encoding: quoted-printable";
+    const body =
+        "<html><head><title>Porkbun - Action Required: Payment Method Issue</title></head>" ++
+        "<body><p>Your payment method could not be processed. Please update your billing information " ++
+        "to keep your domains active.</p>" ++
+        "<a href=3D\"https://link.vogadona.com/wp-content/themes/cartheme/\">Update Billing</a>" ++
+        "<a href=3D\"mailto:support@porkbun.com\">support@porkbun.com</a></body></html>";
+    const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, body, .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "BODY_BRAND_IDENTITY_SPOOF") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "PHISH_URL_COMPROMISED") != null);
+    try std.testing.expectEqual(Disposition.reject, r.disposition);
+}
+
+test "real-world brandless domain service suspension scam lands in Junk without DNSBL" {
+    const headers =
+        "From: Billing Team <contact@maggi-mariano.it>\n" ++
+        "To: chris@stacksjs.com\n" ++
+        "Subject: Payment Needed to Restore Your Domain localtunnel.dev\n" ++
+        "Date: Mon, 07 Dec 2026 14:31:33 +0000\n" ++
+        "Message-ID: <1@maggi-mariano.it>";
+    const body =
+        "<html><body><img src=\"data:image/png;base64,iVBORw0KGgo=\">" ++
+        "<p>Domain Service Suspension: localtunnel.dev has been suspended because an invoice " ++
+        "associated with your account remains unpaid and is now overdue. Please settle the " ++
+        "outstanding balance within three days. Settle Payment.</p></body></html>";
+    const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, body, .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "DOMAIN_RENEWAL_PHISH") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "DATA_URI_LOGO_LURE") != null);
+    try std.testing.expectEqual(Disposition.junk, r.disposition);
+}
+
+test "direct From spoof of Porkbun with DMARC fail p=reject is rejected" {
+    const headers =
+        "From: Porkbun <support@porkbun.com>\n" ++
+        "To: chris@stacksjs.com\n" ++
+        "Subject: Domain renewal notice for stacksjs.com\n" ++
+        "Date: Mon, 28 Dec 2026 10:00:00 +0000\n" ++
+        "Message-ID: <1@attacker.example>";
+    const r = evaluate(.{
+        .spf = .pass,
+        .dkim = .pass,
+        .dmarc = .fail,
+        .dmarc_policy = .reject,
+    }, headers, "Please renew your domain now.", .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "DMARC_FAIL_REJECT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "BRAND_SPOOF") != null);
+    try std.testing.expectEqual(Disposition.reject, r.disposition);
+}
+
+test "RFC 5322 comment in From cannot spoof domain exemption" {
+    const headers =
+        "From: \"Porkbun\" <scam@evil.example> (support@porkbun.com)\n" ++
+        "Subject: Notice\nDate: d\nMessage-ID: <1@evil.example>";
+    const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, "hello", .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "BRAND_SPOOF") != null);
+    try std.testing.expectEqual(Disposition.junk, r.disposition);
+}
+
+test "adjacent RFC 2047 encoded words collapse whitespace per RFC 2047" {
+    // "Pork" + "bun"
+    const headers =
+        "From: =?UTF-8?B?UG9yaw==?= =?UTF-8?B?YnVu?= <billing@unrelated.example>\n" ++
+        "Subject: Account notice\nDate: d\nMessage-ID: <1@unrelated.example>";
+    const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, "review", .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "BRAND_SPOOF") != null);
+}
+
+test "visible URL mismatch and multi-From headers are caught" {
+    const headers =
+        "From: Alice <alice@example.com>\n" ++
+        "From: Spoof <spoof@porkbun.com>\n" ++
+        "Subject: Check this\nDate: d\nMessage-ID: <1@example.com>";
+    const body = "<a href=\"https://evil.example/steal\">https://porkbun.com/login</a>";
+    const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, body, .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "MULTI_FROM_HEADER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "VISIBLE_URL_MISMATCH") != null);
+}
+
+test "freemail Reply-To on corporate From is flagged even with DMARC pass" {
+    const headers =
+        "From: CFO <cfo@partner-corp.example>\n" ++
+        "Reply-To: CFO <cfo.urgent@gmail.com>\n" ++
+        "Subject: Quick favor\nDate: d\nMessage-ID: <1@partner-corp.example>";
+    const r = evaluate(.{ .spf = .pass, .dkim = .pass, .dmarc = .pass }, headers, "are you at your desk?", .{});
+    try std.testing.expect(std.mem.indexOf(u8, r.tests(), "REPLYTO_FREEMAIL_MISMATCH") != null);
+}
+
+test "legitimate GitHub token expiry and Cloudflare alerts score zero" {
+    const gh_headers =
+        "From: GitHub <noreply@github.com>\n" ++
+        "To: chris@stacksjs.com\n" ++
+        "Subject: [GitHub] Your fine-grained personal access token is about to expire\n" ++
+        "Date: Mon, 28 Dec 2026 10:00:00 +0000\n" ++
+        "Message-ID: <1@github.com>";
+    const gh = evaluate(.{
+        .spf = .pass,
+        .dkim = .pass,
+        .dmarc = .pass,
+        .recipient_domain = "stacksjs.com",
+    }, gh_headers, "Your personal access token expires in 7 days. Regenerate it at https://github.com/settings/tokens", .{});
+    try std.testing.expectEqual(@as(f32, 0), gh.score);
+    try std.testing.expectEqual(Disposition.accept, gh.disposition);
+
+    const cf_headers =
+        "From: Cloudflare <noreply@notify.cloudflare.com>\n" ++
+        "To: chris@stacksjs.com\n" ++
+        "Subject: [Alert] KV daily operation limit 50% reached\n" ++
+        "Date: Mon, 28 Dec 2026 10:00:00 +0000\n" ++
+        "Message-ID: <1@notify.cloudflare.com>";
+    const cf = evaluate(.{
+        .spf = .pass,
+        .dkim = .pass,
+        .dmarc = .pass,
+        .recipient_domain = "stacksjs.com",
+    }, cf_headers, "Your Cloudflare account reached 50% of its daily KV limit.", .{});
+    try std.testing.expectEqual(@as(f32, 0), cf.score);
+    try std.testing.expectEqual(Disposition.accept, cf.disposition);
 }

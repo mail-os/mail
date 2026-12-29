@@ -1672,17 +1672,24 @@ pub const ImapSession = struct {
     /// Assigns UIDs to new files and builds the mailbox_uids parallel array.
     fn syncUids(self: *ImapSession) !void {
         const db = self.db orelse return;
-        const files = self.mailbox_files orelse return;
-        const uid_keys = self.mailbox_uid_keys orelse files;
-
         const full_username = self.username orelse return;
         const username = full_username;
-
         const mailbox = self.mailbox_name orelse "INBOX";
 
         // Ensure mailbox record exists
         const mb_info = db.getOrCreateMailbox(username, mailbox) catch return;
         self.mailbox_uidvalidity = mb_info.uidvalidity;
+
+        // When the mailbox is empty, still prune stale UID rows so removed
+        // files do not linger in imap_uids across rescans/restarts.
+        const files = self.mailbox_files orelse {
+            db.removeStaleUids(username, mailbox, &.{}) catch {};
+            if (self.mailbox_uids) |old| self.allocator.free(old);
+            self.mailbox_uids = null;
+            self.uid_seq_map.clearRetainingCapacity();
+            return;
+        };
+        const uid_keys = self.mailbox_uid_keys orelse files;
 
         // Remove stale UIDs for files that no longer exist
         db.removeStaleUids(username, mailbox, uid_keys) catch {};
@@ -1836,19 +1843,22 @@ pub const ImapSession = struct {
 
     /// Find sequence number (1-based) for a given UID. Returns null if not found.
     fn getSeqForUid(self: *ImapSession, uid: i64) ?usize {
+        const files = self.mailbox_files orelse return null;
+        if (files.len == 0) return null;
         if (self.mailbox_uids != null) {
             return self.uid_seq_map.get(uid);
         }
-        // Fallback: UID == sequence number
-        if (uid >= 1) return @intCast(uid);
+        // Fallback when DB UIDs are unavailable: UID == sequence number within bounds.
+        if (uid >= 1 and uid <= @as(i64, @intCast(files.len))) return @intCast(uid);
         return null;
     }
 
     /// Translate a UID set string (e.g. "5", "1:10", "3:*") to a sequence number set.
     /// For UID ranges, finds matching sequence numbers and returns a "start:end" string.
     fn uidSetToSeqSet(self: *ImapSession, uid_set: []const u8) ![]const u8 {
-        _ = self.mailbox_files orelse return uid_set;
-        const uids = self.mailbox_uids orelse return uid_set;
+        const files = self.mailbox_files orelse return try self.allocator.dupe(u8, "0");
+        if (files.len == 0) return try self.allocator.dupe(u8, "0");
+        const uids = self.mailbox_uids orelse return error.UidsUnavailable;
 
         // Handle comma-separated UID sets (e.g., "83,85,88,90"). Grows
         // dynamically — a fixed buffer here used to silently drop elements
@@ -2351,7 +2361,7 @@ pub const ImapSession = struct {
             return self.sendMaildirWriteError(tag, err);
 
         // Send OK, including APPENDUID only when we have a real UID/UIDVALIDITY.
-        if (flags.keyword_count != 0 and !self.mailbox_is_virtual) {
+        if (self.state == .selected and flags.keyword_count != 0 and !self.mailbox_is_virtual) {
             if (self.mailbox_name) |selected| {
                 if (std.mem.eql(u8, canonicalMailboxName(mailbox), selected)) try self.sendFlagCapabilities(false);
             }
@@ -3932,12 +3942,13 @@ pub const ImapSession = struct {
             }
         }
 
-        // Sort descending for EXPUNGE responses
+        // Sort ascending during disk moves so destination UIDs preserve order
+        // and COPYUID source/dest sets stay strictly ascending (RFC 4315 / 6851).
         std.mem.sort(u32, to_move.items, {}, struct {
-            fn desc(_: void, lhs: u32, rhs: u32) bool {
-                return lhs > rhs;
+            fn asc(_: void, lhs: u32, rhs: u32) bool {
+                return lhs < rhs;
             }
-        }.desc);
+        }.asc);
 
         var names = MaildirNameResolver.init(self.allocator);
         defer names.deinit();
@@ -3971,15 +3982,30 @@ pub const ImapSession = struct {
             try self.sendUntagged(copyuid);
         }
 
-        for (moved_seqs.items) |seq| {
+        // Emit EXPUNGE in descending sequence order so lower sequence numbers
+        // remain stable as each higher message is removed.
+        var exp_idx = moved_seqs.items.len;
+        while (exp_idx > 0) {
+            exp_idx -= 1;
+            const seq = moved_seqs.items[exp_idx];
             var resp_buf: [32]u8 = undefined;
             var fbs = io_compat.fixedBufferStream(&resp_buf);
             fbs.writer().print("{d} EXPUNGE", .{seq}) catch continue;
             self.sendUntagged(fbs.getWritten()) catch continue;
         }
 
-        // Refresh mailbox silently (EXPUNGE lines were already sent above)
+        // Refresh mailbox silently (EXPUNGE lines were already sent above);
+        // if moving into the currently selected mailbox, also announce the new EXISTS count.
         self.reloadSelectedSilent() catch {};
+        if (self.mailbox_name) |sel| {
+            if (std.ascii.eqlIgnoreCase(sel, canonical_dest) and moved_seqs.items.len > 0) {
+                const new_count = if (self.mailbox_files) |f| f.len else 0;
+                var exists_buf: [32]u8 = undefined;
+                if (std.fmt.bufPrint(&exists_buf, "{d} EXISTS", .{new_count})) |line| {
+                    self.sendUntagged(line) catch {};
+                } else |_| {}
+            }
+        }
 
         if (failed) return self.sendResponse(tag, "NO", "MOVE failed for some messages");
         try self.sendResponse(tag, "OK", "MOVE completed");
@@ -4047,14 +4073,15 @@ pub const ImapSession = struct {
         const local_part = full_username;
 
         const name = stripQuotes(mailbox_name);
+        const canonical_name = canonicalMailboxName(name);
 
-        // Cannot delete INBOX
-        if (std.ascii.eqlIgnoreCase(name, "INBOX")) {
-            try self.sendResponse(tag, "NO", "Cannot delete INBOX");
+        // Cannot delete INBOX or virtual folders
+        if (std.ascii.eqlIgnoreCase(name, "INBOX") or isVirtualMailboxName(canonical_name)) {
+            try self.sendResponse(tag, "NO", "Cannot delete mailbox");
             return;
         }
 
-        const DeleteOutcome = enum { ok, disabled, failed };
+        const DeleteOutcome = enum { ok, nonexistent, disabled, failed };
         const outcome: DeleteOutcome = blk: {
             const db = self.auth_backend.db;
             db.lockMailboxes();
@@ -4064,12 +4091,9 @@ pub const ImapSession = struct {
             defer self.allocator.free(dir_path);
 
             // Delete all files in the directory, then the directory itself
-            const eml_files = fs_compat.listEmlFiles(self.allocator, dir_path) catch {
-                var buf: [4097]u8 = undefined;
-                const written = std.fmt.bufPrint(&buf, "{s}", .{dir_path}) catch break :blk .failed;
-                buf[written.len] = 0;
-                _ = std.c.rmdir(@ptrCast(&buf));
-                break :blk .ok;
+            const eml_files = fs_compat.listEmlFiles(self.allocator, dir_path) catch |err| {
+                if (err == error.FileNotFound) break :blk .nonexistent;
+                break :blk .failed;
             };
             defer {
                 for (eml_files) |f| self.allocator.free(f);
@@ -4081,8 +4105,10 @@ pub const ImapSession = struct {
                 const written = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, f }) catch continue;
                 path_buf[written.len] = 0;
                 _ = std.c.unlink(@ptrCast(&path_buf));
+                message_refs.forget(db, full_username, message_refs.location(canonical_name, f)) catch {};
             }
 
+            var removed_dir = false;
             if (pathIsSymlink(dir_path)) {
                 var visible_buf: [4097]u8 = undefined;
                 const visible = std.fmt.bufPrint(&visible_buf, "{s}", .{dir_path}) catch break :blk .failed;
@@ -4117,23 +4143,46 @@ pub const ImapSession = struct {
                 const canonical_path = std.fmt.bufPrint(&canonical_buf, "{s}", .{canonical}) catch break :blk .failed;
                 canonical_buf[canonical_path.len] = 0;
                 if (std.c.rmdir(@ptrCast(&canonical_buf)) != 0) break :blk .failed;
-                std.log.info("IMAP DELETE: Removed Maildir++ mailbox {s}", .{name});
-                break :blk .ok;
+                removed_dir = true;
+            } else {
+                const mapping_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, maildir_keywords.mapping_name });
+                defer self.allocator.free(mapping_path);
+                fs_compat.cwd().deleteFile(mapping_path) catch {};
+                var dir_buf: [4097]u8 = undefined;
+                const dir_written = std.fmt.bufPrint(&dir_buf, "{s}", .{dir_path}) catch break :blk .failed;
+                dir_buf[dir_written.len] = 0;
+                if (std.c.rmdir(@ptrCast(&dir_buf)) != 0) break :blk .failed;
+                removed_dir = true;
             }
 
-            const mapping_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir_path, maildir_keywords.mapping_name });
-            defer self.allocator.free(mapping_path);
-            fs_compat.cwd().deleteFile(mapping_path) catch {};
-            var dir_buf: [4097]u8 = undefined;
-            const dir_written = std.fmt.bufPrint(&dir_buf, "{s}", .{dir_path}) catch break :blk .ok;
-            dir_buf[dir_written.len] = 0;
-            _ = std.c.rmdir(@ptrCast(&dir_buf));
-            std.log.info("IMAP DELETE: Removed mailbox {s}", .{name});
+            if (removed_dir) {
+                // Remove DB mailbox & UID rows so imap_mailbox_deleted_generation
+                // advances UIDVALIDITY if the mailbox is recreated (RFC 3501 §2.3.1.1).
+                if (db.beginTransaction(.write)) |tx_val| {
+                    var tx = tx_val;
+                    defer tx.deinit();
+                    if (tx.prepare("DELETE FROM imap_uids WHERE username=?1 AND mailbox=?2")) |s1| {
+                        defer s1.finalize();
+                        s1.bind(1, full_username) catch {};
+                        s1.bind(2, canonical_name) catch {};
+                        _ = s1.step() catch {};
+                    } else |_| {}
+                    if (tx.prepare("DELETE FROM imap_mailboxes WHERE username=?1 AND mailbox=?2")) |s2| {
+                        defer s2.finalize();
+                        s2.bind(1, full_username) catch {};
+                        s2.bind(2, canonical_name) catch {};
+                        _ = s2.step() catch {};
+                    } else |_| {}
+                    tx.commit() catch {};
+                } else |_| {}
+                std.log.info("IMAP DELETE: Removed mailbox {s}", .{name});
+            }
             break :blk .ok;
         };
 
         switch (outcome) {
             .disabled => try self.sendResponse(tag, "NO", "Mailbox is disabled"),
+            .nonexistent => try self.sendResponse(tag, "NO", "[NONEXISTENT] Mailbox does not exist"),
             .failed => try self.sendResponse(tag, "NO", "DELETE failed"),
             .ok => try self.sendResponse(tag, "OK", "DELETE completed"),
         }
@@ -4364,6 +4413,7 @@ pub const ImapSession = struct {
             std.log.warn("could not expunge mail: {}", .{err});
             return null;
         };
+        db.removeUidForFile(user, at.folder, filename) catch {};
         message_refs.forget(db, user, at) catch |err| std.log.warn("could not retire expunged message reference: {}", .{err});
         return filename;
     }
@@ -4566,6 +4616,12 @@ pub const ImapSession = struct {
                     for (0..files.len) |i| _ = self.expungeDeleted(&names, i);
                 };
                 self.freeMailboxFiles();
+                if (self.mailbox_name) |mn| {
+                    self.allocator.free(mn);
+                    self.mailbox_name = null;
+                }
+                self.mailbox_read_only = false;
+                self.mailbox_is_virtual = false;
                 self.state = .authenticated;
                 try self.sendResponse(tag, "OK", "CLOSE completed");
             },
@@ -4607,8 +4663,12 @@ pub const ImapSession = struct {
                     }
                     // Items may contain spaces (e.g. "(FLAGS UID BODY.PEEK[HEADER])"), get rest of line
                     const items = std.mem.trim(u8, parts.rest(), " \t");
-                    // Translate UID set to sequence set
-                    const seq_set = self.uidSetToSeqSet(uid_set_str) catch uid_set_str;
+                    // Translate UID set to sequence set; never fall back to raw
+                    // UIDs as sequence numbers (could act on unrelated messages).
+                    const seq_set = self.uidSetToSeqSet(uid_set_str) catch {
+                        try self.sendResponse(tag, "NO", "[SERVERBUG] Mailbox UIDs unavailable");
+                        return;
+                    };
                     defer if (seq_set.ptr != uid_set_str.ptr) self.allocator.free(seq_set);
                     try self.handleFetch(tag, seq_set, if (items.len > 0) items else "FLAGS");
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "SEARCH")) {
@@ -4629,7 +4689,10 @@ pub const ImapSession = struct {
                         return;
                     };
                     const dest = dest_arg.value;
-                    const seq_set = self.uidSetToSeqSet(uid_set) catch uid_set;
+                    const seq_set = self.uidSetToSeqSet(uid_set) catch {
+                        try self.sendResponse(tag, "NO", "[SERVERBUG] Mailbox UIDs unavailable");
+                        return;
+                    };
                     defer if (seq_set.ptr != uid_set.ptr) self.allocator.free(seq_set);
                     try self.handleMove(tag, seq_set, dest);
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "COPY")) {
@@ -4646,7 +4709,10 @@ pub const ImapSession = struct {
                         return;
                     };
                     const dest = dest_arg.value;
-                    const seq_set = self.uidSetToSeqSet(uid_set) catch uid_set;
+                    const seq_set = self.uidSetToSeqSet(uid_set) catch {
+                        try self.sendResponse(tag, "NO", "[SERVERBUG] Mailbox UIDs unavailable");
+                        return;
+                    };
                     defer if (seq_set.ptr != uid_set.ptr) self.allocator.free(seq_set);
                     try self.handleCopy(tag, seq_set, dest);
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "STORE")) {
@@ -4659,7 +4725,10 @@ pub const ImapSession = struct {
                         return;
                     }
                     const flags_action = std.mem.trim(u8, parts.rest(), " \t");
-                    const seq_set = self.uidSetToSeqSet(uid_set) catch uid_set;
+                    const seq_set = self.uidSetToSeqSet(uid_set) catch {
+                        try self.sendResponse(tag, "NO", "[SERVERBUG] Mailbox UIDs unavailable");
+                        return;
+                    };
                     defer if (seq_set.ptr != uid_set.ptr) self.allocator.free(seq_set);
                     try self.handleStore(tag, seq_set, flags_action);
                 } else if (std.ascii.eqlIgnoreCase(sub_cmd, "EXPUNGE")) {
@@ -4712,12 +4781,24 @@ pub const ImapSession = struct {
                             };
                             const mailbox = parsed.mailbox;
 
-                            // Reject invalid/unsafe mailbox names up front rather
-                            // than after buffering the whole literal.
+                            // Reject invalid/unsafe/virtual/nonexistent mailbox names and
+                            // over-quota APPENDs BEFORE allocating the literal buffer
+                            // (RFC 3501 §6.3.11 / §7.1.2).
                             if (!isSafeMailboxName(mailbox)) {
                                 try self.sendResponse(tag, "NO", "[TRYCREATE] Invalid mailbox name");
                                 return;
                             }
+                            const canonical_mb = canonicalMailboxName(mailbox);
+                            if (isVirtualMailboxName(canonical_mb)) {
+                                try self.sendResponse(tag, "NO", "Cannot APPEND to virtual mailbox");
+                                return;
+                            }
+                            if (!self.mailboxExists(self.username.?, canonical_mb)) {
+                                try self.sendResponse(tag, "NO", "[TRYCREATE] Mailbox does not exist");
+                                return;
+                            }
+                            hosted_limits.checkStorage(self.auth_backend.db, self.username.?, literal_size, null) catch |err|
+                                return self.sendMaildirWriteError(tag, err);
                             if (parsed.flags) |raw| {
                                 _ = FlagList.parse(raw) catch |err| switch (err) {
                                     error.KeywordLimit => return self.sendMaildirWriteError(tag, err),
@@ -4889,8 +4970,13 @@ pub const ImapSession = struct {
                 }
                 // RFC 3691: UNSELECT - like CLOSE but without expunging
                 self.freeMailboxFiles();
-                self.state = .authenticated;
+                if (self.mailbox_name) |mn| {
+                    self.allocator.free(mn);
+                    self.mailbox_name = null;
+                }
                 self.mailbox_read_only = false;
+                self.mailbox_is_virtual = false;
+                self.state = .authenticated;
                 try self.sendResponse(tag, "OK", "UNSELECT completed");
             },
             .check => {
@@ -5035,16 +5121,20 @@ pub const ImapServer = struct {
             return;
         };
 
-        self.ssl_listener = socket.Server.listen(ssl_address, .{
+        var ssl_srv = socket.Server.listen(ssl_address, .{
             .reuse_address = true,
         }) catch |err| {
             logger.err("Failed to start IMAPS listener: {}", .{err});
             return;
         };
-        self.ssl_listener.?.setNonBlocking(true) catch |err| {
+        ssl_srv.setNonBlocking(true) catch |err| {
             logger.err("Failed to set IMAPS listener nonblocking: {}", .{err});
+            ssl_srv.close();
             return;
         };
+        self.mutex.lock();
+        self.ssl_listener = ssl_srv;
+        self.mutex.unlock();
 
         defer {
             self.mutex.lock();
@@ -5101,6 +5191,11 @@ pub const ImapServer = struct {
         if (self.ssl_thread) |thread| {
             thread.join();
             self.ssl_thread = null;
+        }
+        // Drain active detached connection workers before deinit frees TLS/DB state.
+        var waited_ms: u32 = 0;
+        while (self.active_connections.load(.acquire) > 0 and waited_ms < 5000) : (waited_ms += 10) {
+            time_compat.sleepMs(10);
         }
     }
 
@@ -5403,7 +5498,13 @@ pub const ImapServer = struct {
                     if (!session.idleWaitReadable(connection.fd)) continue;
                 }
 
-                const bytes_read = connection.read(recv_buf[0..]) catch |err| {
+                const avail = ciphertext_accum.len - ciphertext_len;
+                if (avail == 0) {
+                    logger.err("{s}: ciphertext buffer overflow", .{label});
+                    break;
+                }
+                const read_len = @min(recv_buf.len, avail);
+                const bytes_read = connection.read(recv_buf[0..read_len]) catch |err| {
                     // During IDLE, timeout is expected — poll for new mail
                     if (session.idle_mode and (err == error.WouldBlock or err == error.ConnectionTimedOut)) {
                         if (self.checkIdleTimeout(session)) break;
@@ -5416,13 +5517,8 @@ pub const ImapServer = struct {
                 };
                 if (bytes_read == 0) break;
 
-                if (ciphertext_len + bytes_read <= ciphertext_accum.len) {
-                    @memcpy(ciphertext_accum[ciphertext_len..][0..bytes_read], recv_buf[0..bytes_read]);
-                    ciphertext_len += bytes_read;
-                } else {
-                    logger.err("{s}: ciphertext buffer overflow", .{label});
-                    break;
-                }
+                @memcpy(ciphertext_accum[ciphertext_len..][0..bytes_read], recv_buf[0..bytes_read]);
+                ciphertext_len += bytes_read;
             }
 
             const dec_result = tls_conn.decrypt(ciphertext_accum[0..ciphertext_len], &cleartext_buf) catch |err| {
@@ -5527,7 +5623,6 @@ fn formatImapDate(epoch_secs: i64, buf: *[64]u8) []const u8 {
 /// Input: "Thu, 26 Feb 2026 05:39:21 +0000 (UTC)" or similar
 /// Output: "26-Feb-2026 05:39:21 +0000"
 fn parseAndFormatRfc2822Date(raw: []const u8, buf: *[64]u8) ?[]const u8 {
-    // Try to find day, month, year, time pattern
     // Skip optional day-of-week prefix (e.g., "Thu, ")
     var s = raw;
     if (std.mem.indexOf(u8, s, ", ")) |comma_pos| {
@@ -5543,17 +5638,45 @@ fn parseAndFormatRfc2822Date(raw: []const u8, buf: *[64]u8) ?[]const u8 {
     const time_s = parts_iter.next() orelse return null;
     const tz_s = parts_iter.next() orelse "+0000";
 
-    // Validate
+    // Strictly validate every field so untrusted Date: headers cannot inject
+    // quotes or invalid tokens into FETCH INTERNALDATE "..." responses (RFC 3501 §9).
     const day = std.fmt.parseInt(u32, day_s, 10) catch return null;
-    _ = std.fmt.parseInt(i32, year_s, 10) catch return null;
-    if (time_s.len < 8) return null; // HH:MM:SS
+    if (day < 1 or day > 31) return null;
+
     if (mon_s.len < 3) return null;
+    var canonical_mon: ?[]const u8 = null;
+    for (imap_months) |m| {
+        if (std.ascii.eqlIgnoreCase(mon_s[0..3], m)) {
+            canonical_mon = m;
+            break;
+        }
+    }
+    const mon = canonical_mon orelse return null;
 
-    // Use only first 5 chars of tz (skip trailing "(UTC)" etc)
-    const tz = if (tz_s.len >= 5) tz_s[0..5] else tz_s;
+    const year = std.fmt.parseInt(u32, year_s, 10) catch return null;
+    if (year < 1970 or year > 9999) return null;
 
-    const len = (std.fmt.bufPrint(buf, "{d:0>2}-{s}-{s} {s} {s}", .{
-        day, mon_s[0..3], year_s, time_s, tz,
+    if (time_s.len != 8 or time_s[2] != ':' or time_s[5] != ':') return null;
+    const hh = std.fmt.parseInt(u8, time_s[0..2], 10) catch return null;
+    const mm = std.fmt.parseInt(u8, time_s[3..5], 10) catch return null;
+    const ss = std.fmt.parseInt(u8, time_s[6..8], 10) catch return null;
+    if (hh > 23 or mm > 59 or ss > 60) return null;
+
+    const tz: []const u8 = blk: {
+        if (tz_s.len >= 5 and (tz_s[0] == '+' or tz_s[0] == '-') and
+            std.ascii.isDigit(tz_s[1]) and std.ascii.isDigit(tz_s[2]) and
+            std.ascii.isDigit(tz_s[3]) and std.ascii.isDigit(tz_s[4]))
+        {
+            break :blk tz_s[0..5];
+        }
+        if (std.ascii.eqlIgnoreCase(tz_s, "GMT") or std.ascii.eqlIgnoreCase(tz_s, "UTC") or std.ascii.eqlIgnoreCase(tz_s, "UT") or std.ascii.eqlIgnoreCase(tz_s, "Z")) {
+            break :blk "+0000";
+        }
+        return null;
+    };
+
+    const len = (std.fmt.bufPrint(buf, "{d:0>2}-{s}-{d:0>4} {d:0>2}:{d:0>2}:{d:0>2} {s}", .{
+        day, mon, year, hh, mm, ss, tz,
     }) catch return null).len;
     return buf[0..len];
 }

@@ -430,11 +430,27 @@ pub const MessageQueue = struct {
         defer self.mutex.unlock();
         const i = self.index.get(id) orelse return error.MessageNotFound;
         const msg = self.messages.items[i];
-        // A permanently rejected message (5xx) must not re-enter `.retry` on a
-        // transient DB error, which would re-deliver to a refusing peer.
+        // Retry deleteFromDB on transient SQLITE_BUSY before removing from
+        // memory so a 5xx-rejected message is not leaked or re-delivered on restart.
+        var db_err: ?anyerror = null;
+        for (0..3) |attempt| {
+            self.deleteFromDB(id, false) catch |err| {
+                db_err = err;
+                if (attempt < 2) time_compat.sleepMs(25);
+                continue;
+            };
+            db_err = null;
+            break;
+        }
         msg.status = .failed;
         msg.updated_at = time_compat.timestamp();
-        try self.deleteFromDB(id, false);
+        if (db_err) |err| {
+            // Best-effort: mark terminal status in DB so loadFromDB does not
+            // convert a stale 'processing' row back into '.pending' on restart.
+            self.persistMessage(msg) catch {};
+            self.removeAt(i);
+            return err;
+        }
         self.removeAt(i);
     }
 

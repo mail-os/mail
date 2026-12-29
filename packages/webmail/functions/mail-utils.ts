@@ -30,10 +30,52 @@ export function validAddress(address: string): boolean {
     && !address.startsWith('.') && !address.includes('..')
 }
 
+/** Strip RFC 5322 comments `(...)` outside quoted strings and angle addresses. */
+function stripAddressComments(input: string): string {
+  let out = ''
+  let quoted = false
+  let angle = 0
+  let comment = 0
+  let escaped = false
+  for (const ch of input) {
+    if (escaped) {
+      if (!comment) out += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && (quoted || comment > 0)) {
+      if (!comment) out += ch
+      escaped = true
+      continue
+    }
+    if (!comment && ch === '"') {
+      quoted = !quoted
+      out += ch
+      continue
+    }
+    if (!quoted && !angle) {
+      if (ch === '(') {
+        comment++
+        continue
+      }
+      if (ch === ')' && comment > 0) {
+        comment--
+        continue
+      }
+    }
+    if (comment > 0) continue
+    if (!quoted && ch === '<') angle++
+    if (!quoted && ch === '>') angle = Math.max(0, angle - 1)
+    out += ch
+  }
+  return out.trim()
+}
+
 export function recipient(raw: string): Recipient {
   const value = raw.trim()
-  const match = /^\s*(.*?)\s*<([^<>]+)>\s*$/.exec(value)
-  const address = (match?.[2] ?? value).trim()
+  const cleaned = stripAddressComments(value)
+  const match = /^(.*?)\s*<([^<>]+)>\s*$/.exec(cleaned)
+  const address = (match?.[2] ?? cleaned).trim()
   const name = (match?.[1] ?? '').trim().replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1')
   return { raw: value, name, address, valid: validAddress(address) }
 }
