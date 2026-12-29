@@ -405,24 +405,52 @@ export class MimeNode {
   }
 
   decodeFlowedText(str: string, delSp: boolean): string {
-    return str
-      .split(/\r?\n/)
-      // remove whitespace stuffing before anything else
-      // http://tools.ietf.org/html/rfc3676#section-4.4
-      // doing it after the join leaves the stuffed space of a continuation line sitting
-      // in the middle of the joined paragraph
-      .map(line => (line.charAt(0) === ' ' ? line.slice(1) : line))
-      // remove soft linebreaks, which are added after space symbols
-      .reduce((previousValue, currentValue) => {
-        if (previousValue.endsWith(' ') && previousValue !== '-- ' && !previousValue.endsWith('\n-- ')) {
-          // delsp adds space to text to be able to fold it, and those spaces can be
-          // removed once the text is unfolded
-          return delSp
-            ? previousValue.slice(0, -1) + currentValue
-            : previousValue + currentValue
+    const lines = str.split(/\r?\n/)
+    if (lines.length === 0)
+      return ''
+
+    // RFC 3676 §4.2 / §4.4: count leading '>' quote depth, remove one space-stuffed
+    // leading space after the quote prefix, and only flow soft-broken lines into the
+    // following line when both share the exact same quote depth (linear-time join).
+    const parts: string[] = []
+    let prevFlowed = false
+    let prevQuoteDepth = 0
+
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i]
+      let quoteDepth = 0
+      while (quoteDepth < raw.length && raw.charCodeAt(quoteDepth) === 0x3E /* '>' */)
+        quoteDepth++
+
+      let content = raw.slice(quoteDepth)
+      if (content.charCodeAt(0) === CHR_SPACE)
+        content = content.slice(1)
+
+      if (i > 0) {
+        if (prevFlowed && quoteDepth === prevQuoteDepth) {
+          parts.push(content)
         }
-        return `${previousValue}\n${currentValue}`
-      })
+        else {
+          parts.push('\n', quoteDepth > 0 ? `${'>'.repeat(quoteDepth)}${content}` : content)
+        }
+      }
+      else {
+        parts.push(quoteDepth > 0 ? `${'>'.repeat(quoteDepth)}${content}` : content)
+      }
+
+      const isSignature = content === '-- '
+      if (!isSignature && content.endsWith(' ')) {
+        if (delSp)
+          parts[parts.length - 1] = parts[parts.length - 1].slice(0, -1)
+        prevFlowed = true
+      }
+      else {
+        prevFlowed = false
+      }
+      prevQuoteDepth = quoteDepth
+    }
+
+    return parts.join('')
   }
 
   getTextContent(): string {

@@ -592,4 +592,41 @@ describe('decoders', () => {
     expect(htmlToText('<p>One</p><HR><p>Two &amp; three</p>')).toContain('-------------')
     expect(htmlToText('<p>One</p><p>Two &amp; three</p>')).toContain('Two & three')
   })
+
+  it('strips style blocks and handles unclosed anchor tags in linear time', () => {
+    const styled = '<html><head><style>.a { color: red; }</style></head><body><p>Hello</p><a href="https://example.com">link</a></body></html>'
+    const out = htmlToText(styled)
+    expect(out).not.toContain('color: red')
+    expect(out).toContain('Hello')
+    expect(out).toContain('(https://example.com)')
+
+    // Previously triggered catastrophic ReDoS backtracking on unclosed `<a`
+    const hostile = `<a ${'href=a '.repeat(2000)}no-close`
+    const t0 = performance.now()
+    htmlToText(hostile)
+    expect(performance.now() - t0).toBeLessThan(200)
+  })
+
+  it('returns ArrayBuffer for calendar attachments and preserves quote depth in format=flowed', async () => {
+    const icsEmail = await parseEmail(crlf([
+      'Content-Type: multipart/mixed; boundary="b"',
+      '',
+      '--b',
+      'Content-Type: text/calendar; method=REQUEST; charset=utf-8',
+      '',
+      'BEGIN:VCALENDAR',
+      'END:VCALENDAR',
+      '--b--',
+    ]))
+    expect(icsEmail.attachments[0]?.content).toBeInstanceOf(ArrayBuffer)
+
+    const flowed = await parseEmail(crlf([
+      'Content-Type: text/plain; format=flowed; charset=utf-8',
+      '',
+      '> quoted line ',
+      '> continues here.',
+      'unquoted reply.',
+    ]))
+    expect(flowed.text).toBe('>quoted line continues here.\nunquoted reply.\n')
+  })
 })

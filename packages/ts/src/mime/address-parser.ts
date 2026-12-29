@@ -146,15 +146,18 @@ function handleAddress(tokens: Token[], depth: number): Address[] {
     const name = data.text.join(' ')
 
     // Parse group members, but flatten any nested groups (RFC 5322 does not allow nesting)
-    let groupMembers: Mailbox[] = []
+    const groupMembers: Mailbox[] = []
     if (data.group.length) {
       const parsedGroup = parseAddressList(data.group.join(','), depth + 1)
-      parsedGroup.forEach((member) => {
-        if (member.group)
-          groupMembers = groupMembers.concat(member.group)
-        else
+      for (const member of parsedGroup) {
+        if (member.group) {
+          for (const nested of member.group)
+            groupMembers.push(nested)
+        }
+        else {
           groupMembers.push(member)
-      })
+        }
+      }
     }
 
     addresses.push({ name: decodeWords(name), group: groupMembers })
@@ -361,11 +364,11 @@ function parseAddressList(str: string, depth: number): Address[] {
   if (current.length)
     groups.push(current)
 
-  let parsedAddresses: Address[] = []
+  const parsedAddresses: Address[] = []
   for (const group of groups) {
     const parsed = handleAddress(group, depth)
-    if (parsed.length)
-      parsedAddresses = parsedAddresses.concat(parsed)
+    for (const addr of parsed)
+      parsedAddresses.push(addr)
   }
 
   return parsedAddresses

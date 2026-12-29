@@ -103,7 +103,7 @@ export function getDecoder(charset?: string | null): TextDecoder {
 
   const cached = decoderCache.get(label)
   if (cached) {
-    if (charset && charset !== label)
+    if (charset && charset !== label && decoderCache.size < MAX_CACHED_DECODERS)
       decoderCache.set(charset, cached)
     return cached
   }

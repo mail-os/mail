@@ -417,9 +417,10 @@ export class MimeParser implements MimeNodeHost {
               if (method)
                 attachment.method = method.toString().toUpperCase().trim()
 
-              // Enforce into unicode
+              // Enforce into unicode and return an ArrayBuffer consistent with all other attachments
               const decodedText = node.getTextContent().replace(/\r?\n/g, '\n').replace(/\n*$/, '\n')
-              attachment.content = textEncoder.encode(decodedText)
+              const encoded = textEncoder.encode(decodedText)
+              attachment.content = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)
               break
             }
           }
@@ -491,12 +492,17 @@ export class MimeParser implements MimeNodeHost {
     const chunks: Uint8Array[] = []
     const reader = stream.getReader()
 
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done)
-        break
-      chunks.push(value)
-      chunkLen += value.length
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done)
+          break
+        chunks.push(value)
+        chunkLen += value.length
+      }
+    }
+    finally {
+      reader.releaseLock()
     }
 
     const result = new Uint8Array(chunkLen)
@@ -662,9 +668,11 @@ export class MimeParser implements MimeNodeHost {
     const collect = (values: string[] | undefined): Address[] | undefined => {
       if (!values)
         return undefined
-      let addresses: Address[] = []
-      for (const value of values)
-        addresses = addresses.concat(addressParser(value) || [])
+      const addresses: Address[] = []
+      for (const value of values) {
+        for (const addr of addressParser(value) || [])
+          addresses.push(addr)
+      }
       return addresses.length ? addresses : undefined
     }
 

@@ -109,8 +109,9 @@ export class Base64Decoder {
   update(line: Uint8Array): void {
     const len = line.length
     const out = this.out
-    // Worst case every byte in the line is a base64 character and the carry is full
-    out.ensure((((len + 3) * 3) >> 2) + 3)
+    // Worst case every byte in the line is a base64 character and the carry is full.
+    // Avoid 32-bit bitwise `>> 2` which overflows on very large inputs.
+    out.ensure(Math.ceil(((len + 3) * 3) / 4) + 3)
 
     const dest = out.bytes
     let p = out.length

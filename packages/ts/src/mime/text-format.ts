@@ -60,6 +60,18 @@ export function textToHtml(str: string): string {
   return `<div>${html}</div>`
 }
 
+function replaceAnchorTags(html: string): string {
+  // Linear-time anchor href extraction: match each bounded `<a ...>` tag once,
+  // then extract the `href` attribute inside that tag without overlapping scans.
+  return html.replace(/<a\b[^>]*>/gi, (tag) => {
+    const match = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(tag)
+    if (!match)
+      return tag
+    const href = match[1] ?? match[2] ?? match[3]
+    return href ? ` (${href}) ` : tag
+  })
+}
+
 export function htmlToText(str: string): string {
   str = str
     // tags can not be matched across a line break, so newlines are parked on a marker
@@ -70,19 +82,14 @@ export function htmlToText(str: string): string {
     .replace(/<br\b[^>]*>/gi, '\n')
     .replace(/<\/?(?:div|p|table|td|th|tr)\b[^>]*>/gi, '\n\n')
     .replace(/<script\b[^>]*>.*?<\/script\b[^>]*>/gi, ' ')
-    .replace(/^.*<body\b[^>]*>/i, '')
-    .replace(/^.*<\/head\b[^>]*>/i, '')
-    .replace(/^.*<!doctype\b[^>]*>/i, '')
+    .replace(/<style\b[^>]*>.*?<\/style\b[^>]*>/gi, ' ')
+    .replace(/^.*?<body\b[^>]*>/i, '')
+    .replace(/^.*?<\/head\b[^>]*>/i, '')
+    .replace(/^.*?<!doctype\b[^>]*>/i, '')
     .replace(/<\/body\b[^>]*>.*$/i, '')
     .replace(/<\/html\b[^>]*>.*$/i, '')
 
-    // The attribute scan and the href capture overlap, so a crafted anchor that never
-    // closes can make this backtrack. Kept as it is because it decides what a link turns
-    // into in the plain text view, and narrowing the capture would silently rewrite the
-    // href of every quoted URL that carries a '>'.
-    // eslint-disable-next-line no-super-linear-backtracking
-    .replace(/<a\b[^>]*href\s*=\s*["']?([^\s"']+)[^>]*>/gi, ' ($1) ')
-
+  str = replaceAnchorTags(str)
     .replace(/<\/?(?:a|b|em|i|span|strong|u)\b[^>]*>/gi, '')
 
     .replace(/<li\b[^>]*>[\n\u0001\s]*/gi, '* ')
