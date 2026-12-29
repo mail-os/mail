@@ -97,3 +97,30 @@ test "hostname validation" {
     // try testing.expect(!security.isValidHostname(".example.com"));
     // try testing.expect(!security.isValidHostname("example.com."));
 }
+
+test "rate limiter - an account has its own limit whatever the address" {
+    var limiter = security.RateLimiter.init(testing.allocator, 3600, 100, 5, 3600);
+    defer limiter.deinit();
+    for (0..5) |_| try testing.expect(try limiter.checkAndIncrementUser("user@example.com"));
+    try testing.expect(!try limiter.checkAndIncrementUser("user@example.com"));
+    try testing.expect(try limiter.checkAndIncrementUser("other@example.com"));
+}
+
+test "email validation - length limits" {
+    const local: [64]u8 = @splat('a');
+    try testing.expect(security.validateEmailAddress(&local ++ "@example.com"));
+    try testing.expect(!security.validateEmailAddress(&local ++ "a@example.com"));
+    const domain: [250]u8 = @splat('b');
+    try testing.expect(!security.validateEmailAddress("user@" ++ &domain ++ ".com"));
+}
+
+test "email validation - control characters cannot inject a command or header" {
+    for ([_][]const u8{
+        "user@example.com\r\nBcc: other@example.com",
+        "user@example.com\nDATA",
+        "user\r\n@example.com",
+        "user\x00@example.com",
+        "user@example.com\x00.example.net",
+        "user@example.com\tx",
+    }) |address| try testing.expect(!security.validateEmailAddress(address));
+}
