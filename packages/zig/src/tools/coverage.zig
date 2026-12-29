@@ -196,8 +196,16 @@ pub const CoverageCollector = struct {
 
     /// Add file coverage data
     pub fn addFile(self: *CoverageCollector, coverage: FileCoverage) !void {
-        if (self.isExcluded(coverage.path)) return;
-        try self.files.put(coverage.path, coverage);
+        var cov = coverage;
+        if (self.isExcluded(cov.path)) {
+            cov.deinit();
+            return;
+        }
+        if (self.files.fetchRemove(cov.path)) |old| {
+            var prev = old.value;
+            prev.deinit();
+        }
+        try self.files.put(cov.path, cov);
     }
 
     /// Get total coverage summary
@@ -392,6 +400,34 @@ pub const ReportGenerator = struct {
         return buffer.toOwnedSlice();
     }
 
+    fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                else => {
+                    if (c < 0x20) try writer.print("\\u{x:0>4}", .{c}) else try writer.writeByte(c);
+                },
+            }
+        }
+    }
+
+    fn writeHtmlEscaped(writer: anytype, s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '&' => try writer.writeAll("&amp;"),
+                '<' => try writer.writeAll("&lt;"),
+                '>' => try writer.writeAll("&gt;"),
+                '"' => try writer.writeAll("&quot;"),
+                '\'' => try writer.writeAll("&#39;"),
+                else => try writer.writeByte(c),
+            }
+        }
+    }
+
     /// Generate JSON report
     fn generateJson(self: *ReportGenerator) ![]u8 {
         var buffer = std.ArrayList(u8).init(self.allocator);
@@ -418,9 +454,11 @@ pub const ReportGenerator = struct {
             first = false;
 
             const file = entry.value_ptr;
+            try writer.writeAll("{\"path\":\"");
+            try writeJsonEscaped(writer, file.path);
             try std.fmt.format(writer,
-                \\{{"path":"{s}","lines":{d:.2},"branches":{d:.2},"functions":{d:.2}}}
-            , .{ file.path, file.lineCoveragePercent(), file.branchCoveragePercent(), file.functionCoveragePercent() });
+                \\","lines":{d:.2},"branches":{d:.2},"functions":{d:.2}}}
+            , .{ file.lineCoveragePercent(), file.branchCoveragePercent(), file.functionCoveragePercent() });
         }
 
         try writer.writeAll("]}");
@@ -493,10 +531,11 @@ pub const ReportGenerator = struct {
         var iter = self.collector.files.iterator();
         while (iter.next()) |entry| {
             const file = entry.value_ptr;
+            try writer.writeAll("<tr><td>");
+            try writeHtmlEscaped(writer, file.path);
             try std.fmt.format(writer,
-                \\<tr><td>{s}</td><td class="{s}">{d:.1}%</td><td class="{s}">{d:.1}%</td><td class="{s}">{d:.1}%</td></tr>
+                \\</td><td class="{s}">{d:.1}%</td><td class="{s}">{d:.1}%</td><td class="{s}">{d:.1}%</td></tr>
             , .{
-                file.path,
                 coverageClass(file.lineCoveragePercent()),
                 file.lineCoveragePercent(),
                 coverageClass(file.branchCoveragePercent()),
