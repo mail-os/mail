@@ -135,6 +135,7 @@ fn matchingAnchors(a: Allocator, graph: *Graph, snapshot: Snapshot, node: usize,
     return refs.toOwnedSlice(a);
 }
 
+/// The graph frees its names on deinit, and callers store these keys after it.
 fn naturalWire(a: Allocator, graph: *Graph, root: usize) ![]const []const u8 {
     var wire: std.ArrayList([]const u8) = .empty;
     for (graph.names.items, 0..) |name, index| {
@@ -505,4 +506,23 @@ pub fn setMember(db: *Database, user: []const u8, reference: []const u8, collect
         _ = try bump.step();
     }
     try tx.commit();
+}
+
+test "conversation keys outlive the graph that collected them" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try Database.init(t.allocator, ":memory:");
+    defer db.deinit();
+
+    const keys = [_][]const u8{ "<reply@example.test>", "<root@example.test>" };
+    const links = [_][]const []const u8{&.{ "<follow@example.test>", "<reply@example.test>" }};
+    const current = try context(a, &db, "owner@example.test", "reference", &keys, &links);
+    try t.expectEqual(@as(usize, 3), current.natural_wire.len);
+    for ([_][]const u8{ "<follow@example.test>", "<reply@example.test>", "<root@example.test>" }) |expected| {
+        for (current.natural_wire) |key| {
+            if (std.mem.eql(u8, key, expected)) break;
+        } else return error.MissingConversationKey;
+    }
 }
