@@ -1,6 +1,41 @@
 const std = @import("std");
 const time_compat = @import("../core/time_compat.zig");
 
+fn isSafeAutoconfigDomain(domain: []const u8) bool {
+    if (domain.len == 0 or domain.len > 253) return false;
+    if (domain[0] == '.' or domain[domain.len - 1] == '.') return false;
+    var prev_dot = false;
+    for (domain) |c| {
+        if (c == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+            continue;
+        }
+        prev_dot = false;
+        if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    }
+    return true;
+}
+
+fn isSafeAutoconfigEmail(email: []const u8) bool {
+    if (email.len == 0 or email.len > 254) return false;
+    const at = std.mem.indexOfScalar(u8, email, '@') orelse return false;
+    if (at == 0 or at + 1 >= email.len) return false;
+    // Reject multiple '@' or invalid domain component.
+    if (std.mem.indexOfScalarPos(u8, email, at + 1, '@') != null) return false;
+    if (!isSafeAutoconfigDomain(email[at + 1 ..])) return false;
+    const local = email[0..at];
+    if (std.mem.indexOf(u8, local, "..") != null) return false;
+    for (local) |c| {
+        if (c <= 0x20 or c >= 0x7f) return false;
+        switch (c) {
+            '/', '\\', '<', '>', '"', '\'', '?', '#', '&', '%' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
 // =============================================================================
 // Email Autoconfiguration Server
 // =============================================================================
@@ -252,8 +287,9 @@ pub const AutoconfigServer = struct {
                 std.mem.eql(u8, path, "/mail/config-v1.1.xml"))
             {
                 const raw_domain = extractQueryParam(query, "domain") orelse self.config.domain;
-                const domain = try urlDecodeAlloc(self.allocator, raw_domain);
-                defer self.allocator.free(domain);
+                const decoded_domain = try urlDecodeAlloc(self.allocator, raw_domain);
+                defer self.allocator.free(decoded_domain);
+                const domain = if (isSafeAutoconfigDomain(decoded_domain)) decoded_domain else self.config.domain;
                 return self.handleThunderbirdRequest(domain);
             }
 
@@ -264,6 +300,14 @@ pub const AutoconfigServer = struct {
                 const raw_email = extractQueryParam(query, "email") orelse "";
                 const email = try urlDecodeAlloc(self.allocator, raw_email);
                 defer self.allocator.free(email);
+                if (email.len > 0 and !isSafeAutoconfigEmail(email)) {
+                    return HttpResponse{
+                        .status_code = 400,
+                        .content_type = "text/plain",
+                        .body = try self.allocator.dupe(u8, "Invalid email parameter"),
+                        .allocator = self.allocator,
+                    };
+                }
                 return self.handleAppleRequest(email);
             }
         }
@@ -274,6 +318,14 @@ pub const AutoconfigServer = struct {
                 const raw_email = extractQueryParam(query, "email") orelse "";
                 const email = try urlDecodeAlloc(self.allocator, raw_email);
                 defer self.allocator.free(email);
+                if (email.len > 0 and !isSafeAutoconfigEmail(email)) {
+                    return HttpResponse{
+                        .status_code = 400,
+                        .content_type = "text/plain",
+                        .body = try self.allocator.dupe(u8, "Invalid email parameter"),
+                        .allocator = self.allocator,
+                    };
+                }
                 return self.handleOutlookRequest(email, body);
             }
         }

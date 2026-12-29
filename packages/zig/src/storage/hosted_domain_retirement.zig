@@ -89,6 +89,7 @@ pub fn retire(allocator: std.mem.Allocator, db: *Database, id: []const u8, domai
     const has_queue = try tableExists(tx, "message_queue");
     const has_outbox = try tableExists(tx, "webmail_records");
     const has_recovery = try tableExists(tx, "password_reset_tokens");
+    const has_mailbox_reset = try tableExists(tx, "mailbox_reset_tokens");
 
     var matched: std.ArrayList(struct { mailbox: []const u8, user: i64 }) = .empty;
     defer matched.deinit(allocator);
@@ -115,6 +116,7 @@ pub fn retire(allocator: std.mem.Allocator, db: *Database, id: []const u8, domai
         try execute(tx, "UPDATE users SET enabled=0,updated_at=?1 WHERE id=?2", .{ now, item.user });
         try execute(tx, "DELETE FROM webmail_sessions WHERE username=?1", .{item.mailbox});
         if (has_recovery) try execute(tx, "DELETE FROM password_reset_tokens WHERE username=?1", .{item.mailbox});
+        if (has_mailbox_reset) try execute(tx, "DELETE FROM mailbox_reset_tokens WHERE username=?1", .{item.mailbox});
     }
 
     try execute(tx,

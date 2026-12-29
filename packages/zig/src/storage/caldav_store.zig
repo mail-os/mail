@@ -669,14 +669,14 @@ pub const CalDavStore = struct {
         if (v) |n| try stmt.bindInt(idx, n) else try stmt.bindNull(idx);
     }
 
-    fn dupCol(self: *Self, stmt: *database.Statement, idx: c_int) []const u8 {
-        const s = stmt.columnText(idx) catch return "";
-        return self.allocator.dupe(u8, s) catch "";
+    fn dupCol(self: *Self, stmt: *database.Statement, idx: c_int) ![]const u8 {
+        const s = try stmt.columnText(idx);
+        return self.allocator.dupe(u8, s);
     }
 
-    fn dupColOpt(self: *Self, stmt: *database.Statement, idx: c_int) ?[]const u8 {
+    fn dupColOpt(self: *Self, stmt: *database.Statement, idx: c_int) !?[]const u8 {
         if (stmt.columnIsNull(idx)) return null;
-        return self.dupCol(stmt, idx);
+        return try self.dupCol(stmt, idx);
     }
 
     fn dbExecId(self: *Self, comptime sql_fmt: []const u8, id: u64) void {
@@ -774,28 +774,46 @@ pub const CalDavStore = struct {
 
     fn persistContactRelations(self: *Self, contact_id: u64) void {
         const conn = if (self.conn) |*c| c else return;
-        self.dbExecId("DELETE FROM dav_emails WHERE contact_id = {d}", contact_id);
-        self.dbExecId("DELETE FROM dav_phones WHERE contact_id = {d}", contact_id);
+        conn.exec("BEGIN IMMEDIATE") catch return;
+        var committed = false;
+        defer if (!committed) {
+            conn.exec("ROLLBACK") catch {};
+        };
+
+        {
+            var del_e = conn.prepare("DELETE FROM dav_emails WHERE contact_id = ?") catch return;
+            defer del_e.finalize();
+            del_e.bindInt(1, @intCast(contact_id)) catch return;
+            _ = del_e.step() catch return;
+        }
+        {
+            var del_p = conn.prepare("DELETE FROM dav_phones WHERE contact_id = ?") catch return;
+            defer del_p.finalize();
+            del_p.bindInt(1, @intCast(contact_id)) catch return;
+            _ = del_p.step() catch return;
+        }
         for (self.emails.items) |e| {
             if (e.contact_id != contact_id) continue;
-            var stmt = conn.prepare("INSERT INTO dav_emails (contact_id,email,email_type,is_primary) VALUES (?,?,?,?)") catch continue;
+            var stmt = conn.prepare("INSERT INTO dav_emails (contact_id,email,email_type,is_primary) VALUES (?,?,?,?)") catch return;
             defer stmt.finalize();
-            stmt.bindInt(1, @intCast(contact_id)) catch continue;
-            stmt.bindText(2, e.email) catch continue;
-            stmt.bindInt(3, @backingInt(e.email_type)) catch continue;
-            stmt.bindInt(4, if (e.is_primary) 1 else 0) catch continue;
-            _ = stmt.step() catch continue;
+            stmt.bindInt(1, @intCast(contact_id)) catch return;
+            stmt.bindText(2, e.email) catch return;
+            stmt.bindInt(3, @backingInt(e.email_type)) catch return;
+            stmt.bindInt(4, if (e.is_primary) 1 else 0) catch return;
+            _ = stmt.step() catch return;
         }
         for (self.phones.items) |p| {
             if (p.contact_id != contact_id) continue;
-            var stmt = conn.prepare("INSERT INTO dav_phones (contact_id,number,phone_type,is_primary) VALUES (?,?,?,?)") catch continue;
+            var stmt = conn.prepare("INSERT INTO dav_phones (contact_id,number,phone_type,is_primary) VALUES (?,?,?,?)") catch return;
             defer stmt.finalize();
-            stmt.bindInt(1, @intCast(contact_id)) catch continue;
-            stmt.bindText(2, p.number) catch continue;
-            stmt.bindInt(3, @backingInt(p.phone_type)) catch continue;
-            stmt.bindInt(4, if (p.is_primary) 1 else 0) catch continue;
-            _ = stmt.step() catch continue;
+            stmt.bindInt(1, @intCast(contact_id)) catch return;
+            stmt.bindText(2, p.number) catch return;
+            stmt.bindInt(3, @backingInt(p.phone_type)) catch return;
+            stmt.bindInt(4, if (p.is_primary) 1 else 0) catch return;
+            _ = stmt.step() catch return;
         }
+        conn.exec("COMMIT") catch return;
+        committed = true;
     }
 
     fn bumpIds(self: *Self, id: u64, sync_token: u64, which: enum { calendar, event, addressbook, contact }) void {
@@ -866,7 +884,7 @@ pub const CalDavStore = struct {
         {
             var stmt = try conn.prepare("SELECT id,user_id,name,description,color,timezone,created_at,modified_at,sync_token,ctag,share_id,display_name FROM dav_calendars");
             defer stmt.finalize();
-            while (stmt.step() catch false) {
+            while (try stmt.step()) {
                 const id: u64 = @intCast(stmt.columnInt(0));
                 const share_id = if (stmt.columnIsNull(10)) null else blk: {
                     const value = try stmt.columnText(10);
@@ -879,16 +897,16 @@ pub const CalDavStore = struct {
                 try self.calendars.put(id, .{
                     .id = id,
                     .user_id = @intCast(stmt.columnInt(1)),
-                    .name = self.dupCol(&stmt, 2),
-                    .description = self.dupColOpt(&stmt, 3),
-                    .color = self.dupColOpt(&stmt, 4),
-                    .timezone = self.dupCol(&stmt, 5),
+                    .name = try self.dupCol(&stmt, 2),
+                    .description = try self.dupColOpt(&stmt, 3),
+                    .color = try self.dupColOpt(&stmt, 4),
+                    .timezone = try self.dupCol(&stmt, 5),
                     .created_at = stmt.columnInt(6),
                     .modified_at = stmt.columnInt(7),
                     .sync_token = @intCast(stmt.columnInt(8)),
-                    .ctag = self.dupCol(&stmt, 9),
+                    .ctag = try self.dupCol(&stmt, 9),
                     .share_id = share_id,
-                    .display_name = self.dupColOpt(&stmt, 11),
+                    .display_name = try self.dupColOpt(&stmt, 11),
                 });
                 self.bumpIds(id, @intCast(stmt.columnInt(8)), .calendar);
             }
@@ -896,20 +914,20 @@ pub const CalDavStore = struct {
         {
             var stmt = try conn.prepare("SELECT id,calendar_id,uid,summary,description,location,dtstart,dtend,all_day,rrule,organizer,status,created_at,modified_at,etag,ics_data,source_message_ref,invitation_key,invitation_revisions,invitation_projections FROM dav_events");
             defer stmt.finalize();
-            while (stmt.step() catch false) {
+            while (try stmt.step()) {
                 const id: u64 = @intCast(stmt.columnInt(0));
-                const rule = self.dupColOpt(&stmt, 9);
-                const source = self.dupCol(&stmt, 15);
+                const rule = try self.dupColOpt(&stmt, 9);
+                const source = try self.dupCol(&stmt, 15);
                 const message = if (stmt.columnIsNull(16)) "" else try stmt.columnText(16);
                 const key = if (stmt.columnIsNull(17)) "" else try stmt.columnText(17);
                 const invitation_key = if (key.len == 64) key[0..64].* else null;
                 try self.events.put(id, .{
                     .id = id,
                     .calendar_id = @intCast(stmt.columnInt(1)),
-                    .uid = self.dupCol(&stmt, 2),
-                    .summary = self.dupCol(&stmt, 3),
-                    .description = self.dupColOpt(&stmt, 4),
-                    .location = self.dupColOpt(&stmt, 5),
+                    .uid = try self.dupCol(&stmt, 2),
+                    .summary = try self.dupCol(&stmt, 3),
+                    .description = try self.dupColOpt(&stmt, 4),
+                    .location = try self.dupColOpt(&stmt, 5),
                     .dtstart = stmt.columnInt(6),
                     .dtend = if (stmt.columnIsNull(7)) null else stmt.columnInt(7),
                     .all_day = stmt.columnInt(8) != 0,
@@ -917,7 +935,7 @@ pub const CalDavStore = struct {
                     .recurring = rule != null or icalendar.hasRecurrence(source),
                     .shareable = publicCalendarResource(self.allocator, source),
                     .reminder_coverage = try reminder.coverage(self.allocator, source),
-                    .organizer = self.dupColOpt(&stmt, 10),
+                    .organizer = try self.dupColOpt(&stmt, 10),
                     .status = switch (stmt.columnInt(11)) {
                         0 => .tentative,
                         2 => .cancelled,
@@ -925,12 +943,12 @@ pub const CalDavStore = struct {
                     },
                     .created_at = stmt.columnInt(12),
                     .modified_at = stmt.columnInt(13),
-                    .etag = self.dupCol(&stmt, 14),
+                    .etag = try self.dupCol(&stmt, 14),
                     .ics_data = source,
                     .source_message = if (message.len == @sizeOf(MessageReference)) message[0..@sizeOf(MessageReference)].* else null,
                     .invitation_key = invitation_key,
-                    .invitation_revisions = self.dupColOpt(&stmt, 18),
-                    .invitation_projections = self.dupColOpt(&stmt, 19),
+                    .invitation_revisions = try self.dupColOpt(&stmt, 18),
+                    .invitation_projections = try self.dupColOpt(&stmt, 19),
                 });
                 self.bumpIds(id, 0, .event);
             }
@@ -938,18 +956,18 @@ pub const CalDavStore = struct {
         {
             var stmt = try conn.prepare("SELECT id,user_id,name,description,created_at,modified_at,sync_token,ctag,display_name FROM dav_addressbooks");
             defer stmt.finalize();
-            while (stmt.step() catch false) {
+            while (try stmt.step()) {
                 const id: u64 = @intCast(stmt.columnInt(0));
                 try self.addressbooks.put(id, .{
                     .id = id,
                     .user_id = @intCast(stmt.columnInt(1)),
-                    .name = self.dupCol(&stmt, 2),
-                    .description = self.dupColOpt(&stmt, 3),
+                    .name = try self.dupCol(&stmt, 2),
+                    .description = try self.dupColOpt(&stmt, 3),
                     .created_at = stmt.columnInt(4),
                     .modified_at = stmt.columnInt(5),
                     .sync_token = @intCast(stmt.columnInt(6)),
-                    .ctag = self.dupCol(&stmt, 7),
-                    .display_name = self.dupColOpt(&stmt, 8),
+                    .ctag = try self.dupCol(&stmt, 7),
+                    .display_name = try self.dupColOpt(&stmt, 8),
                 });
                 self.bumpIds(id, @intCast(stmt.columnInt(6)), .addressbook);
             }
@@ -957,25 +975,25 @@ pub const CalDavStore = struct {
         {
             var stmt = try conn.prepare("SELECT id,addressbook_id,uid,full_name,given_name,family_name,nickname,organization,title,birthday,note,photo_url,created_at,modified_at,etag,vcf_data FROM dav_contacts");
             defer stmt.finalize();
-            while (stmt.step() catch false) {
+            while (try stmt.step()) {
                 const id: u64 = @intCast(stmt.columnInt(0));
                 try self.contacts.put(id, .{
                     .id = id,
                     .addressbook_id = @intCast(stmt.columnInt(1)),
-                    .uid = self.dupCol(&stmt, 2),
-                    .full_name = self.dupCol(&stmt, 3),
-                    .given_name = self.dupColOpt(&stmt, 4),
-                    .family_name = self.dupColOpt(&stmt, 5),
-                    .nickname = self.dupColOpt(&stmt, 6),
-                    .organization = self.dupColOpt(&stmt, 7),
-                    .title = self.dupColOpt(&stmt, 8),
+                    .uid = try self.dupCol(&stmt, 2),
+                    .full_name = try self.dupCol(&stmt, 3),
+                    .given_name = try self.dupColOpt(&stmt, 4),
+                    .family_name = try self.dupColOpt(&stmt, 5),
+                    .nickname = try self.dupColOpt(&stmt, 6),
+                    .organization = try self.dupColOpt(&stmt, 7),
+                    .title = try self.dupColOpt(&stmt, 8),
                     .birthday = if (stmt.columnIsNull(9)) null else stmt.columnInt(9),
-                    .note = self.dupColOpt(&stmt, 10),
-                    .photo_url = self.dupColOpt(&stmt, 11),
+                    .note = try self.dupColOpt(&stmt, 10),
+                    .photo_url = try self.dupColOpt(&stmt, 11),
                     .created_at = stmt.columnInt(12),
                     .modified_at = stmt.columnInt(13),
-                    .etag = self.dupCol(&stmt, 14),
-                    .vcf_data = self.dupCol(&stmt, 15),
+                    .etag = try self.dupCol(&stmt, 14),
+                    .vcf_data = try self.dupCol(&stmt, 15),
                 });
                 self.bumpIds(id, 0, .contact);
             }
@@ -983,10 +1001,10 @@ pub const CalDavStore = struct {
         {
             var stmt = try conn.prepare("SELECT contact_id,email,email_type,is_primary FROM dav_emails");
             defer stmt.finalize();
-            while (stmt.step() catch false) {
+            while (try stmt.step()) {
                 try self.emails.append(self.allocator, .{
                     .contact_id = @intCast(stmt.columnInt(0)),
-                    .email = self.dupCol(&stmt, 1),
+                    .email = try self.dupCol(&stmt, 1),
                     .email_type = switch (stmt.columnInt(2)) {
                         0 => .home,
                         1 => .work,
@@ -999,10 +1017,10 @@ pub const CalDavStore = struct {
         {
             var stmt = try conn.prepare("SELECT contact_id,number,phone_type,is_primary FROM dav_phones");
             defer stmt.finalize();
-            while (stmt.step() catch false) {
+            while (try stmt.step()) {
                 try self.phones.append(self.allocator, .{
                     .contact_id = @intCast(stmt.columnInt(0)),
-                    .number = self.dupCol(&stmt, 1),
+                    .number = try self.dupCol(&stmt, 1),
                     .phone_type = switch (stmt.columnInt(2)) {
                         0 => .home,
                         1 => .work,

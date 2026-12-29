@@ -142,6 +142,7 @@ pub const MigrationManager = struct {
 
     /// Rollback last migration
     pub fn migrateDown(self: *MigrationManager) !void {
+        try self.initMigrationsTable();
         const current_version = try self.getCurrentVersion();
 
         if (current_version == 0) {
@@ -184,6 +185,7 @@ pub const MigrationManager = struct {
 
     /// Rollback to specific version
     pub fn migrateTo(self: *MigrationManager, target_version: u32) !void {
+        try self.initMigrationsTable();
         const current_version = try self.getCurrentVersion();
 
         if (target_version == current_version) {
@@ -233,40 +235,35 @@ pub const MigrationManager = struct {
 
     /// Get migration history
     pub fn getHistory(self: *MigrationManager, allocator: std.mem.Allocator) ![]MigrationRecord {
+        try self.initMigrationsTable();
         const query =
             \\SELECT version, name, applied_at
             \\FROM schema_migrations
             \\ORDER BY version ASC
         ;
 
-        var stmt = try self.db.prepare(query);
+        var tx = try self.db.beginTransaction(.read);
+        defer tx.deinit();
+        var stmt = try tx.prepare(query);
         defer stmt.finalize();
 
-        // Count records first
-        var count: usize = 0;
-        while (try stmt.step()) {
-            count += 1;
+        var records: std.ArrayList(MigrationRecord) = .empty;
+        errdefer {
+            for (records.items) |r| allocator.free(r.name);
+            records.deinit(allocator);
         }
 
-        // Reset statement
-        try stmt.reset();
-
-        // Allocate array
-        const records = try allocator.alloc(MigrationRecord, count);
-        errdefer allocator.free(records);
-
-        // Fill array
-        var index: usize = 0;
         while (try stmt.step()) {
-            records[index] = .{
+            const name_copy = try allocator.dupe(u8, stmt.columnText(1));
+            errdefer allocator.free(name_copy);
+            try records.append(allocator, .{
                 .version = @intCast(stmt.columnInt64(0)),
-                .name = try allocator.dupe(u8, stmt.columnText(1)),
+                .name = name_copy,
                 .applied_at = stmt.columnInt64(2),
-            };
-            index += 1;
+            });
         }
 
-        return records;
+        return records.toOwnedSlice(allocator);
     }
 
     /// Validate migration order

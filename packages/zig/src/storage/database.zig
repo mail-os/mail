@@ -4834,7 +4834,10 @@ pub const Database = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (!enabled) try self.deleteUserSessionsLocked(username);
+        if (!enabled) {
+            try self.deleteUserSessionsLocked(username);
+            try self.deleteUserResetTokensLocked(username);
+        }
 
         const sql =
             \\UPDATE users
