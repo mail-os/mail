@@ -1457,7 +1457,9 @@ pub fn moveMessageLocked(allocator: std.mem.Allocator, db: *database.Database, u
 
 pub fn moveReviewMessageLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, src_folder: []const u8, uid: i64, dst_folder: []const u8) !i64 {
     const valid_src = std.mem.eql(u8, src_folder, "Screening") or std.mem.eql(u8, src_folder, "Declined");
-    const valid_dst = std.mem.eql(u8, dst_folder, "INBOX") or std.mem.eql(u8, dst_folder, "Declined") or std.mem.eql(u8, dst_folder, "Trash");
+    // Resetting a sender's rule returns their declined mail to Screening.
+    const valid_dst = std.mem.eql(u8, dst_folder, "INBOX") or std.mem.eql(u8, dst_folder, "Screening") or
+        std.mem.eql(u8, dst_folder, "Declined") or std.mem.eql(u8, dst_folder, "Trash");
     if (!valid_src or !valid_dst) return MaildirError.InvalidFolderName;
     if (std.mem.eql(u8, src_folder, dst_folder)) return uid;
     _ = db.getOrCreateMailbox(user, src_folder) catch {};
