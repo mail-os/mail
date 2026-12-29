@@ -55,6 +55,8 @@ async function openNavigation(page) {
 async function openFolder(page, name, sample, id) {
   await measure(id, async () => {
     await openNavigation(page)
+    const views = folders(page).locator('details', { hasText: 'More views' })
+    if (['Follow-up', 'Saved'].includes(name) && !await views.evaluate(item => item.open)) await act(views.locator('summary'))
     await act(button(folders(page), new RegExp(`^${name}(?:\\s|$)`)))
     await heading(page, name).waitFor()
     await button(page, new RegExp(sample)).waitFor()
