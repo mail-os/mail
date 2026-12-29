@@ -140,15 +140,26 @@ def run(binary, root):
         use(token, "drafts", draft_body, 404)
         fixture.provision("assistant-owner")
         ours = fixture.login(owner)
+        # Disabling an account ends its grants for good, so the owner approves access again.
+        use(token, "read", {"reference": selected}, 404)
+        use(draft_only["token"], "drafts", draft_body, 404)
+        assert call(ours, GRANTS)["grants"] == []
+        assert sql("SELECT DISTINCT payload FROM mail_assistant_grants") == [("{}",)]
+        retired, kept = token, ack
+        _, issued = make(ours, options)
+        token, grant = issued["token"], issued["grant"]
         assert use(token, "read", {"reference": selected}) == item
+        draft_body = {**draft_body, "request_id": token_hex(16)}
+        ack = use(token, "drafts", draft_body)
+        assert ack["draftId"] != kept["draftId"]
         grants = call(ours, GRANTS)
-        assert len(grants["grants"]) == 2 and draft_only["grant"]["id"] in {row["id"] for row in grants["grants"]}
+        assert [row["id"] for row in grants["grants"]] == [grant["id"]]
         assert next(row for row in grants["grants"] if row["id"] == grant["id"])["subjects"] == ["Selected only"]
         assert call(theirs, GRANTS) == {"grants": [], "audit": []}
         assert all(set(row) == {"integration", "actor", "action", "outcome", "occurred_at"} for row in grants["audit"])
         assert {("owner", "create", "ok"), ("integration", "read", "ok"), ("integration", "draft", "ok"),
                 ("integration", "draft", "denied")} <= {(row["actor"], row["action"], row["outcome"]) for row in grants["audit"]}
-        assert all(value not in json.dumps(grants) for value in (token, "Visible note", "Suggested reply", fixture.password))
+        assert all(value not in json.dumps(grants) for value in (token, retired, "Visible note", "Suggested reply", fixture.password))
         call(theirs, f"{GRANTS}/{grant['id']}", method="DELETE", status=404)
         call({**ours, "Origin": "https://other.example.test"}, f"{GRANTS}/{grant['id']}", method="DELETE", status=403)
 
@@ -171,7 +182,8 @@ def run(binary, root):
             time.sleep(0.2)
         else:
             raise AssertionError("The recipient did not receive the owner's reviewed draft")
-        assert call(ours, "messages?folder=Drafts")["total"] == 0
+        remaining, = call(ours, "messages?folder=Drafts&conversations=false")["items"]
+        assert remaining["uid"] == kept["uid"], "Only the draft from the ended grant remains"
         events = call(ours, GRANTS)["audit"]
         assert any(row["actor"] == "owner" and row["action"] == "revoke" and row["outcome"] == "ok" for row in events)
 
