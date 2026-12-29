@@ -255,7 +255,8 @@ def verify_subject_reindex(index, fixture, directory):
 
 
 def wait_for(condition, message):
-    deadline = time.monotonic() + 15
+    # The worker retries a failed index write after 15 seconds.
+    deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
         if condition():
             return
