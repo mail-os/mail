@@ -1,5 +1,6 @@
 const std = @import("std");
 const mutex_compat = @import("../core/mutex_compat.zig");
+const time_compat = @import("../core/time_compat.zig");
 const posix = std.posix;
 
 /// StatsD client for metrics reporting
@@ -20,11 +21,14 @@ pub const StatsDClient = struct {
         port: u16,
         prefix: ?[]const u8,
     ) !StatsDClient {
+        const host_copy = try allocator.dupe(u8, host);
+        errdefer allocator.free(host_copy);
+        const prefix_copy = if (prefix) |p| try allocator.dupe(u8, p) else null;
         return .{
             .allocator = allocator,
-            .host = try allocator.dupe(u8, host),
+            .host = host_copy,
             .port = port,
-            .prefix = if (prefix) |p| try allocator.dupe(u8, p) else null,
+            .prefix = prefix_copy,
             .socket_fd = null,
             .enabled = true,
             .mutex = .{},
@@ -130,9 +134,9 @@ pub const StatsDClient = struct {
 
     /// Time a function execution
     pub fn timed(self: *StatsDClient, name: []const u8, comptime func: anytype) !@TypeOf(func()).ReturnType {
-        const start = std.time.milliTimestamp();
+        const start = time_compat.milliTimestamp();
         const result = try func();
-        const duration = std.time.milliTimestamp() - start;
+        const duration = time_compat.milliTimestamp() - start;
 
         try self.timing(name, duration, null);
 
@@ -168,27 +172,45 @@ pub const StatsDClient = struct {
         }
     }
 
+    fn sendUdpPayload(self: *StatsDClient, payload: []const u8) !void {
+        const addr = std.Io.net.IpAddress.parse(self.host, self.port) catch return error.InvalidAddress;
+        switch (addr) {
+            .ip4 => |ip4| {
+                const raw_fd = std.c.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+                if (raw_fd < 0) return error.SocketError;
+                defer _ = std.c.close(raw_fd);
+                var sa: posix.sockaddr.in = .{
+                    .family = posix.AF.INET,
+                    .port = std.mem.nativeToBig(u16, ip4.port),
+                    .addr = @bitCast(ip4.bytes),
+                    .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                };
+                const sent = std.c.sendto(raw_fd, payload.ptr, payload.len, 0, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+                if (sent < 0) return error.SendFailed;
+            },
+            .ip6 => |ip6| {
+                const raw_fd = std.c.socket(posix.AF.INET6, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+                if (raw_fd < 0) return error.SocketError;
+                defer _ = std.c.close(raw_fd);
+                var sa: posix.sockaddr.in6 = .{
+                    .family = posix.AF.INET6,
+                    .port = std.mem.nativeToBig(u16, ip6.port),
+                    .flowinfo = 0,
+                    .addr = ip6.bytes,
+                    .scope_id = 0,
+                };
+                const sent = std.c.sendto(raw_fd, payload.ptr, payload.len, 0, @ptrCast(&sa), @sizeOf(posix.sockaddr.in6));
+                if (sent < 0) return error.SendFailed;
+            },
+        }
+    }
+
     /// Send metric via UDP
     fn send(self: *StatsDClient, metric: []const u8) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Use UDP for StatsD (connectionless)
-        const address = try std.net.Address.parseIp(self.host, self.port);
-        const sock = try std.posix.socket(
-            address.any.family,
-            std.posix.SOCK.DGRAM,
-            std.posix.IPPROTO.UDP,
-        );
-        defer _ = std.c.close(sock);
-
-        _ = try std.posix.sendto(
-            sock,
-            metric,
-            0,
-            &address.any,
-            address.getOsSockLen(),
-        );
+        try self.sendUdpPayload(metric);
     }
 
     /// Batch send multiple metrics
@@ -198,31 +220,17 @@ pub const StatsDClient = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var batch = std.ArrayList(u8).init(self.allocator);
-        defer batch.deinit();
+        var batch: std.ArrayList(u8) = .empty;
+        defer batch.deinit(self.allocator);
 
         for (metrics, 0..) |metric, i| {
-            try batch.appendSlice(metric);
+            try batch.appendSlice(self.allocator, metric);
             if (i < metrics.len - 1) {
-                try batch.append('\n');
+                try batch.append(self.allocator, '\n');
             }
         }
 
-        const address = try std.net.Address.parseIp(self.host, self.port);
-        const sock = try std.posix.socket(
-            address.any.family,
-            std.posix.SOCK.DGRAM,
-            std.posix.IPPROTO.UDP,
-        );
-        defer _ = std.c.close(sock);
-
-        _ = try std.posix.sendto(
-            sock,
-            batch.items,
-            0,
-            &address.any,
-            address.getOsSockLen(),
-        );
+        try self.sendUdpPayload(batch.items);
     }
 
     /// Enable/disable metrics collection

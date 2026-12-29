@@ -141,6 +141,7 @@ pub const SmtpMetrics = struct {
 
         if (statsd_host) |host| {
             const c = try allocator.create(statsd.StatsDClient);
+            errdefer allocator.destroy(c);
             c.* = try statsd.StatsDClient.init(allocator, host, statsd_port, prefix);
             client = c;
         }
@@ -163,6 +164,14 @@ pub const SmtpMetrics = struct {
         }
     }
 
+    fn sanitizeMetricSegment(buf: []u8, raw: []const u8) []const u8 {
+        const len = @min(raw.len, buf.len);
+        for (raw[0..len], 0..) |ch, i| {
+            buf[i] = if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-') ch else '_';
+        }
+        return buf[0..len];
+    }
+
     // ===== Message Metrics =====
 
     /// Record a message received
@@ -176,9 +185,11 @@ pub const SmtpMetrics = struct {
         if (self.client) |c| {
             c.increment("messages.received") catch {};
             c.counter("bytes.received", @intCast(size_bytes), null) catch {};
-            // Per-domain metric
+            // Per-domain metric (sanitized against StatsD delimiter/newline injection)
+            var dom_buf: [96]u8 = undefined;
+            const safe_domain = sanitizeMetricSegment(&dom_buf, domain);
             var metric_name_buf: [128]u8 = undefined;
-            const metric_name = std.fmt.bufPrint(&metric_name_buf, "messages.received.{s}", .{domain}) catch return;
+            const metric_name = std.fmt.bufPrint(&metric_name_buf, "messages.received.{s}", .{safe_domain}) catch return;
             c.increment(metric_name) catch {};
         }
     }
@@ -249,7 +260,10 @@ pub const SmtpMetrics = struct {
             var engine_metric_buf: [128]u8 = undefined;
             const engine_metric = std.fmt.bufPrint(&engine_metric_buf, "spam.detected.{s}", .{engine.toString()}) catch return;
             c.increment(engine_metric) catch {};
-            c.histogram("spam.score", @intFromFloat(score * 100), null) catch {};
+            if (std.math.isFinite(score)) {
+                const scaled = std.math.clamp(score * 100.0, -1_000_000.0, 1_000_000.0);
+                c.histogram("spam.score", @intFromFloat(scaled), null) catch {};
+            }
         }
     }
 
@@ -588,6 +602,8 @@ pub const DomainBounceTracker = struct {
         }
     };
 
+    const max_domains: usize = 10_000;
+
     allocator: std.mem.Allocator,
     domains: std.StringHashMap(DomainStats),
     mutex: mutex_compat.Mutex,
@@ -614,7 +630,7 @@ pub const DomainBounceTracker = struct {
 
         if (self.domains.getPtr(domain)) |stats| {
             stats.total_sent += 1;
-        } else {
+        } else if (self.domains.count() < max_domains) {
             const owned_domain = self.allocator.dupe(u8, domain) catch return;
             self.domains.put(owned_domain, DomainStats{ .total_sent = 1 }) catch {
                 self.allocator.free(owned_domain);
@@ -633,7 +649,7 @@ pub const DomainBounceTracker = struct {
                 .block => stats.blocks += 1,
                 else => {},
             }
-        } else {
+        } else if (self.domains.count() < max_domains) {
             var new_stats = DomainStats{};
             switch (bounce_type) {
                 .hard => new_stats.hard_bounces = 1,
@@ -662,16 +678,21 @@ pub const DomainBounceTracker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var reports = std.ArrayList(DomainBounceReport).init(self.allocator);
-        errdefer reports.deinit();
+        var reports: std.ArrayList(DomainBounceReport) = .empty;
+        errdefer {
+            for (reports.items) |r| self.allocator.free(r.domain);
+            reports.deinit(self.allocator);
+        }
 
         var iter = self.domains.iterator();
         while (iter.next()) |entry| {
             const stats = entry.value_ptr.*;
             const rate = stats.bounceRate();
             if (rate >= threshold) {
-                try reports.append(.{
-                    .domain = entry.key_ptr.*,
+                const domain_copy = try self.allocator.dupe(u8, entry.key_ptr.*);
+                errdefer self.allocator.free(domain_copy);
+                try reports.append(self.allocator, .{
+                    .domain = domain_copy,
                     .bounce_rate = rate,
                     .total_sent = stats.total_sent,
                     .hard_bounces = stats.hard_bounces,
@@ -680,7 +701,7 @@ pub const DomainBounceTracker = struct {
             }
         }
 
-        return reports.toOwnedSlice();
+        return reports.toOwnedSlice(self.allocator);
     }
 };
 
@@ -734,9 +755,10 @@ pub const QueueDepthHistogram = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.samples == 0) return 0;
+        if (self.samples == 0 or !std.math.isFinite(p)) return 0;
 
-        const target = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.samples)) * p / 100.0));
+        const clamped_p = std.math.clamp(p, 0.0, 100.0);
+        const target = @as(u64, @intFromFloat(@as(f64, @floatFromInt(self.samples)) * clamped_p / 100.0));
         var cumulative: u64 = 0;
 
         for (self.buckets, 0..) |count, i| {
@@ -877,10 +899,10 @@ pub const ExtendedMetrics = struct {
     queue_histogram: QueueDepthHistogram,
     size_distribution: MessageSizeDistribution,
 
-    // Per-protocol metrics
-    imap_connections: u64 = 0,
-    pop3_connections: u64 = 0,
-    websocket_connections: u64 = 0,
+    // Per-protocol metrics (atomic for lock-free concurrent updates)
+    imap_connections: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    pop3_connections: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    websocket_connections: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn init(allocator: std.mem.Allocator, statsd_host: ?[]const u8, statsd_port: u16, prefix: []const u8) !Self {
         return .{
@@ -926,9 +948,9 @@ pub const ExtendedMetrics = struct {
             .queue_p95 = self.queue_histogram.getPercentile(95),
             .queue_p99 = self.queue_histogram.getPercentile(99),
             .queue_avg = self.queue_histogram.average(),
-            .imap_connections = self.imap_connections,
-            .pop3_connections = self.pop3_connections,
-            .websocket_connections = self.websocket_connections,
+            .imap_connections = self.imap_connections.load(.monotonic),
+            .pop3_connections = self.pop3_connections.load(.monotonic),
+            .websocket_connections = self.websocket_connections.load(.monotonic),
         };
     }
 };
@@ -945,67 +967,72 @@ pub const ExtendedMetricsSnapshot = struct {
     websocket_connections: u64,
 };
 
-/// Histogram data for timing metrics
+/// Histogram data for timing metrics (fixed-size sliding ring buffers)
 pub const MetricHistograms = struct {
     delivery_times: [100]u64,
     delivery_count: usize,
+    delivery_index: usize,
     scan_times: [100]u64,
     scan_count: usize,
+    scan_index: usize,
     connection_durations: [100]u64,
     connection_count: usize,
+    connection_index: usize,
     queue_times: [100]u64,
     queue_count: usize,
+    queue_index: usize,
     spam_scores: [100]f64,
     spam_score_count: usize,
+    spam_score_index: usize,
 
     pub fn init() MetricHistograms {
         return .{
             .delivery_times = @splat(0),
             .delivery_count = 0,
+            .delivery_index = 0,
             .scan_times = @splat(0),
             .scan_count = 0,
+            .scan_index = 0,
             .connection_durations = @splat(0),
             .connection_count = 0,
+            .connection_index = 0,
             .queue_times = @splat(0),
             .queue_count = 0,
+            .queue_index = 0,
             .spam_scores = @splat(0),
             .spam_score_count = 0,
+            .spam_score_index = 0,
         };
     }
 
     pub fn addDeliveryTime(self: *MetricHistograms, time: u64) void {
-        if (self.delivery_count < 100) {
-            self.delivery_times[self.delivery_count] = time;
-            self.delivery_count += 1;
-        }
+        self.delivery_times[self.delivery_index % 100] = time;
+        self.delivery_index +%= 1;
+        if (self.delivery_count < 100) self.delivery_count += 1;
     }
 
     pub fn addScanTime(self: *MetricHistograms, time: u64) void {
-        if (self.scan_count < 100) {
-            self.scan_times[self.scan_count] = time;
-            self.scan_count += 1;
-        }
+        self.scan_times[self.scan_index % 100] = time;
+        self.scan_index +%= 1;
+        if (self.scan_count < 100) self.scan_count += 1;
     }
 
     pub fn addConnectionDuration(self: *MetricHistograms, duration: u64) void {
-        if (self.connection_count < 100) {
-            self.connection_durations[self.connection_count] = duration;
-            self.connection_count += 1;
-        }
+        self.connection_durations[self.connection_index % 100] = duration;
+        self.connection_index +%= 1;
+        if (self.connection_count < 100) self.connection_count += 1;
     }
 
     pub fn addQueueTime(self: *MetricHistograms, time: u64) void {
-        if (self.queue_count < 100) {
-            self.queue_times[self.queue_count] = time;
-            self.queue_count += 1;
-        }
+        self.queue_times[self.queue_index % 100] = time;
+        self.queue_index +%= 1;
+        if (self.queue_count < 100) self.queue_count += 1;
     }
 
     pub fn addSpamScore(self: *MetricHistograms, score: f64) void {
-        if (self.spam_score_count < 100) {
-            self.spam_scores[self.spam_score_count] = score;
-            self.spam_score_count += 1;
-        }
+        self.spam_scores[self.spam_score_index % 100] = score;
+        self.spam_score_index +%= 1;
+        if (self.spam_score_count < 100) self.spam_score_count += 1;
     }
 };
 

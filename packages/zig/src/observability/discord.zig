@@ -119,6 +119,7 @@ pub const DiscordHealthMonitor = struct {
     // =========================================================================
 
     fn checkConnections(self: *DiscordHealthMonitor, now: i64) void {
+        if (self.max_connections == 0) return;
         const active = self.active_connections.load(.monotonic);
         const ratio = @as(f64, @floatFromInt(active)) / @as(f64, @floatFromInt(self.max_connections));
 
@@ -237,11 +238,11 @@ pub const DiscordHealthMonitor = struct {
         // root partition and vice versa.
         const monitor_path: []const u8 = if (std.c.getenv("DISK_MONITOR_PATH")) |p| std.mem.sliceTo(p, 0) else "/";
         const result = runCommand(self.allocator, &.{
-            "df", "--output=pcent", monitor_path,
+            "df", "--output=pcent", "--", monitor_path,
         }) catch {
             // macOS doesn't support --output, try alternate
             const mac_result = runCommand(self.allocator, &.{
-                "df", "-h", monitor_path,
+                "df", "-h", "--", monitor_path,
             }) catch return;
             defer self.allocator.free(mac_result);
             // Parse macOS df output: "Capacity" column
@@ -347,7 +348,9 @@ pub const DiscordHealthMonitor = struct {
 
     fn sendShutdownAlert(self: *DiscordHealthMonitor) void {
         const uptime = time_compat.timestamp() - self.start_time;
-        self.sendEmbed(.{
+        // Post synchronously during shutdown so no detached thread outlives
+        // the allocator or process teardown.
+        self.sendEmbedSync(.{
             .title = "Server Shutting Down",
             .description = "Mail server is stopping gracefully.",
             .color = Color.orange,
@@ -399,6 +402,16 @@ pub const DiscordHealthMonitor = struct {
         self.postWebhook(json) catch |err| {
             logger.err("Failed to send Discord webhook: {}", .{err});
         };
+    }
+
+    fn sendEmbedSync(self: *DiscordHealthMonitor, embed: Embed) void {
+        const json = self.buildPayload(embed) catch |err| {
+            logger.err("Failed to build Discord payload: {}", .{err});
+            return;
+        };
+        defer self.allocator.free(json);
+
+        postWebhookSync(self.allocator, self.webhook_url, json);
     }
 
     fn buildPayload(self: *DiscordHealthMonitor, embed: Embed) ![]u8 {
@@ -463,6 +476,35 @@ pub const DiscordHealthMonitor = struct {
         return buf.toOwnedSlice(self.allocator);
     }
 
+    /// Validate that a webhook URL uses HTTPS with no control characters or whitespace.
+    fn isValidWebhookUrl(url: []const u8) bool {
+        if (url.len < 9 or url.len > 2048) return false;
+        if (!std.ascii.startsWithIgnoreCase(url, "https://")) return false;
+        for (url) |c| {
+            if (c <= 0x20 or c == 0x7f) return false;
+        }
+        return true;
+    }
+
+    fn postWebhookSync(allocator: std.mem.Allocator, webhook_url: []const u8, json: []const u8) void {
+        if (!isValidWebhookUrl(webhook_url)) {
+            logger.err("Refusing to post Discord webhook: URL must be a valid https:// URL", .{});
+            return;
+        }
+        const res = std.process.run(allocator, io_compat.getIo(), .{
+            .argv = &.{
+                "curl",         "-s",        "-m", "10",                             "-o",         "/dev/null",
+                "--proto",      "=https",    "-X", "POST",                           "-H",         "Content-Type: application/json",
+                "--data-raw",   json,        "--", webhook_url,
+            },
+        }) catch |err| {
+            logger.err("Failed to post Discord webhook: {}", .{err});
+            return;
+        };
+        allocator.free(res.stdout);
+        allocator.free(res.stderr);
+    }
+
     /// Detached webhook post: a slow or hung Discord endpoint must not
     /// stall the health-check loop. Uses argv-based std.process.run so there
     /// is no shell interpolation or temp-file race.
@@ -478,22 +520,13 @@ pub const DiscordHealthMonitor = struct {
                 allocator.free(job.json);
                 allocator.destroy(job);
             }
-            const res = std.process.run(allocator, io_compat.getIo(), .{
-                .argv = &.{
-                    "curl", "-s",            "-m", "10",                             "-o",         "/dev/null",
-                    "-X",   "POST",          "-H", "Content-Type: application/json", "--data-raw", job.json,
-                    "--",   job.webhook_url,
-                },
-            }) catch |err| {
-                logger.err("Failed to post Discord webhook: {}", .{err});
-                return;
-            };
-            allocator.free(res.stdout);
-            allocator.free(res.stderr);
+            postWebhookSync(allocator, job.webhook_url, job.json);
         }
     };
 
     fn postWebhook(self: *DiscordHealthMonitor, json: []const u8) !void {
+        if (!isValidWebhookUrl(self.webhook_url)) return error.InvalidWebhookUrl;
+
         const webhook_copy = try self.allocator.dupe(u8, self.webhook_url);
         errdefer self.allocator.free(webhook_copy);
         const json_copy = try self.allocator.dupe(u8, json);

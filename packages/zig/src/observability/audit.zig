@@ -1,5 +1,6 @@
 const std = @import("std");
 const mutex_compat = @import("../core/mutex_compat.zig");
+const time_compat = @import("../core/time_compat.zig");
 
 // Simplified database interface for audit trail
 // Production would import from storage/db.zig
@@ -60,6 +61,12 @@ const Database = struct {
         }
 
         pub fn columnOptionalInt64(self: *Statement, index: usize) ?i64 {
+            _ = self;
+            _ = index;
+            return null;
+        }
+
+        pub fn columnOptionalText(self: *Statement, index: usize) ?[]const u8 {
             _ = self;
             _ = index;
             return null;
@@ -164,7 +171,7 @@ pub const AuditEvent = struct {
 
     pub fn init(allocator: std.mem.Allocator, event_type: AuditEventType, action: []const u8) !AuditEvent {
         return AuditEvent{
-            .timestamp = std.time.milliTimestamp(),
+            .timestamp = time_compat.milliTimestamp(),
             .event_type = event_type,
             .severity = .info,
             .actor_id = null,
@@ -194,29 +201,41 @@ pub const AuditEvent = struct {
         if (self.hash) |hash| allocator.free(hash);
     }
 
-    /// Calculate cryptographic hash for tamper detection
-    pub fn calculateHash(self: *const AuditEvent, allocator: std.mem.Allocator, previous_hash: ?[]const u8) ![]const u8 {
-        var buffer: std.ArrayList(u8) = .empty;
-        defer buffer.deinit(allocator);
+    fn hashField(h: *std.crypto.hash.sha2.Sha256, slice: []const u8) void {
+        const len_bytes = std.mem.toBytes(std.mem.nativeToLittle(u64, slice.len));
+        h.update(&len_bytes);
+        h.update(slice);
+    }
 
-        const writer = buffer.writer(allocator);
+    fn hashOptField(h: *std.crypto.hash.sha2.Sha256, opt: ?[]const u8) void {
+        if (opt) |s| {
+            h.update(&[_]u8{1});
+            hashField(h, s);
+        } else {
+            h.update(&[_]u8{0});
+        }
+    }
+
+    /// Calculate cryptographic hash for tamper detection (length-prefixed fields)
+    pub fn calculateHash(self: *const AuditEvent, allocator: std.mem.Allocator, previous_hash: ?[]const u8) ![]const u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
 
         // Include previous hash for chaining
-        if (previous_hash) |prev| {
-            try writer.writeAll(prev);
-        }
+        hashOptField(&h, previous_hash);
 
-        // Hash all relevant fields
-        try writer.print("{d}", .{self.timestamp});
-        try writer.writeAll(self.event_type.toString());
-        try writer.writeAll(self.action);
-        if (self.actor_username) |username| try writer.writeAll(username);
-        if (self.resource_id) |rid| try writer.writeAll(rid);
-        try writer.print("{}", .{self.success});
+        // Hash all relevant fields with unambiguous length framing
+        const ts_bytes = std.mem.toBytes(std.mem.nativeToLittle(i64, self.timestamp));
+        h.update(&ts_bytes);
+        hashField(&h, self.event_type.toString());
+        hashField(&h, self.severity.toString());
+        hashField(&h, self.action);
+        hashOptField(&h, self.actor_username);
+        hashOptField(&h, self.resource_type);
+        hashOptField(&h, self.resource_id);
+        h.update(&[_]u8{if (self.success) 1 else 0});
 
-        // Calculate SHA-256 hash
         var hash_output: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(buffer.items, &hash_output, .{});
+        h.final(&hash_output);
 
         // Convert to hex string
         var hex_output: [64]u8 = undefined;
@@ -309,16 +328,15 @@ pub const AuditManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Calculate hash if enabled
-        if (self.enable_hashing) {
-            const hash = try event.calculateHash(self.allocator, self.last_hash);
-            event.hash = hash;
+        // Calculate hash if enabled, but do not advance last_hash until DB commit succeeds
+        var pending_hash: ?[]const u8 = null;
+        errdefer if (pending_hash) |h| self.allocator.free(h);
+        var pending_chain_copy: ?[]const u8 = null;
+        errdefer if (pending_chain_copy) |h| self.allocator.free(h);
 
-            // Update last hash for chaining
-            if (self.last_hash) |old_hash| {
-                self.allocator.free(old_hash);
-            }
-            self.last_hash = try self.allocator.dupe(u8, hash);
+        if (self.enable_hashing) {
+            pending_hash = try event.calculateHash(self.allocator, self.last_hash);
+            pending_chain_copy = try self.allocator.dupe(u8, pending_hash.?);
         }
 
         // Insert into database
@@ -347,61 +365,86 @@ pub const AuditManager = struct {
         try stmt.bindOptionalText(12, event.error_message);
         try stmt.bindOptionalText(13, event.session_id);
         try stmt.bindOptionalInt(14, event.tenant_id);
-        try stmt.bindOptionalText(15, event.hash);
+        try stmt.bindOptionalText(15, pending_hash);
 
         try stmt.execute();
 
         event.id = self.db.lastInsertRowId();
+        if (pending_hash) |h| {
+            if (event.hash) |old| self.allocator.free(old);
+            event.hash = h;
+            pending_hash = null;
+        }
+        if (pending_chain_copy) |c| {
+            if (self.last_hash) |old_hash| self.allocator.free(old_hash);
+            self.last_hash = c;
+            pending_chain_copy = null;
+        }
     }
 
-    /// Query audit events
+    /// Query audit events using strictly parameterized SQL
     pub fn queryEvents(self: *AuditManager, query: AuditQuery) !std.ArrayList(AuditEvent) {
         var events: std.ArrayList(AuditEvent) = .empty;
-        errdefer events.deinit(self.allocator);
+        errdefer {
+            for (events.items) |*ev| ev.deinit(self.allocator);
+            events.deinit(self.allocator);
+        }
 
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(self.allocator);
 
-        const writer = sql.writer(self.allocator);
+        try sql.appendSlice(self.allocator, "SELECT * FROM audit_log WHERE 1=1");
 
-        try writer.writeAll("SELECT * FROM audit_log WHERE 1=1");
+        if (query.start_time != null) try sql.appendSlice(self.allocator, " AND timestamp >= ?");
+        if (query.end_time != null) try sql.appendSlice(self.allocator, " AND timestamp <= ?");
+        if (query.actor_id != null) try sql.appendSlice(self.allocator, " AND actor_id = ?");
+        if (query.resource_type != null) try sql.appendSlice(self.allocator, " AND resource_type = ?");
+        if (query.resource_id != null) try sql.appendSlice(self.allocator, " AND resource_id = ?");
+        if (query.severity != null) try sql.appendSlice(self.allocator, " AND severity = ?");
+        if (query.success_only != null) try sql.appendSlice(self.allocator, " AND success = ?");
+        if (query.tenant_id != null) try sql.appendSlice(self.allocator, " AND tenant_id = ?");
 
-        if (query.start_time) |start| {
-            try writer.print(" AND timestamp >= {d}", .{start});
-        }
-
-        if (query.end_time) |end| {
-            try writer.print(" AND timestamp <= {d}", .{end});
-        }
-
-        if (query.actor_id) |actor| {
-            try writer.print(" AND actor_id = {d}", .{actor});
-        }
-
-        if (query.resource_type) |rt| {
-            try writer.print(" AND resource_type = '{s}'", .{rt});
-        }
-
-        if (query.resource_id) |rid| {
-            try writer.print(" AND resource_id = '{s}'", .{rid});
-        }
-
-        if (query.severity) |sev| {
-            try writer.print(" AND severity = '{s}'", .{sev.toString()});
-        }
-
-        if (query.success_only) |success| {
-            try writer.print(" AND success = {d}", .{if (success) @as(i64, 1) else @as(i64, 0)});
-        }
-
-        if (query.tenant_id) |tid| {
-            try writer.print(" AND tenant_id = {d}", .{tid});
-        }
-
-        try writer.print(" ORDER BY timestamp DESC LIMIT {d} OFFSET {d}", .{ query.limit, query.offset });
+        try sql.appendSlice(self.allocator, " ORDER BY timestamp DESC LIMIT ? OFFSET ?");
 
         var stmt = try self.db.prepare(sql.items);
         defer stmt.finalize();
+
+        var bind_idx: usize = 1;
+        if (query.start_time) |start| {
+            try stmt.bind(bind_idx, start);
+            bind_idx += 1;
+        }
+        if (query.end_time) |end| {
+            try stmt.bind(bind_idx, end);
+            bind_idx += 1;
+        }
+        if (query.actor_id) |actor| {
+            try stmt.bind(bind_idx, actor);
+            bind_idx += 1;
+        }
+        if (query.resource_type) |rt| {
+            try stmt.bind(bind_idx, rt);
+            bind_idx += 1;
+        }
+        if (query.resource_id) |rid| {
+            try stmt.bind(bind_idx, rid);
+            bind_idx += 1;
+        }
+        if (query.severity) |sev| {
+            try stmt.bind(bind_idx, sev.toString());
+            bind_idx += 1;
+        }
+        if (query.success_only) |success| {
+            try stmt.bind(bind_idx, if (success) @as(i64, 1) else @as(i64, 0));
+            bind_idx += 1;
+        }
+        if (query.tenant_id) |tid| {
+            try stmt.bind(bind_idx, tid);
+            bind_idx += 1;
+        }
+        try stmt.bind(bind_idx, @as(i64, @intCast(query.limit)));
+        bind_idx += 1;
+        try stmt.bind(bind_idx, @as(i64, @intCast(query.offset)));
 
         while (try stmt.step()) {
             const event = try self.parseEventFromStatement(&stmt);
@@ -413,43 +456,92 @@ pub const AuditManager = struct {
 
     /// Parse audit event from database statement
     fn parseEventFromStatement(self: *AuditManager, stmt: anytype) !AuditEvent {
-        _ = self;
-        // Simplified parsing - production would handle all fields
-        const event = AuditEvent{
+        const action_copy = try self.allocator.dupe(u8, stmt.columnOptionalText(9) orelse "");
+        errdefer self.allocator.free(action_copy);
+        const actor_username = if (stmt.columnOptionalText(5)) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (actor_username) |s| self.allocator.free(s);
+        const resource_type = if (stmt.columnOptionalText(7)) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (resource_type) |s| self.allocator.free(s);
+        const resource_id = if (stmt.columnOptionalText(8)) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (resource_id) |s| self.allocator.free(s);
+        const hash_copy = if (stmt.columnOptionalText(15)) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (hash_copy) |s| self.allocator.free(s);
+
+        return AuditEvent{
+            .id = stmt.columnInt64(0),
             .timestamp = stmt.columnInt64(1),
-            .event_type = .user_created, // Would parse from text
-            .severity = .info, // Would parse from text
+            .event_type = if (stmt.columnOptionalText(2)) |et| std.meta.stringToEnum(AuditEventType, et) orelse .user_created else .user_created,
+            .severity = if (stmt.columnOptionalText(3)) |sev| std.meta.stringToEnum(AuditSeverity, sev) orelse .info else .info,
             .actor_id = stmt.columnOptionalInt64(4),
-            .actor_username = null,
+            .actor_username = actor_username,
             .actor_ip = null,
-            .resource_type = null,
-            .resource_id = null,
-            .action = "", // Would allocate and copy
+            .resource_type = resource_type,
+            .resource_id = resource_id,
+            .action = action_copy,
             .details = null,
             .success = stmt.columnInt64(11) == 1,
             .error_message = null,
             .session_id = null,
             .tenant_id = stmt.columnOptionalInt64(14),
-            .hash = null,
+            .hash = hash_copy,
         };
-        return event;
     }
 
-    /// Verify audit trail integrity
+    /// Verify audit trail hash-chain integrity across all persisted rows
     pub fn verifyIntegrity(self: *AuditManager) !bool {
-        _ = self;
-        // Simplified verification - production would:
-        // 1. Fetch all events in order
-        // 2. Recalculate each hash
-        // 3. Compare with stored hash
-        // 4. Verify hash chain
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var stmt = try self.db.prepare("SELECT * FROM audit_log ORDER BY id ASC");
+        defer stmt.finalize();
+
+        var prev_hash: ?[]const u8 = null;
+        defer if (prev_hash) |h| self.allocator.free(h);
+
+        while (try stmt.step()) {
+            var event = try self.parseEventFromStatement(&stmt);
+            defer event.deinit(self.allocator);
+
+            const stored_hash = event.hash orelse return false;
+            const expected_hash = try event.calculateHash(self.allocator, prev_hash);
+            defer self.allocator.free(expected_hash);
+
+            if (!std.mem.eql(u8, stored_hash, expected_hash)) return false;
+
+            const next_prev = try self.allocator.dupe(u8, stored_hash);
+            if (prev_hash) |old| self.allocator.free(old);
+            prev_hash = next_prev;
+        }
+
         return true;
+    }
+
+    fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
+        for (s) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
     }
 
     /// Export audit log to JSON
     pub fn exportToJson(self: *AuditManager, writer: anytype, query: AuditQuery) !void {
         var events = try self.queryEvents(query);
-        defer events.deinit(self.allocator);
+        defer {
+            for (events.items) |*ev| ev.deinit(self.allocator);
+            events.deinit(self.allocator);
+        }
 
         try writer.writeAll("[\n");
         for (events.items, 0..) |event, i| {
@@ -459,7 +551,9 @@ pub const AuditManager = struct {
             try writer.print("    \"timestamp\": {d},\n", .{event.timestamp});
             try writer.print("    \"event_type\": \"{s}\",\n", .{event.event_type.toString()});
             try writer.print("    \"severity\": \"{s}\",\n", .{event.severity.toString()});
-            try writer.print("    \"action\": \"{s}\",\n", .{event.action});
+            try writer.writeAll("    \"action\": \"");
+            try writeJsonEscaped(writer, event.action);
+            try writer.writeAll("\",\n");
             try writer.print("    \"success\": {}\n", .{event.success});
             try writer.writeAll("  }");
         }
