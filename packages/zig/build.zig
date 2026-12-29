@@ -154,6 +154,7 @@ pub fn build(b: *std.Build) void {
         "src/core/socket_compat.zig",
         "src/mail_health_test.zig",
         "src/imap_test.zig",
+        "src/pop3_test.zig",
         "src/connection_wrapper_test.zig",
         "src/webmail_session_test.zig",
         "src/eas_state_test.zig",
