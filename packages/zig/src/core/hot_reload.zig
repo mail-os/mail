@@ -14,6 +14,9 @@ pub const ConfigChangeCallback = *const fn (*config.Config) void;
 pub const HotReloadManager = struct {
     allocator: std.mem.Allocator,
     current_config: *config.Config,
+    /// Atomically published immutable snapshot for lock-free readers without
+    /// torn slices during SIGHUP reloads.
+    published_config: std.atomic.Value(*const config.Config),
     config_file_path: ?[]const u8,
     last_reload_time: i64,
     reload_count: u32,
@@ -23,17 +26,21 @@ pub const HotReloadManager = struct {
     /// join) so threads holding borrowed slices from startup/previous configs
     /// never suffer heap use-after-free on SIGHUP.
     retired_configs: std.ArrayList(config.Config),
+    /// Heap-allocated Config boxes published via `published_config`.
+    published_boxes: std.ArrayList(*config.Config),
 
     pub fn init(allocator: std.mem.Allocator, cfg: *config.Config, config_file_path: ?[]const u8) HotReloadManager {
         return .{
             .allocator = allocator,
             .current_config = cfg,
+            .published_config = std.atomic.Value(*const config.Config).init(cfg),
             .config_file_path = config_file_path,
             .last_reload_time = time_compat.timestamp(),
             .reload_count = 0,
             .mutex = .{},
             .callbacks = .empty,
             .retired_configs = .empty,
+            .published_boxes = .empty,
         };
     }
 
@@ -42,23 +49,32 @@ pub const HotReloadManager = struct {
             old_cfg.deinit(self.allocator);
         }
         self.retired_configs.deinit(self.allocator);
+        for (self.published_boxes.items) |box| {
+            self.allocator.destroy(box);
+        }
+        self.published_boxes.deinit(self.allocator);
         self.callbacks.deinit(self.allocator);
+    }
+
+    /// Lock-free read of the latest published Config snapshot (no torn slices).
+    pub fn currentConfig(self: *const HotReloadManager) *const config.Config {
+        return self.published_config.load(.acquire);
     }
 
     /// Register a callback to be notified when configuration changes
     pub fn registerCallback(self: *HotReloadManager, callback: ConfigChangeCallback) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         try self.callbacks.append(self.allocator, callback);
     }
 
     /// Check if reload is requested and perform the reload
     /// Returns true if configuration was reloaded
     pub fn checkAndReload(self: *HotReloadManager, reload_flag: *std.atomic.Value(bool)) bool {
-        if (!reload_flag.load(.acquire)) {
+        // Atomic swap avoids dropping a concurrent SIGHUP arriving between load and clear.
+        if (!reload_flag.swap(false, .acq_rel)) {
             return false;
         }
-
-        // Clear the flag
-        reload_flag.store(false, .release);
 
         // Perform reload
         self.reload() catch |err| {
@@ -71,48 +87,66 @@ pub const HotReloadManager = struct {
 
     /// Reload configuration from file/environment
     pub fn reload(self: *HotReloadManager) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        var callbacks_copy: []ConfigChangeCallback = &.{};
+        defer if (callbacks_copy.len > 0) self.allocator.free(callbacks_copy);
+        var reload_num: u32 = 0;
 
-        logger.info("=== Configuration Hot Reload Started ===", .{});
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
 
-        // Create empty args for reload (CLI args don't change)
-        var reload_args = args.Args{};
+            logger.info("=== Configuration Hot Reload Started ===", .{});
 
-        // If we have a config file path, use it
-        if (self.config_file_path) |path| {
-            reload_args.config_file = path;
+            // Create empty args for reload (CLI args don't change)
+            var reload_args = args.Args{};
+
+            // If we have a config file path, use it
+            if (self.config_file_path) |path| {
+                reload_args.config_file = path;
+            }
+
+            // Load new configuration
+            const new_config = config.loadConfig(self.allocator, reload_args) catch |err| {
+                logger.err("Failed to load new configuration: {}", .{err});
+                return err;
+            };
+            errdefer new_config.deinit(self.allocator);
+
+            // Log changes
+            self.logConfigChanges(&new_config);
+
+            // Reserve all allocations BEFORE mutating state so OOM cannot leak.
+            try self.retired_configs.ensureUnusedCapacity(self.allocator, 1);
+            try self.published_boxes.ensureUnusedCapacity(self.allocator, 1);
+            const published_box = try self.allocator.create(config.Config);
+            errdefer self.allocator.destroy(published_box);
+            published_box.* = new_config;
+
+            if (self.callbacks.items.len > 0) {
+                callbacks_copy = try self.allocator.dupe(ConfigChangeCallback, self.callbacks.items);
+            }
+
+            // Publish atomically, then update current_config and retire old strings until shutdown.
+            self.published_boxes.appendAssumeCapacity(published_box);
+            self.published_config.store(published_box, .release);
+
+            const old_config = self.current_config.*;
+            self.current_config.* = new_config;
+            self.retired_configs.appendAssumeCapacity(old_config);
+
+            // Update reload statistics
+            self.last_reload_time = time_compat.timestamp();
+            self.reload_count += 1;
+            reload_num = self.reload_count;
         }
 
-        // Load new configuration
-        const new_config = config.loadConfig(self.allocator, reload_args) catch |err| {
-            logger.err("Failed to load new configuration: {}", .{err});
-            return err;
-        };
-        errdefer new_config.deinit(self.allocator);
-
-        // Log changes
-        self.logConfigChanges(&new_config);
-
-        // Reserve slot for the replaced configuration BEFORE mutating current_config
-        // so OOM cannot leave an unfreed old_config or drop a live string.
-        try self.retired_configs.ensureUnusedCapacity(self.allocator, 1);
-
-        // Apply new configuration (swap) and retire old strings until shutdown
-        const old_config = self.current_config.*;
-        self.current_config.* = new_config;
-        self.retired_configs.appendAssumeCapacity(old_config);
-
-        // Update reload statistics
-        self.last_reload_time = time_compat.timestamp();
-        self.reload_count += 1;
-
-        // Notify callbacks
-        for (self.callbacks.items) |callback| {
+        // Notify callbacks AFTER releasing self.mutex so callbacks calling
+        // getStats() or snapshotWebhook() cannot deadlock.
+        for (callbacks_copy) |callback| {
             callback(self.current_config);
         }
 
-        logger.info("=== Configuration Hot Reload Complete (#{d}) ===", .{self.reload_count});
+        logger.info("=== Configuration Hot Reload Complete (#{d}) ===", .{reload_num});
     }
 
     /// Log configuration changes between old and new config
@@ -169,6 +203,8 @@ pub const HotReloadManager = struct {
 
     /// Get reload statistics
     pub fn getStats(self: *HotReloadManager) ReloadStats {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return .{
             .reload_count = self.reload_count,
             .last_reload_time = self.last_reload_time,

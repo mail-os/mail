@@ -30,7 +30,8 @@ pub fn nanoTimestamp() i128 {
 pub fn readFileToEnd(allocator: std.mem.Allocator, file: std.Io.File, max_size: usize) ![]u8 {
     const io = io_compat.getIo();
     const file_len = file.length(io) catch 0;
-    const size: usize = @intCast(@min(file_len, max_size));
+    if (file_len > max_size) return error.FileTooBig;
+    const size: usize = @intCast(file_len);
     if (size == 0) {
         // For files with unknown size (like /dev/stdin), read in chunks
         var list: std.ArrayListUnmanaged(u8) = .empty;
@@ -38,10 +39,10 @@ pub fn readFileToEnd(allocator: std.mem.Allocator, file: std.Io.File, max_size: 
         var buf: [4096]u8 = undefined;
         var iov = [_][]u8{buf[0..]};
         while (true) {
-            const n = file.readStreaming(io, &iov) catch break;
+            const n = try file.readStreaming(io, &iov);
             if (n == 0) break;
+            if (list.items.len + n > max_size) return error.FileTooBig;
             try list.appendSlice(allocator, buf[0..n]);
-            if (list.items.len >= max_size) break;
         }
         return list.toOwnedSlice(allocator);
     }
@@ -56,7 +57,7 @@ pub fn readFileToEnd(allocator: std.mem.Allocator, file: std.Io.File, max_size: 
     return data;
 }
 
-/// Sleep for the specified number of nanoseconds
+/// Sleep for the specified number of nanoseconds, retrying on EINTR.
 pub fn sleep(nanoseconds: u64) void {
     const secs = nanoseconds / std.time.ns_per_s;
     const nsecs = nanoseconds % std.time.ns_per_s;
@@ -64,12 +65,16 @@ pub fn sleep(nanoseconds: u64) void {
         .sec = @intCast(secs),
         .nsec = @intCast(nsecs),
     };
-    _ = std.c.nanosleep(&ts, &ts);
+    while (std.c.nanosleep(&ts, &ts) != 0) {
+        const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+        if (err != .INTR) break;
+    }
 }
 
 /// Sleep for the specified number of milliseconds
 pub fn sleepMs(milliseconds: u64) void {
-    sleep(milliseconds * std.time.ns_per_ms);
+    const ns = std.math.mul(u64, milliseconds, std.time.ns_per_ms) catch std.math.maxInt(u64);
+    sleep(ns);
 }
 
 /// Format a Unix timestamp as an RFC 5322 date in UTC, e.g.

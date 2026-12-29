@@ -373,6 +373,7 @@ pub const TlsContext = struct {
             self.allocator.free(data);
         }
         if (self.key_data) |data| {
+            std.crypto.secureZero(u8, @constCast(data));
             self.allocator.free(data);
         }
         if (self.cert_chain_data) |data| {
@@ -1040,14 +1041,18 @@ pub const CipherNegotiator = struct {
         };
     }
 
-    /// Negotiate cipher suite from client hello
-    pub fn negotiateCipherSuite(
+    /// Negotiate cipher suite from client hello, optionally constrained to a TLS version.
+    pub fn negotiateCipherSuiteForVersion(
         self: *CipherNegotiator,
         client_suites: []const u16,
+        version: ?TlsVersion,
     ) ?CipherSuite {
         if (self.server_config.server_preference) {
             // Server preference: iterate server's list first
             for (self.server_config.cipher_suites) |server_suite| {
+                if (version) |v| {
+                    if (server_suite.isTls13() != (v == .tls_1_3)) continue;
+                }
                 for (client_suites) |client_suite| {
                     if (@backingInt(server_suite) == client_suite) {
                         return server_suite;
@@ -1058,6 +1063,9 @@ pub const CipherNegotiator = struct {
             // Client preference: iterate client's list first
             for (client_suites) |client_suite| {
                 for (self.server_config.cipher_suites) |server_suite| {
+                    if (version) |v| {
+                        if (server_suite.isTls13() != (v == .tls_1_3)) continue;
+                    }
                     if (@backingInt(server_suite) == client_suite) {
                         return server_suite;
                     }
@@ -1065,6 +1073,14 @@ pub const CipherNegotiator = struct {
             }
         }
         return null;
+    }
+
+    /// Negotiate cipher suite from client hello
+    pub fn negotiateCipherSuite(
+        self: *CipherNegotiator,
+        client_suites: []const u16,
+    ) ?CipherSuite {
+        return self.negotiateCipherSuiteForVersion(client_suites, null);
     }
 
     /// Negotiate named group for key exchange
@@ -1140,7 +1156,7 @@ pub const CipherNegotiator = struct {
             return .{ .success = false, .error_reason = .version_mismatch };
         };
 
-        const cipher_suite = self.negotiateCipherSuite(client_hello.cipher_suites) orelse {
+        const cipher_suite = self.negotiateCipherSuiteForVersion(client_hello.cipher_suites, version) orelse {
             return .{ .success = false, .error_reason = .cipher_mismatch };
         };
 
@@ -1536,18 +1552,22 @@ pub const ClientHelloParser = struct {
         // Check record type (should be 22 = Handshake)
         if (data[0] != 22) return error.InvalidRecordType;
 
-        // Skip record header (5 bytes)
-        const record_payload = data[5..];
-        if (record_payload.len < 4) return error.TooShort;
+        // Validate TLS record length and slice strictly to the record payload
+        const record_len: usize = std.mem.readInt(u16, data[3..5], .big);
+        if (record_len == 0 or 5 + record_len > data.len) return error.InvalidLength;
+
+        const record_bytes = data[5 .. 5 + record_len];
+        if (record_bytes.len < 4) return error.TooShort;
 
         // Check handshake type (should be 1 = ClientHello)
-        if (record_payload[0] != 1) return error.InvalidHandshakeType;
+        if (record_bytes[0] != 1) return error.InvalidHandshakeType;
 
-        // Parse handshake length (3 bytes)
-        const handshake_len = (@as(u32, record_payload[1]) << 16) |
-            (@as(u32, record_payload[2]) << 8) |
-            @as(u32, record_payload[3]);
-        _ = handshake_len;
+        // Parse and validate handshake length (3 bytes)
+        const handshake_len: usize = (@as(usize, record_bytes[1]) << 16) |
+            (@as(usize, record_bytes[2]) << 8) |
+            @as(usize, record_bytes[3]);
+        if (4 + handshake_len > record_bytes.len) return error.InvalidLength;
+        const record_payload = record_bytes[0 .. 4 + handshake_len];
 
         var pos: usize = 4;
         var result = ClientHelloParams{};
@@ -1576,10 +1596,11 @@ pub const ClientHelloParser = struct {
         result.session_id = record_payload[pos..][0..session_id_len];
         pos += session_id_len;
 
-        // Cipher suites length (2 bytes)
+        // Cipher suites length (2 bytes); must be even and non-zero (RFC 8446 §4.1.2)
         if (pos + 2 > record_payload.len) return error.TooShort;
         const cipher_suites_len = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
         pos += 2;
+        if ((cipher_suites_len & 1) != 0) return error.InvalidLength;
 
         // Parse cipher suites
         if (pos + cipher_suites_len > record_payload.len) return error.TooShort;
@@ -1613,11 +1634,22 @@ pub const ClientHelloParser = struct {
 
                 // Parse specific extensions with strict bounds checks against ext_len
                 switch (ext_type) {
-                    0x0000 => { // server_name
-                        if (ext_len >= 5) {
-                            const name_len = std.mem.readInt(u16, record_payload[pos + 3 ..][0..2], .big);
-                            if (5 + @as(usize, name_len) > ext_len) return error.InvalidLength;
-                            result.server_name = record_payload[pos + 5 ..][0..name_len];
+                    0x0000 => { // server_name (RFC 6066 §3)
+                        if (ext_len < 2) return error.InvalidLength;
+                        const list_len = std.mem.readInt(u16, record_payload[pos..][0..2], .big);
+                        if (2 + @as(usize, list_len) > ext_len) return error.InvalidLength;
+                        var sni_pos: usize = pos + 2;
+                        const sni_end: usize = pos + 2 + list_len;
+                        while (sni_pos + 3 <= sni_end) {
+                            const name_type = record_payload[sni_pos];
+                            const name_len = std.mem.readInt(u16, record_payload[sni_pos + 1 ..][0..2], .big);
+                            sni_pos += 3;
+                            if (sni_pos + @as(usize, name_len) > sni_end) return error.InvalidLength;
+                            if (name_type == 0) { // host_name
+                                result.server_name = record_payload[sni_pos..][0..name_len];
+                                break;
+                            }
+                            sni_pos += name_len;
                         }
                     },
                     0x002b => { // supported_versions
@@ -1677,8 +1709,8 @@ pub fn detectVersionDowngrade(server_random: [32]u8, negotiated_version: TlsVers
     const last8 = server_random[24..32];
 
     return switch (negotiated_version) {
-        .tls_1_2 => std.mem.eql(u8, last8, &downgrade_tls12),
-        else => std.mem.eql(u8, last8, &downgrade_tls11),
+        .tls_1_3 => false,
+        .tls_1_2 => std.mem.eql(u8, last8, &downgrade_tls12) or std.mem.eql(u8, last8, &downgrade_tls11),
     };
 }
 

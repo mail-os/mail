@@ -75,14 +75,11 @@ pub fn resumeWrite(allocator: std.mem.Allocator, path: []const u8, data: []const
 }
 
 fn syncParents(allocator: std.mem.Allocator, path: []const u8, directory: []const u8) !void {
-    // Sync the destination and its parent chain, including newly made mailboxes.
-    var current = directory;
-    while (current.len > 0) {
-        try syncDir(allocator, current);
-        const parent = std.mem.lastIndexOfScalar(u8, current, '/') orelse break;
-        current = current[0..parent];
-    }
-    try syncDir(allocator, if (std.mem.startsWith(u8, path, "/")) "/" else ".");
+    _ = path;
+    // Sync only the destination Maildir directory itself; fsyncing every
+    // ancestor up to `/` on every delivered email amplifies disk I/O and fails
+    // when a parent like `/opt` or `/` is 0711 or read-only.
+    try syncDir(allocator, directory);
 }
 
 /// A journal can finalize a rename only after its directory entries are synced.

@@ -311,12 +311,21 @@ pub const Connection = struct {
     }
 
     pub fn write(self: Connection, data: []const u8) !usize {
-        const result = if (@hasDecl(std.c.MSG, "NOSIGNAL"))
-            std.c.send(self.fd, data.ptr, data.len, std.c.MSG.NOSIGNAL)
-        else
-            std.c.write(self.fd, data.ptr, data.len);
-        if (result < 0) return error.Unexpected;
-        return @intCast(result);
+        while (true) {
+            const result = if (@hasDecl(std.c.MSG, "NOSIGNAL"))
+                std.c.send(self.fd, data.ptr, data.len, std.c.MSG.NOSIGNAL)
+            else
+                std.c.write(self.fd, data.ptr, data.len);
+            if (result >= 0) return @intCast(result);
+            const err: posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+            switch (err) {
+                .INTR => continue,
+                .AGAIN => return error.WouldBlock,
+                .PIPE => return error.BrokenPipe,
+                .CONNRESET => return error.ConnectionResetByPeer,
+                else => return error.Unexpected,
+            }
+        }
     }
 
     /// Force this connection into blocking mode. A connection accepted from a

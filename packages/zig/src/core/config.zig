@@ -166,23 +166,36 @@ pub const Config = struct {
 
     // Outbound delivery method: "ses" (AWS SES relay), "direct" (direct MX delivery)
     delivery_method: DeliveryMethod = .ses,
-    ses_region: []const u8 = "us-east-1",
+    ses_region: []const u8 = default_ses_region,
+
+    const default_ses_region: []const u8 = "us-east-1";
 
     /// Whether `domain` is delivered locally by this server. True for the
-    /// configured hostname, its parent domain (mail.X -> X), and any entry in
-    /// `extra_local_domains`. Case-insensitive.
+    /// configured hostname, its parent domain (mail.X -> X, never a bare TLD or
+    /// public suffix), and any entry in `extra_local_domains`. Case-insensitive.
     pub fn isLocalDomain(self: Config, domain: []const u8) bool {
-        if (domain.len == 0) return false;
+        const clean_domain = std.mem.trimEnd(u8, domain, ".");
+        if (clean_domain.len == 0) return false;
         // Trap mode: everything is local, so the RCPT gate accepts every
         // recipient and delivery files every message into a mailbox rather than
         // queueing it for the outside world. One flag, checked in the one
         // function both of those decisions already go through.
         if (self.catch_all) return true;
-        if (std.ascii.eqlIgnoreCase(domain, self.hostname)) return true;
-        if (std.mem.indexOf(u8, self.hostname, ".")) |dot_pos| {
-            if (std.ascii.eqlIgnoreCase(domain, self.hostname[dot_pos + 1 ..])) return true;
+        const clean_host = std.mem.trimEnd(u8, self.hostname, ".");
+        if (std.ascii.eqlIgnoreCase(clean_domain, clean_host)) return true;
+        if (std.mem.indexOfScalar(u8, clean_host, '.')) |dot_pos| {
+            const parent = clean_host[dot_pos + 1 ..];
+            // Only treat the parent as local when it has at least two labels
+            // (e.g. mail.example.com -> example.com, never example.com -> com
+            // or mail.co.uk -> co.uk).
+            if (std.mem.indexOfScalar(u8, parent, '.') != null and
+                !@import("../antispam/dmarc.zig").DMARCValidator.isMultiLabelPublicSuffix(parent) and
+                std.ascii.eqlIgnoreCase(clean_domain, parent))
+            {
+                return true;
+            }
         }
-        return mailbox_domains.contains(self.extra_local_domains, domain);
+        return mailbox_domains.contains(self.extra_local_domains, clean_domain);
     }
 
     pub fn requiresFullMailbox(self: Config, address: []const u8) bool {
@@ -207,10 +220,22 @@ pub const Config = struct {
     /// `localhost` is included because that is what people type, and it cannot
     /// resolve anywhere else in any configuration worth supporting.
     fn isLoopbackHost(host: []const u8) bool {
-        return std.mem.eql(u8, host, "127.0.0.1") or
+        if (std.mem.eql(u8, host, "127.0.0.1") or
             std.mem.eql(u8, host, "::1") or
-            std.ascii.eqlIgnoreCase(host, "localhost") or
-            std.mem.startsWith(u8, host, "127.");
+            std.ascii.eqlIgnoreCase(host, "localhost"))
+        {
+            return true;
+        }
+        if (!std.mem.startsWith(u8, host, "127.")) return false;
+        // Verify exact IPv4 127.x.y.z syntax so hostnames like 127.evil.com fail.
+        var parts = std.mem.splitScalar(u8, host, '.');
+        var count: usize = 0;
+        while (parts.next()) |part| {
+            if (part.len == 0 or part.len > 3) return false;
+            _ = std.fmt.parseInt(u8, part, 10) catch return false;
+            count += 1;
+        }
+        return count == 4;
     }
 
     /// Maildir subfolder that spam is delivered into. Defaults to "Junk".
@@ -233,7 +258,7 @@ pub const Config = struct {
         allocator.free(self.tracing_service_name);
         allocator.free(self.host);
         allocator.free(self.hostname);
-        allocator.free(self.ses_region);
+        if (self.ses_region.ptr != default_ses_region.ptr) allocator.free(self.ses_region);
         if (self.extra_local_domains) |v| allocator.free(v);
         if (self.relay_accounts) |v| allocator.free(v);
         if (self.auth_default_domain) |v| allocator.free(v);
@@ -696,12 +721,19 @@ fn applyEnvironmentVariables(allocator: std.mem.Allocator, cfg: *Config) !void {
 
     // SMTP_SPAM_JUNK_SCORE — score at/above which mail is filed into Junk
     if (env.get("SMTP_SPAM_JUNK_SCORE")) |value| {
-        cfg.spam_junk_threshold = std.fmt.parseFloat(f32, value) catch cfg.spam_junk_threshold;
+        if (std.fmt.parseFloat(f32, value)) |parsed| {
+            if (std.math.isFinite(parsed) and parsed >= 0) cfg.spam_junk_threshold = parsed;
+        } else |_| {}
     }
 
     // SMTP_SPAM_REJECT_SCORE — score at/above which mail is rejected at SMTP time
     if (env.get("SMTP_SPAM_REJECT_SCORE")) |value| {
-        cfg.spam_reject_threshold = std.fmt.parseFloat(f32, value) catch cfg.spam_reject_threshold;
+        if (std.fmt.parseFloat(f32, value)) |parsed| {
+            if (std.math.isFinite(parsed) and parsed >= 0) cfg.spam_reject_threshold = parsed;
+        } else |_| {}
+    }
+    if (cfg.spam_reject_threshold < cfg.spam_junk_threshold) {
+        cfg.spam_reject_threshold = cfg.spam_junk_threshold;
     }
 
     // SMTP_JUNK_FOLDER — Maildir subfolder spam is delivered into
