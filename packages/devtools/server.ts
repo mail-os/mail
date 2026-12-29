@@ -2,12 +2,14 @@ import { serve } from 'bun'
 import { MessageStore } from './src/store'
 import { createSmtpServer, type ChaosConfig, type ParsedEmail } from './src/smtp'
 import { createPop3Server } from './src/pop3'
-import { checkHtmlCompatibility, checkLinks, checkSpam, dispatchWebhook } from './src/utils'
+import { checkHtmlCompatibility, checkLinks, checkSpam, dispatchWebhook, isSafeOutboundUrl } from './src/utils'
 
 // Config
+const HOST = process.env.HOST || '127.0.0.1'
 const HTTP_PORT = parseInt(process.env.PORT || '8025')
 const SMTP_PORT = parseInt(process.env.SMTP_PORT || '1025')
 const POP3_PORT = parseInt(process.env.POP3_PORT || '1110')
+const ALLOWED_ORIGIN = process.env.CORS_ORIGIN || ''
 const DB_PATH = process.env.DB_PATH || './devmail.db'
 const RELAY_HOST = process.env.RELAY_HOST || ''
 const RELAY_PORT = parseInt(process.env.RELAY_PORT || '25')
@@ -123,6 +125,7 @@ async function onMessage(msg: ParsedEmail) {
 
 // Start SMTP server
 createSmtpServer({
+  hostname: HOST,
   port: SMTP_PORT,
   onMessage,
   getChaos: () => chaosConfig,
@@ -130,6 +133,7 @@ createSmtpServer({
 
 // Start POP3 server
 createPop3Server({
+  hostname: HOST,
   port: POP3_PORT,
   store,
 })
@@ -137,15 +141,33 @@ createPop3Server({
 // Read the app UI template
 const appHtml = Bun.file(new URL('./pages/app.stx', import.meta.url).pathname)
 
+function corsHeadersFor(req?: Request): Record<string, string> {
+  const origin = req?.headers.get('origin') || ''
+  const headers: Record<string, string> = {
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  }
+  if (ALLOWED_ORIGIN) {
+    headers['Access-Control-Allow-Origin'] = ALLOWED_ORIGIN
+  }
+  else if (origin) {
+    try {
+      const parsed = new URL(origin)
+      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]') {
+        headers['Access-Control-Allow-Origin'] = origin
+        headers['Vary'] = 'Origin'
+      }
+    }
+    catch {}
+  }
+  return headers
+}
+
 // JSON helper
-function json(data: any, status = 200) {
+function json(data: any, status = 200, req?: Request) {
   return Response.json(data, {
     status,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    },
+    headers: corsHeadersFor(req),
   })
 }
 
@@ -163,6 +185,7 @@ function parsePath(pathname: string): string[] {
 
 // HTTP Server
 const server = serve({
+  hostname: HOST,
   port: HTTP_PORT,
 
   websocket: {
@@ -201,12 +224,8 @@ const server = serve({
       return new Response(appHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
     }
 
-    // CORS headers for API
-    const corsHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    }
+    // CORS headers for API (loopback/configured origin only)
+    const corsHeaders = corsHeadersFor(req)
 
     if (method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders })
@@ -220,15 +239,19 @@ const server = serve({
       if (path[0] === 'messages') {
         // GET /api/v1/messages
         if (method === 'GET' && path.length === 1) {
+          const rawLimit = Number.parseInt(params.limit || '50', 10)
+          const rawOffset = Number.parseInt(params.offset || '0', 10)
+          const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, rawLimit)) : 50
+          const offset = Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : 0
           const result = store.getMessages({
             search: params.search,
             tag: params.tag,
             read: params.read !== undefined ? params.read === 'true' : undefined,
             starred: params.starred !== undefined ? params.starred === 'true' : undefined,
-            limit: parseInt(params.limit || '50'),
-            offset: parseInt(params.offset || '0'),
+            limit,
+            offset,
           })
-          return json({ ...result, stats: store.getStats() })
+          return json({ ...result, stats: store.getStats() }, 200, req)
         }
 
         // DELETE /api/v1/messages (delete all)
@@ -255,10 +278,17 @@ const server = serve({
         // GET /api/v1/messages/:id/html
         if (method === 'GET' && path[2] === 'html') {
           const msg = store.getMessage(path[1])
-          if (!msg) return json({ error: 'Not found' }, 404)
-          // Serve HTML in an iframe-safe way
+          if (!msg) return json({ error: 'Not found' }, 404, req)
+          // Enforce strict sandbox CSP even when navigated to directly
           const html = msg.html_body || `<pre style="font-family: monospace; white-space: pre-wrap;">${escapeHtml(msg.text_body)}</pre>`
-          return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders } })
+          return new Response(html, {
+            headers: {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src * data:",
+              'X-Content-Type-Options': 'nosniff',
+              ...corsHeaders,
+            },
+          })
         }
 
         // GET /api/v1/messages/:id/source
@@ -322,29 +352,36 @@ const server = serve({
 
       // ── Tags ──────────────────────────────────────────────────
       if (path[0] === 'tags') {
-        if (method === 'GET') return json(store.getTags())
+        if (method === 'GET') return json(store.getTags(), 200, req)
         if (method === 'POST') {
           const body = await req.json() as any
-          const tag = store.createTag(body.name, body.color)
-          return json(tag)
+          const name = typeof body?.name === 'string' ? body.name.trim() : ''
+          if (!name || name.length > 64) return json({ error: 'Invalid tag name' }, 400, req)
+          const color = typeof body?.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(body.color) ? body.color : undefined
+          const tag = store.createTag(name, color)
+          return json(tag, 200, req)
         }
         if (method === 'DELETE' && path[1]) {
           store.deleteTag(parseInt(path[1]))
-          return json({ ok: true })
+          return json({ ok: true }, 200, req)
         }
       }
 
       // ── Webhooks ──────────────────────────────────────────────
       if (path[0] === 'webhooks') {
-        if (method === 'GET') return json(store.getWebhooks())
+        if (method === 'GET') return json(store.getWebhooks(), 200, req)
         if (method === 'POST') {
           const body = await req.json() as any
-          const wh = store.addWebhook(body.url)
-          return json(wh)
+          const whUrl = typeof body?.url === 'string' ? body.url.trim() : ''
+          if (!whUrl || !(await isSafeOutboundUrl(whUrl))) {
+            return json({ error: 'Invalid or disallowed webhook URL' }, 400, req)
+          }
+          const wh = store.addWebhook(whUrl)
+          return json(wh, 200, req)
         }
         if (method === 'DELETE' && path[1]) {
           store.deleteWebhook(parseInt(path[1]))
-          return json({ ok: true })
+          return json({ ok: true }, 200, req)
         }
       }
 

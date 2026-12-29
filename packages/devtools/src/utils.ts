@@ -111,6 +111,58 @@ interface LinkResult {
   error?: string
 }
 
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
+
+function isPrivateOrLocalIp(ip: string): boolean {
+  const lower = ip.toLowerCase()
+  const v4 = lower.startsWith('::ffff:') ? lower.slice(7) : lower
+  const kind = isIP(v4)
+  if (kind === 4) {
+    const parts = v4.split('.').map(Number)
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true
+    const [a, b] = parts
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    if (a >= 224) return true
+    return false
+  }
+  if (isIP(lower) === 6) {
+    if (lower === '::' || lower === '::1') return true
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true
+    if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) return true
+    if (lower.startsWith('ff')) return true
+    return false
+  }
+  return true
+}
+
+export async function isSafeOutboundUrl(raw: string): Promise<boolean> {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  }
+  catch {
+    return false
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  if (parsed.username || parsed.password) return false
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (!host || host === 'localhost' || host.endsWith('.localhost')) return false
+  if (isIP(host)) return !isPrivateOrLocalIp(host)
+  try {
+    const resolved = await lookup(host, { all: true })
+    if (!resolved.length) return false
+    return resolved.every(entry => !isPrivateOrLocalIp(entry.address))
+  }
+  catch {
+    return false
+  }
+}
+
 export async function checkLinks(html: string, text: string): Promise<LinkResult[]> {
   const urls = new Map<string, 'link' | 'image'>()
 
@@ -140,36 +192,40 @@ export async function checkLinks(html: string, text: string): Promise<LinkResult
 
   const unique = Array.from(urls.entries()).map(([url, type]) => ({ url, type }))
 
-  // Check each URL (with timeout)
+  // Check each URL (with SSRF protection, timeout cleanup, and body cancellation)
   const results = await Promise.all(
     unique.slice(0, 50).map(async ({ url, type }): Promise<LinkResult> => {
-      try {
+      if (!(await isSafeOutboundUrl(url))) {
+        return { url, type, status: null, ok: false, error: 'Blocked private or disallowed host' }
+      }
+      const attempt = async (method: 'HEAD' | 'GET') => {
         const controller = new AbortController()
         const timeout = setTimeout(() => controller.abort(), 10000)
-        const res = await fetch(url, {
-          method: 'HEAD',
-          signal: controller.signal,
-          redirect: 'follow',
-        })
-        clearTimeout(timeout)
-        return { url, type, status: res.status, ok: res.ok }
-      } catch (err: any) {
-        // Try GET if HEAD fails
         try {
-          const controller = new AbortController()
-          const timeout = setTimeout(() => controller.abort(), 10000)
           const res = await fetch(url, {
-            method: 'GET',
+            method,
             signal: controller.signal,
-            redirect: 'follow',
+            redirect: 'manual',
           })
+          await res.body?.cancel().catch(() => {})
+          return { url, type, status: res.status, ok: res.ok || (res.status >= 300 && res.status < 400) }
+        }
+        finally {
           clearTimeout(timeout)
-          return { url, type, status: res.status, ok: res.ok }
-        } catch (err2: any) {
-          return { url, type, status: null, ok: false, error: err2.message || 'Connection failed' }
         }
       }
-    })
+      try {
+        return await attempt('HEAD')
+      }
+      catch {
+        try {
+          return await attempt('GET')
+        }
+        catch (err2: any) {
+          return { url, type, status: null, ok: false, error: err2?.message || 'Connection failed' }
+        }
+      }
+    }),
   )
 
   return results
@@ -273,15 +329,25 @@ export function checkSpam(headers: Record<string, string>, subject: string, text
 
 // Webhook dispatcher
 export async function dispatchWebhook(url: string, payload: any): Promise<boolean> {
+  if (!(await isSafeOutboundUrl(url))) return false
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 10000)
   try {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: controller.signal,
+      redirect: 'manual',
     })
+    await res.body?.cancel().catch(() => {})
     return res.ok
-  } catch {
+  }
+  catch {
     return false
+  }
+  finally {
+    clearTimeout(timeout)
   }
 }
 
