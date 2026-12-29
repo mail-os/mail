@@ -2,6 +2,15 @@ import type { Contact, Recipient, RecipientField } from './mail-types'
 import { batch, derived, state } from '@stacksjs/stx'
 import { mergeRecipients, recipient, recipientKey, recipients } from './mail-utils'
 
+function formatMailbox(name: string, address: string): string {
+  if (!name) return address
+  if (/[,;<>()@\\"\r\n]/.test(name)) {
+    const safe = name.replace(/[\r\n]+/g, ' ').replace(/([\\"])/g, '\\$1')
+    return `"${safe}" <${address}>`
+  }
+  return `${name} <${address}>`
+}
+
 export function useRecipientEditor(search: (query: string) => Promise<Contact[]>) {
   const toRecipients = state<Recipient[]>([])
   const ccRecipients = state<Recipient[]>([])
@@ -48,7 +57,7 @@ export function useRecipientEditor(search: (query: string) => Promise<Contact[]>
   function chooseContact(field: RecipientField, contact: Contact): void {
     const item = recipient(contact.address)
     item.name = contact.name
-    item.raw = contact.name ? `${contact.name} <${contact.address}>` : contact.address
+    item.raw = formatMailbox(contact.name, contact.address)
     fields[field].set(mergeRecipients(fields[field](), [item]))
     inputs[field].set('')
     dismissSuggestions()
@@ -117,7 +126,7 @@ export function useRecipientEditor(search: (query: string) => Promise<Contact[]>
       for (const field of ['to', 'cc', 'bcc'] as const) {
         fields[field].set(mergeRecipients([], values[field].map((address, index) => {
           const item = recipient(address)
-          if (labels?.[field]?.[index]) { item.name = labels[field][index]; item.raw = `${item.name} <${address}>` }
+          if (labels?.[field]?.[index]) { item.name = labels[field][index]; item.raw = formatMailbox(item.name, address) }
           return item
         })))
         inputs[field].set(pending[field] || '')

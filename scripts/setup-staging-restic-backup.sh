@@ -43,6 +43,7 @@ ExecStart=/opt/mail/maintenance/staging-backup/mail-staging-restic-backup.sh /va
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=/var/lib/mail
 ProtectHome=true
 Nice=10
 IOSchedulingClass=best-effort

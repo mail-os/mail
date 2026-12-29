@@ -305,7 +305,13 @@ def journal_checks(state, now):
             for line in lines:
                 item = json.loads(line)
                 cursor = item['__CURSOR']
-                message = item.get('MESSAGE', '')
+                raw_message = item.get('MESSAGE')
+                if isinstance(raw_message, list):
+                    message = bytes(b for b in raw_message if isinstance(b, int) and 0 <= b <= 255).decode('utf-8', errors='replace')
+                elif isinstance(raw_message, str):
+                    message = raw_message
+                else:
+                    message = ''
                 at = int(item.get('__REALTIME_TIMESTAMP', now * 1000000)) // 1000000
                 for name, patterns in PATTERNS.items():
                     if any(pattern in message for pattern in patterns) and (name, cursor) not in known:
@@ -537,12 +543,17 @@ def run(args):
     atomic_json(args.state_path, state, 0o600)
     notification_ok = False
     transports = []
-    retry_at = state.get('alert_retry_at')
+    transport_retries = state.get('transport_retry_at')
+    if not isinstance(transport_retries, dict):
+        transport_retries = {}
+    legacy_retry = state.pop('alert_retry_at', None)
+    now_ts = time.time()
+    # Drop expired per-transport backoff windows.
+    transport_retries = {k: v for k, v in transport_retries.items() if isinstance(v, (int, float)) and v > now_ts}
+    any_failed = False
     try:
         transports = alert_transports(args)
-        if transports and (retry_at is None or time.time() >= retry_at):
-            retry_at = None
-            state.pop('alert_retry_at', None)
+        if transports:
             for event in list(state['pending'])[:4]:
                 stamp = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(event['at']))
                 content = f"{args.host}: {event['summary']} ({stamp}). Open /status in webmail for checks and incident history."
@@ -551,24 +562,38 @@ def run(args):
                 for name, deliver in transports:
                     if name in sent:
                         continue
-                    deliver(subject, content)
-                    sent.add(name)
-                    event['sent'] = sorted(sent)
+                    t_retry = transport_retries.get(name, legacy_retry)
+                    if t_retry is not None and time.time() < t_retry:
+                        any_failed = True
+                        continue
+                    try:
+                        deliver(subject, content)
+                        sent.add(name)
+                        event['sent'] = sorted(sent)
+                        atomic_json(args.state_path, state, 0o600)
+                    except AlertRateLimited as error:
+                        transport_retries[name] = math.ceil(time.time() + error.retry_after)
+                        any_failed = True
+                        print(f'Admin notification ({name}) rate limited; queued alerts will retry after the receiver window', flush=True)
+                    except Exception:
+                        any_failed = True
+                        print(f'Admin notification ({name}) delivery failed; queued alerts will retry', flush=True)
+                if all(name in sent for name, _ in transports):
+                    state['pending'].remove(event)
+                    state['last_alert_at'] = now
                     atomic_json(args.state_path, state, 0o600)
-                state['pending'].remove(event)
-                state['last_alert_at'] = now
-                atomic_json(args.state_path, state, 0o600)
-            notification_ok = True
-    except AlertRateLimited as error:
-        # Measure from the receiver response after the health checks, and
-        # round up so fractional seconds cannot cause an early retry.
-        retry_at = math.ceil(time.time() + error.retry_after)
-        state['alert_retry_at'] = retry_at
-        atomic_json(args.state_path, state, 0o600)
-        print('Admin notification rate limited; queued alerts will retry after the receiver window', flush=True)
+            notification_ok = not any_failed
     except Exception:
         # Never log the exception: transport exceptions can contain the webhook URL.
         print('Admin notification delivery failed; queued alerts will retry', flush=True)
+    if transport_retries:
+        state['transport_retry_at'] = transport_retries
+    else:
+        state.pop('transport_retry_at', None)
+    retry_at = max(transport_retries.values()) if transport_retries else None
+    if retry_at is not None:
+        state['alert_retry_at'] = retry_at
+    atomic_json(args.state_path, state, 0o600)
     transport = {'name': 'Admin alert transport', 'ok': notification_ok, 'pending': len(state['pending'])}
     if transports and retry_at is not None:
         transport['retry_at'] = retry_at

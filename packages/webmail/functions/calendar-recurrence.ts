@@ -1,5 +1,5 @@
 import ICAL from 'ical.js'
-import { addCalendarDays, allDayInstant, eventOverlaps, instantForLocal, startOfZonedDay, utcDay, zonedDateTime } from './calendar-dates'
+import { addCalendarDays, allDayInstant, eventOverlaps, instantForLocal, instantForLocalOrGap, instantForLocalUntil, startOfZonedDay, utcDay, zonedDateTime } from './calendar-dates'
 import { recurrenceRule, repeatFromEvent, timeFromStamp } from './calendar-repeat'
 import type { CalendarRepeat, CalendarWallTime } from './calendar-repeat'
 import { displayAlarms, reminderPreference, setReminder } from './calendar-alarms'
@@ -164,7 +164,11 @@ function* candidates(series: Series, through: number, budget: RecurrenceBudget):
   for (const property of master.component.getAllProperties('rrule')) {
     const rule = (property.getFirstValue() as Recur).clone()
     const count = rule.count
-    const last = rule.until ? instant(rule.until, floatingZone) : null
+    const last = rule.until
+      ? (rule.until.zone === ICAL.Timezone.localTimezone && !rule.until.isDate
+        ? instantForLocalUntil(rule.until.toString(), floatingZone)
+        : instant(rule.until, floatingZone))
+      : null
     rule.count = null
     rule.until = null
     const iterator = rule.iterator(master.startDate)
@@ -492,7 +496,7 @@ function relativeTrigger(alarm: DisplayAlarm, item: ResolvedOccurrence, zone: st
   if (!dayShift) return timestamp + elapsed
   const wall = source.clone()
   wall.adjust(dayShift, 0, 0, 0)
-  const base = instant(wall, zone)
+  const base = instant(wall, zone) ?? (wall.zone === ICAL.Timezone.localTimezone && !wall.isDate ? instantForLocalOrGap(wall.toString(), zone) : null)
   const unshifted = instant(source, zone)
   return base === null || unshifted === null ? null : base + (timestamp - unshifted) + elapsed
 }

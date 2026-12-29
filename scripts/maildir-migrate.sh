@@ -17,6 +17,9 @@ die() {
 [[ "${EUID}" -eq 0 ]] || die "must run as root"
 [[ "${MAIL_ROOT}" == /* && "${MAIL_ROOT}" != "/" ]] || die "MAIL_ROOT must be an absolute non-root path"
 [[ -d "${MAIL_ROOT}" ]] || die "${MAIL_ROOT} does not exist"
+# Resolve only the top-level MAIL_ROOT symlink; never traverse symlinks inside
+# mail-server-owned MAIL_ROOT as root.
+MAIL_ROOT="$(realpath -e -- "${MAIL_ROOT}")"
 
 mail_was_active=false
 if [[ "${COMMAND}" == "migrate" ]] && systemctl is-active --quiet mail.service; then
@@ -71,11 +74,37 @@ inspect_mailbox() {
     [[ -d "${entry}" ]] || continue
 
     if [[ "${COMMAND}" == "migrate" ]]; then
-      install -d -m 0700 "${canonical}/tmp" "${canonical}/new" "${canonical}/cur"
+      # Pre-validate that no unsupported nested directories/symlinks or filename
+      # collisions exist before creating .Folder or moving any messages.
+      while IFS= read -r -d '' extra; do
+        extra_name="${extra##*/}"
+        if [[ -d "${extra}" && ! -L "${extra}" && ( "${extra_name}" == "tmp" || "${extra_name}" == "new" || "${extra_name}" == "cur" ) ]]; then
+          while IFS= read -r -d '' nested; do
+            die "${entry}/${extra_name} contains unsupported nested entry ${nested##*/}"
+          done < <(find "${extra}" -mindepth 1 -maxdepth 1 ! -type f -print0)
+        elif [[ ! -f "${extra}" || -L "${extra}" ]]; then
+          die "${entry} contains unsupported nested entry ${extra_name}"
+        fi
+      done < <(find "${entry}" -mindepth 1 -maxdepth 1 -print0)
+
       while IFS= read -r -d '' message; do
         base="${message##*/}"
         [[ ! -e "${canonical}/cur/${base}" ]] \
           || die "collision while moving ${message}"
+      done < <(find "${entry}" -mindepth 1 -maxdepth 1 -type f -print0)
+      for component in tmp new cur; do
+        [[ -d "${entry}/${component}" && ! -L "${entry}/${component}" ]] || continue
+        while IFS= read -r -d '' message; do
+          base="${message##*/}"
+          [[ ! -e "${canonical}/${component}/${base}" ]] \
+            || die "collision while moving ${message}"
+        done < <(find "${entry}/${component}" -mindepth 1 -maxdepth 1 -type f -print0)
+      done
+
+      install -d -m 0700 "${canonical}" "${canonical}/tmp" "${canonical}/new" "${canonical}/cur"
+      chown --reference="${mailbox}" "${canonical}" "${canonical}/tmp" "${canonical}/new" "${canonical}/cur"
+      while IFS= read -r -d '' message; do
+        base="${message##*/}"
         mv "${message}" "${canonical}/cur/${base}"
       done < <(find "${entry}" -mindepth 1 -maxdepth 1 -type f -print0)
 
@@ -83,11 +112,9 @@ inspect_mailbox() {
       # the delivery state of every message while moving those three standard
       # components below the Maildir++ dot-folder.
       for component in tmp new cur; do
-        [[ -d "${entry}/${component}" ]] || continue
+        [[ -d "${entry}/${component}" && ! -L "${entry}/${component}" ]] || continue
         while IFS= read -r -d '' message; do
           base="${message##*/}"
-          [[ ! -e "${canonical}/${component}/${base}" ]] \
-            || die "collision while moving ${message}"
           mv "${message}" "${canonical}/${component}/${base}"
         done < <(find "${entry}/${component}" -mindepth 1 -maxdepth 1 -type f -print0)
         rmdir "${entry}/${component}" \
@@ -106,7 +133,7 @@ inspect_mailbox() {
 while IFS= read -r -d '' mailbox; do
   inspect_mailbox "${mailbox}"
   mailbox_count=$((mailbox_count + 1))
-done < <(find -L "${MAIL_ROOT}" -mindepth 1 -maxdepth 1 -type d -print0)
+done < <(find "${MAIL_ROOT}" -mindepth 1 -maxdepth 1 -type d -print0)
 
 if [[ "${COMMAND}" == "migrate" ]]; then
   echo "maildir-migrate: migrated ${mailbox_count} mailboxes and ${folder_count} folders"

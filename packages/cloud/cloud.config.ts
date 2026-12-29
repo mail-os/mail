@@ -39,7 +39,7 @@ const mailConfig = {
   },
 
   server: {
-    port: 2525,
+    port: 25,
     maxConnections: 1000,
     maxMessageSize: 52428800, // 50MB
     maxRecipients: 100,
@@ -97,7 +97,6 @@ const deploymentProfile = {
 const mailSecurityGroups = {
   smtp: {
     ingress: [
-      { port: mailConfig.ports.ssh, protocol: 'tcp', cidr: '0.0.0.0/0' },
       { port: mailConfig.ports.smtp, protocol: 'tcp', cidr: '0.0.0.0/0' },
       { port: mailConfig.ports.smtps, protocol: 'tcp', cidr: '0.0.0.0/0' },
       { port: mailConfig.ports.submission, protocol: 'tcp', cidr: '0.0.0.0/0' },
@@ -107,9 +106,7 @@ const mailSecurityGroups = {
       { port: mailConfig.ports.pop3s, protocol: 'tcp', cidr: '0.0.0.0/0' },
       { port: mailConfig.ports.http, protocol: 'tcp', cidr: '0.0.0.0/0' },
       { port: mailConfig.ports.https, protocol: 'tcp', cidr: '0.0.0.0/0' },
-      { port: mailConfig.ports.websocket, protocol: 'tcp', cidr: '0.0.0.0/0' },
       { port: mailConfig.ports.websocketSecure, protocol: 'tcp', cidr: '0.0.0.0/0' },
-      { port: mailConfig.ports.dashboard, protocol: 'tcp', cidr: '0.0.0.0/0' },
     ],
     egress: [{ port: 0, protocol: '-1', cidr: '0.0.0.0/0' }],
   },
@@ -283,36 +280,30 @@ mv "zig-x86_64-linux-\${ZIG_VERSION}" /usr/local/zig
 ln -sf /usr/local/zig/zig /usr/local/bin/zig
 zig version
 
-# Create mail user and install directory
+# Create mail user and root-owned install directory (prevents mail-server
+# from tampering with root-executed upgrade/deploy binaries).
 echo "Creating mail-server user..."
-useradd -r -s /sbin/nologin -d ${cfg.paths.installDir} -M mail-server
-install -d -m 0755 -o mail-server -g mail-server ${cfg.paths.installDir}
+useradd -r -s /sbin/nologin -d ${cfg.paths.dataDir} -M mail-server
+install -d -m 0755 -o root -g root ${cfg.paths.installDir}
 
-# Clone mail server repository
+# Clone and build mail server in an isolated root-owned source directory
 echo "Cloning mail server repository..."
-cd ${cfg.paths.installDir}
-git clone ${cfg.gitRepository} .
-chown -R mail-server:mail-server ${cfg.paths.installDir}
-
-# Build mail server
+git clone ${cfg.gitRepository} /usr/local/src/mail
 echo "Building mail server..."
-cd ${cfg.paths.installDir}/packages/zig
-sudo -u mail-server zig build -Doptimize=ReleaseFast
+cd /usr/local/src/mail/packages/zig
+zig build -Doptimize=ReleaseFast
 
-# Install binary (renamed to avoid conflict with mail/ directory)
-cp ${cfg.paths.installDir}/packages/zig/zig-out/bin/mail ${cfg.paths.installDir}/mail-server
-chmod +x ${cfg.paths.installDir}/mail-server
+# Install binary owned by root:root 0755 (executable by mail-server, not writable)
+install -m 0755 -o root -g root /usr/local/src/mail/packages/zig/zig-out/bin/mail ${cfg.paths.installDir}/mail-server
 
-# Create directories
+# Create writable data/spool/log directories owned by mail-server
 echo "Creating directories..."
-mkdir -p ${cfg.paths.dataDir}
-mkdir -p ${cfg.paths.logDir}
-mkdir -p ${cfg.paths.mailDir}
-mkdir -p ${cfg.paths.configDir}
-mkdir -p ${cfg.paths.backupDir}
-mkdir -p ${cfg.paths.installDir}/mail  # mailbox directory (IMAP uses mail/{user} relative to CWD)
-chown -R mail-server:mail-server ${cfg.paths.dataDir}
-chown -R mail-server:mail-server ${cfg.paths.logDir}
+install -d -m 0750 -o mail-server -g mail-server ${cfg.paths.dataDir}
+install -d -m 0750 -o mail-server -g mail-server ${cfg.paths.logDir}
+install -d -m 0750 -o mail-server -g mail-server ${cfg.paths.mailDir}
+install -d -m 0750 -o root -g mail-server ${cfg.paths.configDir}
+install -d -m 0750 -o mail-server -g mail-server ${cfg.paths.backupDir}
+install -d -m 0750 -o mail-server -g mail-server ${cfg.paths.dataDir}/mail
 chown -R mail-server:mail-server ${cfg.paths.mailDir}
 chown -R mail-server:mail-server ${cfg.paths.installDir}/mail
 
@@ -527,6 +518,15 @@ DNSEOF
 fi
 
 # Create environment file
+# Fetch optional Discord webhook URL from SSM Parameter Store instead of
+# embedding plaintext secrets in EC2 UserData.
+DISCORD_WEBHOOK=""
+DISCORD_WEBHOOK=$(aws ssm get-parameter --with-decryption --name "/mail-server/${deploymentEnvironment}/discord-webhook-url" --query Parameter.Value --output text 2>/dev/null || true)
+if [ -n "$DISCORD_WEBHOOK" ] && [[ ! "$DISCORD_WEBHOOK" =~ ^https://discord\.com/api/webhooks/[0-9]+/[a-zA-Z0-9_-]+$ ]]; then
+  echo "Ignoring invalid Discord webhook URL from SSM" >&2
+  DISCORD_WEBHOOK=""
+fi
+
 echo "Creating environment configuration..."
 cat > ${cfg.paths.configDir}/mail.env << ENVEOF
 # Mail Server Configuration
@@ -541,7 +541,7 @@ SMTP_TLS_KEY=\$TLS_KEY
 
 # Authentication
 SMTP_ENABLE_AUTH=true
-SMTP_DB_PATH=${cfg.paths.installDir}/smtp.db
+SMTP_DB_PATH=${cfg.paths.dataDir}/smtp.db
 
 # Delivery
 SMTP_DELIVERY_METHOD=\$DELIVERY_METHOD
@@ -562,11 +562,11 @@ SMTP_RATE_LIMIT_PER_IP=${cfg.server.rateLimitPerIp}
 SMTP_RATE_LIMIT_PER_USER=${cfg.server.rateLimitPerUser}
 
 # Discord Health Monitoring
-DISCORD_WEBHOOK_URL=${cfg.discord?.webhookUrl || ''}
+DISCORD_WEBHOOK_URL=\$DISCORD_WEBHOOK
 ENVEOF
 
-chmod 600 ${cfg.paths.configDir}/mail.env
-chown mail-server:mail-server ${cfg.paths.configDir}/mail.env
+chmod 640 ${cfg.paths.configDir}/mail.env
+chown root:mail-server ${cfg.paths.configDir}/mail.env
 
 # Create systemd service
 echo "Creating systemd service..."
@@ -579,7 +579,7 @@ After=network.target
 Type=simple
 User=mail-server
 Group=mail-server
-WorkingDirectory=${cfg.paths.installDir}
+WorkingDirectory=${cfg.paths.dataDir}
 EnvironmentFile=${cfg.paths.configDir}/mail.env
 ExecStart=${cfg.paths.installDir}/mail-server serve
 Restart=always
@@ -596,7 +596,8 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
-ReadWritePaths=${cfg.paths.installDir}
+ProtectSystem=strict
+ReadWritePaths=${cfg.paths.dataDir} ${cfg.paths.logDir} ${cfg.paths.mailDir}
 
 [Install]
 WantedBy=multi-user.target
@@ -612,16 +613,15 @@ systemctl start fail2ban
 # unreachable and macOS will not offer Calendar/Contacts when adding the account.
 if systemctl is-active --quiet firewalld; then
   echo "Opening mail ports in firewalld..."
-  for port in 25 80 110 143 443 465 587 993 995 ${cfg.ports.dashboard} ${cfg.ports.websocketSecure}; do
+  for port in 25 80 110 143 443 465 587 993 995 ${cfg.ports.websocketSecure}; do
     firewall-cmd --permanent --add-port=$port/tcp >/dev/null 2>&1 || true
   done
   firewall-cmd --reload >/dev/null 2>&1 || true
 fi
 
-# Install the deploy swap helper used by .github/workflows/deploy.yml. It pulls
-# the new binary from S3, swaps it, runs an IMAPS smoke test and rolls back to
-# the previous binary automatically if the new one fails to serve.
-cat > /opt/mail/deploy-swap.sh <<'SWAPEOF'
+# Install the deploy swap helper in root-owned /usr/local/sbin so mail-server
+# cannot modify it or the root-owned /opt/mail/mail-server binary.
+cat > /usr/local/sbin/mail-deploy-swap.sh <<'SWAPEOF'
 #!/bin/bash
 set -uo pipefail
 S3_BIN="s3://stacks-production-s3-email/deploy/mail-server"
@@ -642,12 +642,14 @@ smoke() {
 }
 log "downloading new binary from S3"
 aws s3 cp "$S3_BIN" "$NEW" || { log "download failed"; exit 1; }
-chmod +x "$NEW"
+chown root:root "$NEW"
+chmod 0755 "$NEW"
 log "stopping mail and swapping binary"
 systemctl stop mail
 cp -f "$BIN" "$OLD" 2>/dev/null || true
 mv -f "$NEW" "$BIN"
-chown mail-server:mail-server "$BIN" 2>/dev/null || true
+chown root:root "$BIN"
+chmod 0755 "$BIN"
 systemctl start mail
 sleep 3
 if smoke; then
@@ -658,13 +660,15 @@ fi
 log "SMOKE TEST FAILED; rolling back to previous binary"
 systemctl stop mail
 mv -f "$OLD" "$BIN"
-chown mail-server:mail-server "$BIN" 2>/dev/null || true
+chown root:root "$BIN"
+chmod 0755 "$BIN"
 systemctl start mail
 sleep 3
 if smoke; then log "rollback restored service"; else log "rollback FAILED; service down"; fi
 exit 1
 SWAPEOF
-chmod +x /opt/mail/deploy-swap.sh
+chown root:root /usr/local/sbin/mail-deploy-swap.sh
+chmod 0755 /usr/local/sbin/mail-deploy-swap.sh
 
 # Set up certbot auto-renewal with service restart.
 # The mail server binds port 80 (for ACME HTTP-01 / ActiveSync), so the
@@ -693,7 +697,7 @@ if ! systemctl is-enabled crond >/dev/null 2>&1; then
 fi
 systemctl enable --now crond 2>/dev/null || true
 
-# Set up log rotation
+# Set up log rotation (run as unprivileged mail-server user, never root)
 echo "Configuring log rotation..."
 cat > /etc/systemd/system/mail-logrotate.service << 'LOGEOF'
 [Unit]
@@ -701,7 +705,9 @@ Description=Truncate mail server log
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c "tail -n 10000 ${cfg.paths.installDir}/smtp-server.log > ${cfg.paths.installDir}/smtp-server.log.tmp && mv ${cfg.paths.installDir}/smtp-server.log.tmp ${cfg.paths.installDir}/smtp-server.log"
+User=mail-server
+Group=mail-server
+ExecStart=/bin/sh -c 'if [ -f ${cfg.paths.logDir}/smtp-server.log ]; then tmp=$(mktemp ${cfg.paths.logDir}/smtp-server.log.XXXXXX) && tail -n 10000 ${cfg.paths.logDir}/smtp-server.log > "$tmp" && mv -f "$tmp" ${cfg.paths.logDir}/smtp-server.log; fi'
 LOGEOF
 
 cat > /etc/systemd/system/mail-logrotate.timer << 'TIMEREOF'

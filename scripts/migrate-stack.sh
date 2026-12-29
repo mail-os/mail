@@ -103,9 +103,15 @@ fi
 echo -e "${YELLOW}Step 4: Deploying new mail-server stack...${NC}"
 echo ""
 
-# Temporarily update the slug in cloud.config.ts
+# Temporarily update the slug in cloud.config.ts (always restore on exit if needed)
 CLOUD_CONFIG="packages/cloud/cloud.config.ts"
 sed -i.bak "s/slug: 'smtp-server'/slug: 'mail-server'/" "$CLOUD_CONFIG"
+restore_cloud_config() {
+    if [ -f "$CLOUD_CONFIG.bak" ]; then
+        mv "$CLOUD_CONFIG.bak" "$CLOUD_CONFIG"
+    fi
+}
+trap restore_cloud_config EXIT
 
 case "$ENVIRONMENT" in
     production) DEPLOY_SCRIPT="deploy:prod" ;;
@@ -125,10 +131,10 @@ echo -e "${YELLOW}Deploying new stack with slug 'mail-server' (${DEPLOY_SCRIPT})
 echo -e "${YELLOW}Waiting for new instance to initialize (this may take a few minutes)...${NC}"
 sleep 30
 
-# Detect new instance
+# Detect new instance (select the most recently launched matching instance)
 NEW_INSTANCE_ID=$(aws ec2 describe-instances \
     --filters "Name=tag:Project,Values=Mail Server" "Name=instance-state-name,Values=running" \
-    --query "Reservations[].Instances[?LaunchTime > '$(date -u -v-10M +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%S)'].InstanceId" \
+    --query "sort_by(Reservations[].Instances[?LaunchTime > '$(date -u -v-10M +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%S)'] | [], &LaunchTime)[-1].InstanceId" \
     --output text 2>/dev/null || echo "None")
 
 if [ "$NEW_INSTANCE_ID" = "None" ] || [ -z "$NEW_INSTANCE_ID" ]; then
@@ -224,10 +230,15 @@ if [ "$SKIP_DESTROY" = false ]; then
 
         sleep 5
 
-        # Delete the old CloudFormation stack
-        aws cloudformation delete-stack --stack-name "${OLD_SLUG}-${ENVIRONMENT}" 2>/dev/null || \
-        aws cloudformation delete-stack --stack-name "SmtpServerProdStack" 2>/dev/null || \
-        echo -e "${YELLOW}Could not auto-delete stack. Delete manually from AWS Console.${NC}"
+        # Delete the old CloudFormation stack (only fall back to SmtpServerProdStack in production)
+        if ! aws cloudformation delete-stack --stack-name "${OLD_SLUG}-${ENVIRONMENT}" 2>/dev/null; then
+            if [ "$ENVIRONMENT" = "production" ]; then
+                aws cloudformation delete-stack --stack-name "SmtpServerProdStack" 2>/dev/null || \
+                echo -e "${YELLOW}Could not auto-delete stack. Delete manually from AWS Console.${NC}"
+            else
+                echo -e "${YELLOW}Could not auto-delete stack ${OLD_SLUG}-${ENVIRONMENT}. Delete manually from AWS Console.${NC}"
+            fi
+        fi
 
         echo -e "${GREEN}Old stack deletion initiated${NC}"
     else

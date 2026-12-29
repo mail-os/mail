@@ -57,6 +57,44 @@ export function instantForLocal(input: string, zone: string): number | null {
   return matching.length ? Math.min(...matching) : null
 }
 
+/**
+ * Resolve a local wall time to an instant, or if it falls in a DST spring-forward
+ * gap, return the inclusive upper bound immediately preceding the gap (so wall
+ * times before the gap are <= bound and wall times after the gap are > bound).
+ */
+export function instantForLocalUntil(input: string, zone: string): number | null {
+  const exact = instantForLocal(input, zone)
+  if (exact !== null) return exact
+  if (!localTime.test(input)) return null
+  const wallTime = input.length === 16 ? `${input}:00` : input
+  const naive = Date.parse(`${wallTime}Z`) / 1000
+  if (!Number.isFinite(naive) || new Date(naive * 1000).toISOString().slice(0, 19) !== wallTime) return null
+  let before = naive - daySeconds
+  let after = naive + daySeconds
+  while (before + 1 < after) {
+    const middle = Math.floor((before + after) / 2)
+    if (zonedDateTime(middle, zone) < wallTime) before = middle
+    else after = middle
+  }
+  return before
+}
+
+/**
+ * Resolve a local wall time to an instant, shifting nonexistent DST spring-forward
+ * gap times forward by the pre-transition offset (matching embedded VTIMEZONE).
+ */
+export function instantForLocalOrGap(input: string, zone: string): number | null {
+  const exact = instantForLocal(input, zone)
+  if (exact !== null) return exact
+  if (!localTime.test(input)) return null
+  const wallTime = input.length === 16 ? `${input}:00` : input
+  const naive = Date.parse(`${wallTime}Z`) / 1000
+  if (!Number.isFinite(naive) || new Date(naive * 1000).toISOString().slice(0, 19) !== wallTime) return null
+  const sample = naive - daySeconds
+  const beforeOffset = Date.parse(`${zonedDateTime(sample, zone)}Z`) / 1000 - sample
+  return naive - beforeOffset
+}
+
 export function startOfZonedDay(day: string, zone: string): number {
   const midnight = instantForLocal(`${day}T00:00`, zone)
   if (midnight !== null) return midnight

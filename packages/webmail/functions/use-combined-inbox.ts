@@ -53,6 +53,7 @@ export function useCombinedInbox(signIn: () => void) {
   function hideStaleResults() {
     pending?.abort()
     pending = undefined
+    loading.set(false)
     listing.set(null)
     selection.set([])
   }

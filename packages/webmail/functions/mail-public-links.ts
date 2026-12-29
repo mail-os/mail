@@ -25,15 +25,16 @@ export async function openPublicLink<T>(path: string, token: string, signal: Abo
   return await response.json() as T
 }
 
-/** Promote only the file links Mail writes on their own lines in a message. */
-export function linkedFilesInText(text: string): string[] {
+/** Promote only same-origin file links Mail writes on their own lines in a message. */
+export function linkedFilesInText(text: string, allowedOrigin = globalThis.location?.origin): string[] {
+  if (!allowedOrigin || allowedOrigin === 'null') return []
   const links = new Set<string>()
   for (const line of text.split(/\r?\n/)) {
     const candidate = line.trim()
     if (!/^https?:\/\/\S+\/file-link#token=[a-f0-9]{64}$/.test(candidate)) continue
     try {
       const url = new URL(candidate)
-      if (url.pathname === '/file-link' && !url.search && !url.username && !url.password) links.add(url.href)
+      if (url.origin === allowedOrigin && url.pathname === '/file-link' && !url.search && !url.username && !url.password) links.add(url.href)
     }
     catch { /* Leave malformed URLs as plain text. */ }
     if (links.size >= 20) break

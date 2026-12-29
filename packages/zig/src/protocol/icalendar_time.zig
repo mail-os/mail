@@ -198,6 +198,16 @@ const Yearly = struct {
         }
         if (!yearly) return error.UnsupportedTimezone;
         if (result.count != null and result.until != null) return error.UnsupportedTimezone;
+        if (result.month) |month| {
+            if (result.month_day) |day| {
+                const max_day: i8 = switch (month) {
+                    2 => 29,
+                    4, 6, 9, 11 => 30,
+                    else => 31,
+                };
+                if (day > max_day or day < -max_day) return error.UnsupportedTimezone;
+            }
+        }
         if (result.weekday) |weekday| {
             if (weekday.ordinal == 0 and result.month_day == null) return error.UnsupportedTimezone;
             if (weekday.ordinal != 0 and result.month == null) return error.UnsupportedTimezone;
@@ -278,8 +288,10 @@ pub const Zone = struct {
     pub fn parse(a: Allocator, component: icalendar.Component) !Zone {
         var rules: std.ArrayList(Observance) = .empty;
         for (try icalendar.childComponents(a, component)) |child| {
-            if (std.ascii.eqlIgnoreCase(child.name, "STANDARD") or std.ascii.eqlIgnoreCase(child.name, "DAYLIGHT"))
+            if (std.ascii.eqlIgnoreCase(child.name, "STANDARD") or std.ascii.eqlIgnoreCase(child.name, "DAYLIGHT")) {
+                if (rules.items.len >= 64) return error.UnsupportedTimezone;
                 try rules.append(a, try observance(a, child));
+            }
         }
         if (rules.items.len == 0) return error.UnsupportedTimezone;
         return .{ .rules = rules.items };
@@ -397,9 +409,17 @@ pub const Zone = struct {
                 last_year -= @mod(last_year - rule.start.year, yearly.interval);
                 // Find the latest applicable occurrence, including the prior year
                 // when the current year's clock change has not happened yet.
+                // Cap consecutive null-occurrence years so impossible or degenerate
+                // rules cannot scan thousands of years per timestamp lookup.
                 var year = last_year;
+                var consecutive_null: u32 = 0;
                 while (year >= rule.start.year) : (year -= yearly.interval) {
-                    const occurrence = yearly.occurrence(rule.start, year) orelse continue;
+                    const occurrence = yearly.occurrence(rule.start, year) orelse {
+                        consecutive_null += 1;
+                        if (consecutive_null >= 16) break;
+                        continue;
+                    };
+                    consecutive_null = 0;
                     const local = occurrence.epoch();
                     if (local < rule.start.epoch()) break;
                     if (yearly.until) |until| {

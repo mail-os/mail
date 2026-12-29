@@ -57,7 +57,9 @@ restic --no-cache backup \
   "${inputs[@]}"
 
 restic --no-cache forget \
+  --group-by host,tags \
   --tag mail \
+  --tag production \
   --keep-daily 7 \
   --keep-weekly 5 \
   --keep-monthly 12 \

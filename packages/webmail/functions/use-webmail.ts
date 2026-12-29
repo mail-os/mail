@@ -259,7 +259,11 @@ export function useWebmail(ports: WebmailPorts) {
     mfaSettings.closeMfaSettings()
     fileSharing.closeFileLinkManager()
     replyBatch.closeReplyBatch()
-    contactBook.closeContacts()
+    closeContacts()
+    ports.shortcutsDialog.current?.close()
+    ports.collectionsDialog.current?.close()
+    ports.confirmation.current?.close()
+    ports.password.current?.close()
     forwardingSettings.clearForwarding()
     retentionSettings.clearRetention()
     externalSenderSettings.clearExternalAddresses()
@@ -282,6 +286,8 @@ export function useWebmail(ports: WebmailPorts) {
       checked.set([])
       undoAction.set(null)
       pendingSend.set(null)
+      confirmation.set('')
+      shortcutsOpen.set(false)
       settings.set(false)
     })
   }
@@ -349,6 +355,14 @@ export function useWebmail(ports: WebmailPorts) {
     ports.nextTick(() => { if (contactBook.contactsOpen() && !ports.contactsDialog.current?.open) ports.contactsDialog.current?.showModal() })
     await contactBook.loadContacts()
   }
+  function closeContacts(): void {
+    ports.contactsDialog.current?.close()
+    contactBook.closeContacts()
+  }
+  async function settleDraft(): Promise<void> {
+    if (draft.saving()) await draft.flush()
+    if (hasComposition()) await draft.flushAll()
+  }
   async function composeSavedCard(): Promise<void> {
     const addresses = contactBook.savedContactRecipients()
     if (addresses.length === 0) {
@@ -358,10 +372,10 @@ export function useWebmail(ports: WebmailPorts) {
     if (sending() || mutating() || contactBook.contactsBusy()) return
     contactBook.contactsBusy.set(true)
     try {
-      if (hasComposition()) await draft.flushAll()
+      await settleDraft()
       await writing.loadWritingLibrary()
       if (destroyed || !user() || authExpired()) return
-      contactBook.closeContacts()
+      closeContacts()
       resetComposition()
       recipientEditor.restore({ to: addresses, cc: [], bcc: [] }, { to: '', cc: '', bcc: '' })
       title.set('New message')
@@ -403,7 +417,7 @@ export function useWebmail(ports: WebmailPorts) {
     if (Object.values(draftRecipients.recipientInputs).some(Boolean)) return null
     return (['to', 'cc', 'bcc'] as const).every(field => JSON.stringify(draftRecipients[field]) === JSON.stringify(review[field])) ? review : null
   })
-  const draft = useDraftAutosave({ snapshot: content, hasContent: hasComposition, active: () => composing() && !sending(), blocked: () => attachmentEditor.attachmentPending() || fileSharing.fileLinkUploading() || authExpired(), save: payload => api<DraftAck>('/webmail/api/drafts', { method: 'POST', body: JSON.stringify(payload) }) })
+  const draft = useDraftAutosave({ snapshot: content, hasContent: hasComposition, active: () => composing() && !sending() && !confirming(), blocked: () => attachmentEditor.attachmentPending() || fileSharing.fileLinkUploading() || authExpired(), save: payload => api<DraftAck>('/webmail/api/drafts', { method: 'POST', body: JSON.stringify(payload) }) })
   const hasUnsavedChanges = derived(() => draft.dirty() || attachmentEditor.attachmentPending() || fileSharing.fileLinkUploading())
   const saveStatus = derived(() => {
     if (attachmentEditor.attachments().some(item => item.status === 'loading')) return 'Loading forwarded attachments…'
@@ -817,6 +831,7 @@ export function useWebmail(ports: WebmailPorts) {
     await privateMail.loadPrivateCollections()
   }
   function closeCollectionManager(): void {
+    ports.collectionsDialog.current?.close()
     privateMail.collectionsOpen.set(false)
     privateMail.clearCollectionEditor()
   }
@@ -1391,6 +1406,7 @@ export function useWebmail(ports: WebmailPorts) {
     ports.nextTick(() => { if (shortcutsOpen() && !ports.shortcutsDialog.current?.open) ports.shortcutsDialog.current?.showModal() })
   }
   function closeShortcuts(): void {
+    ports.shortcutsDialog.current?.close()
     shortcutsOpen.set(false)
     const trigger = shortcutsTrigger
     shortcutsTrigger = null
@@ -1480,8 +1496,7 @@ export function useWebmail(ports: WebmailPorts) {
   async function closeComposer(): Promise<void> {
     if (sending() || sendUncertain() || fileSharing.fileLinkUploading()) return
     try {
-      if (draft.saving()) await draft.flush()
-      if (hasComposition()) await draft.flushAll()
+      await settleDraft()
       hideComposer()
       if (selected()?.folder === 'Drafts') closeReader()
       await refresh(true)
@@ -1490,7 +1505,7 @@ export function useWebmail(ports: WebmailPorts) {
   }
   async function compose(mode = 'new'): Promise<void> {
     if (mode === 'new' && hasComposition()) { showComposer(); return }
-    try { if (hasComposition()) await draft.flushAll() }
+    try { await settleDraft() }
     catch (cause) { composeError.set(errorMessage(cause)); showComposer(); return }
     const original = selected()
     await writing.loadWritingLibrary()
@@ -1597,7 +1612,7 @@ export function useWebmail(ports: WebmailPorts) {
   async function editDraft(): Promise<void> {
     const message = selected()
     if (!message || message.folder !== 'Drafts') return
-    if (hasComposition()) { try { await draft.flushAll() } catch (cause) { composeError.set(errorMessage(cause)); showComposer(); return } }
+    if (draft.saving() || hasComposition()) { try { await settleDraft() } catch (cause) { composeError.set(errorMessage(cause)); showComposer(); return } }
     try {
       const document = await api<DraftDocument>(`/webmail/api/drafts?uid=${message.uid}`)
       if (document.state !== 'saved') throw new Error('This draft is queued for sending. Undo Send from Outbox before editing it.')
@@ -1745,7 +1760,19 @@ export function useWebmail(ports: WebmailPorts) {
       notice.set('Send status confirmed. Check Outbox for its delivery result.')
       await refreshOutbox(true)
     }
-    catch (cause) { composeError.set(errorMessage(cause)) }
+    catch (cause) {
+      if (cause instanceof MailApiError && cause.status < 500) {
+        lastQueuedPayload = null
+        sendUncertain.set(false)
+      }
+      if (cause instanceof MailApiError && cause.code === 'external_review_required') reviewedExternalSend.set(null)
+      if (cause instanceof MailApiError && ['sender_identity_unavailable', 'external_sender_unavailable'].includes(cause.code)) {
+        reviewedExternalSend.set(null)
+        senderError.set(errorMessage(cause))
+        void loadSenderIdentities()
+      }
+      else composeError.set(errorMessage(cause))
+    }
     finally { sending.set(false) }
   }
   async function refreshOutbox(force = false): Promise<void> {
@@ -1838,7 +1865,7 @@ export function useWebmail(ports: WebmailPorts) {
     cancelling.set(true)
     error.set('')
     try {
-      if (edit && hasComposition()) await draft.flushAll()
+      if (edit) await settleDraft()
       const cancelled = await api<OutboxItem>(`/webmail/api/outbox/${id}`, { method: 'DELETE' })
       if (pendingSend()?.id === id) pendingSend.set(null)
       outbox.set(outbox().filter(item => item.id !== id))
@@ -1848,7 +1875,7 @@ export function useWebmail(ports: WebmailPorts) {
         if (!outboxView()) await refresh(true)
         return
       }
-      if (hasComposition()) await draft.flushAll()
+      await settleDraft()
       let document: DraftDocument | null = null
       let metadata: MessageDetail | null = null
       if (cancelled.message.draftUid) {
@@ -1873,7 +1900,7 @@ export function useWebmail(ports: WebmailPorts) {
   function reviewUnknown(id: string): void { reviewedOutboxId = id; showConfirmation('retry-unknown') }
   async function retryOutbox(id: string, reviewed = false): Promise<void> {
     try {
-      if (hasComposition()) await draft.flushAll()
+      await settleDraft()
       let item = await api<OutboxItem>(`/webmail/api/outbox/${id}`)
       if (item.calendarRsvp) throw new Error('Open the invitation to retry this RSVP.')
       if (!['failed', 'partial', 'cancelled', 'unknown'].includes(item.state)) throw new Error('This message is already queued or delivered.')
@@ -1913,7 +1940,7 @@ export function useWebmail(ports: WebmailPorts) {
     leavingAccount.set(true)
     accountChangeError.set('')
     try {
-      if (hasComposition()) await draft.flushAll()
+      await settleDraft()
       await api('/webmail/auth/logout', { method: 'POST', body: '{}' })
       clearAccountState()
       ports.navigate('/login', { reload: true })
@@ -1953,6 +1980,7 @@ export function useWebmail(ports: WebmailPorts) {
     ports.nextTick(() => { if (!ports.password.current?.open) ports.password.current?.showModal() })
   }
   function closeAccountSettings(): void {
+    ports.password.current?.close()
     clientCredentials.closeClientPasswords()
     mfaSettings.closeMfaSettings()
     retentionSettings.clearRetention()
@@ -1964,9 +1992,13 @@ export function useWebmail(ports: WebmailPorts) {
     if (newPassword() !== confirmPassword()) { passwordError.set('The new passwords do not match.'); return }
     if (newPassword().length < 12) { passwordError.set('Use at least 12 characters.'); return }
     savingPassword.set(true)
-    try { if (hasComposition()) await draft.flushAll(); await api('/webmail/auth/password', { method: 'POST', body: JSON.stringify({ currentPassword: currentPassword(), newPassword: newPassword() }) }); currentPassword.set(''); newPassword.set(''); confirmPassword.set(''); ports.navigate('/login', { reload: true }) }
+    try { await settleDraft(); await api('/webmail/auth/password', { method: 'POST', body: JSON.stringify({ currentPassword: currentPassword(), newPassword: newPassword() }) }); currentPassword.set(''); newPassword.set(''); confirmPassword.set(''); ports.navigate('/login', { reload: true }) }
     catch (cause) { passwordError.set(errorMessage(cause)) }
     finally { savingPassword.set(false) }
+  }
+  function closeConfirmation(): void {
+    ports.confirmation.current?.close()
+    confirmation.set('')
   }
   async function confirmAction(): Promise<void> {
     if (confirming()) return
@@ -1974,6 +2006,7 @@ export function useWebmail(ports: WebmailPorts) {
     try {
       if (confirmation() === 'purge') await performBulk('purge', confirmationRefs, 'Trash', true)
       else if (confirmation() === 'discard') {
+        draft.cancel()
         if (draft.saving()) await draft.flush()
         if (draft.uid()) {
           const result = await api<BulkResult>('/webmail/api/bulk', { method: 'POST', body: JSON.stringify({ action: 'trash', messages: [{ uid: draft.uid(), folder: 'Drafts' }] }) })
@@ -1984,7 +2017,7 @@ export function useWebmail(ports: WebmailPorts) {
       }
       else if (confirmation() === 'reload-draft') await reloadSavedDraft()
       else if (confirmation() === 'retry-unknown' && reviewedOutboxId) await retryOutbox(reviewedOutboxId, true)
-      confirmation.set('')
+      closeConfirmation()
     }
     catch (cause) { composeError.set(errorMessage(cause)) }
     finally { confirming.set(false) }
@@ -2077,7 +2110,7 @@ export function useWebmail(ports: WebmailPorts) {
     draft.destroy()
     continuous.closeReadingView()
     privateMail.closePrivate()
-    contactBook.closeContacts()
+    closeContacts()
     snapshots.closeSnapshots()
     teamThreads.closeTeamThreads()
     assistantGrants.closeAssistant()
@@ -2089,7 +2122,7 @@ export function useWebmail(ports: WebmailPorts) {
     inboxRules.reset()
     selectionEffect()
   }
-  return { linkedView, user, folders, folder, messages, threads, expandedThreads, selected, loading, refreshing, listError, readerError, readerTarget, reading, readingLoading, mutating, error, notice, query, activeQuery, appliedSearchAll, filterLocation, filterSender, filterRecipient, filterFilename, libraryView, libraryFiles, indexProgress, filterAfter, filterBefore, filterStatus, filterFlagged, filterAttachments, filtersOpen, filterActive, conversations, page, total, matchingTotal, moveTo, showHtml, formattedReader, remoteImagesAllowed, checked, checkedKeys, selectedCount, isJunkFolder, readerJunkAction, selectionJunkAction, allChecked, someChecked, undoAction, undoRemaining, readingBatch, triageBusy, unreadAvailable, shortcutsOpen, triageShortcuts, pendingSend, sendRemaining, outbox, outboxCount, outboxCounts, outboxSection, outboxViews, outboxEmpty, outboxPageNumber, outboxNext, outboxLoading, outboxError, outboxView, cancelling, authExpired, currentFolderName, now, composing, title, sharedReply, senderId, senderIdentities, missingSender, senderStatus, chooseSender, externalSender, externalSendReview, cancelExternalReview, subject, body, showCc, showBcc, sending, sendUncertain, composeError, hasComposition, hasUnsavedChanges, saveStatus, savingDraft: draft.saving, draftError: draft.error, draftConflict: draft.conflict, sendDelay, sendDelayOptions, scheduleOpen, scheduleDate, scheduleZone, chooseSendTime, settings, currentPassword, newPassword, confirmPassword, passwordError, savingPassword, confirmation, confirming, limits, ...senderReview, ...notifications, ...privateMail, ...contactBook, showContacts, composeSavedCard, collectionView, collectionId, canOpenPrivate,
+  return { linkedView, user, folders, folder, messages, threads, expandedThreads, selected, loading, refreshing, listError, readerError, readerTarget, reading, readingLoading, mutating, error, notice, query, activeQuery, appliedSearchAll, filterLocation, filterSender, filterRecipient, filterFilename, libraryView, libraryFiles, indexProgress, filterAfter, filterBefore, filterStatus, filterFlagged, filterAttachments, filtersOpen, filterActive, conversations, page, total, matchingTotal, moveTo, showHtml, formattedReader, remoteImagesAllowed, checked, checkedKeys, selectedCount, isJunkFolder, readerJunkAction, selectionJunkAction, allChecked, someChecked, undoAction, undoRemaining, readingBatch, triageBusy, unreadAvailable, shortcutsOpen, triageShortcuts, pendingSend, sendRemaining, outbox, outboxCount, outboxCounts, outboxSection, outboxViews, outboxEmpty, outboxPageNumber, outboxNext, outboxLoading, outboxError, outboxView, cancelling, authExpired, currentFolderName, now, composing, title, sharedReply, senderId, senderIdentities, missingSender, senderStatus, chooseSender, externalSender, externalSendReview, cancelExternalReview, subject, body, showCc, showBcc, sending, sendUncertain, composeError, hasComposition, hasUnsavedChanges, saveStatus, savingDraft: draft.saving, draftError: draft.error, draftConflict: draft.conflict, sendDelay, sendDelayOptions, scheduleOpen, scheduleDate, scheduleZone, chooseSendTime, settings, currentPassword, newPassword, confirmPassword, passwordError, savingPassword, confirmation, confirming, limits, ...senderReview, ...notifications, ...privateMail, ...contactBook, showContacts, closeContacts, composeSavedCard, collectionView, collectionId, canOpenPrivate,
     inboxRules, createEventLink, canRespondToInvitation, respondToInvitation, rsvpBusy, rsvpError,
     ...snapshots, canShareSnapshot, shareMessageSnapshot, shareSelectedSnapshot,
     ...teamThreads, shareWithTeam, shareCollectionWithTeam,
@@ -2101,7 +2134,7 @@ export function useWebmail(ports: WebmailPorts) {
     toggleReadingCard: continuous.toggleReadingCard, openReadingCard: continuous.openReadingCard, nextReadingCard: continuous.nextReadingCard,
     toggleReadingImages: continuous.toggleReadingImages, archiveReadingCard: continuous.archiveReadingCard,
     startReadingView, openReadingMessage, readingViewLimit,
-    showCollectionManager, closeCollectionManager, selectCollection, confirmCollectionDeletion, savePrivateLabel, setPrivateMembership, groupSelected, displaySubject, changeNotificationRule, ...recipientEditor, ...attachmentEditor, ...recoverySettings, ...clientCredentials, ...mfaSettings, ...forwardingSettings, ...retentionSettings, ...externalSenderSettings, ...vacationSettings, ...writing, snippetChoice, signatureChoice, insertSnippet, insertSignature, attentionViews, attentionView, followUpFocused, attentionSaving, attentionSchedule, attentionDate, attentionZone, dueReminders, replyContext, clearFollowUp, selectAttention, nextFollowUp, changeAttention, startAttentionSchedule, saveAttentionSchedule, deadlineLabel, categoryList, newsletterExpanded, readerExpanded, receiptFull, receiptCompact, receiptPreview, senderLabel, sortingSettings, sortingSaving, sortingError, toggleAutomaticSorting, placementText, categoryRule, categoryRuleSaving, saveCategoryRule, showSenderReview, openReviewMessage, reviewMessage, refresh, loadMessages, selectFolder, search, clearSearch, changeConversationView, turnPage, toggleThread, toggleSelection, toggleAll, toggleThreadSelection, threadChecked, threadPartial, clearSelection, openListMessage, openAttachmentMessage, showAttachmentLibrary, retryReader, closeReader, nextUnread, readSelection, advanceBatch, triageAndNext, bulkAction, selectedAction, undoLastAction, showShortcuts, closeShortcuts, handleShortcut, compose, closeComposer, editDraft, saveDraft, attachFiles, dropAttachments, saveSendPreference, send, confirmPendingSend, showOutbox, refreshOutbox, selectOutboxView, turnOutboxPage, cancelSend, retryOutbox, leaveAccount, leavingAccount, accountChangeError, showSettings, closeAccountSettings, changePassword, showConfirmation, confirmAction, saveDraftCopy: draft.saveCopy, mount, resume, tick, preventUnload, destroy, messageIdentity, messagePageSize, folderName, shortDate, fullDate, readableBytes, attachmentPath }
+    showCollectionManager, closeCollectionManager, selectCollection, confirmCollectionDeletion, savePrivateLabel, setPrivateMembership, groupSelected, displaySubject, changeNotificationRule, ...recipientEditor, ...attachmentEditor, ...recoverySettings, ...clientCredentials, ...mfaSettings, ...forwardingSettings, ...retentionSettings, ...externalSenderSettings, ...vacationSettings, ...writing, snippetChoice, signatureChoice, insertSnippet, insertSignature, attentionViews, attentionView, followUpFocused, attentionSaving, attentionSchedule, attentionDate, attentionZone, dueReminders, replyContext, clearFollowUp, selectAttention, nextFollowUp, changeAttention, startAttentionSchedule, saveAttentionSchedule, deadlineLabel, categoryList, newsletterExpanded, readerExpanded, receiptFull, receiptCompact, receiptPreview, senderLabel, sortingSettings, sortingSaving, sortingError, toggleAutomaticSorting, placementText, categoryRule, categoryRuleSaving, saveCategoryRule, showSenderReview, openReviewMessage, reviewMessage, refresh, loadMessages, selectFolder, search, clearSearch, changeConversationView, turnPage, toggleThread, toggleSelection, toggleAll, toggleThreadSelection, threadChecked, threadPartial, clearSelection, openListMessage, openAttachmentMessage, showAttachmentLibrary, retryReader, closeReader, nextUnread, readSelection, advanceBatch, triageAndNext, bulkAction, selectedAction, undoLastAction, showShortcuts, closeShortcuts, handleShortcut, compose, closeComposer, editDraft, saveDraft, attachFiles, dropAttachments, saveSendPreference, send, confirmPendingSend, showOutbox, refreshOutbox, selectOutboxView, turnOutboxPage, cancelSend, retryOutbox, leaveAccount, leavingAccount, accountChangeError, showSettings, closeAccountSettings, changePassword, showConfirmation, closeConfirmation, confirmAction, saveDraftCopy: draft.saveCopy, mount, resume, tick, preventUnload, destroy, messageIdentity, messagePageSize, folderName, shortDate, fullDate, readableBytes, attachmentPath }
 }
 
 function errorMessage(cause: unknown): string { return cause instanceof Error ? cause.message : 'Something went wrong. Please try again.' }

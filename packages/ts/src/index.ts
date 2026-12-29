@@ -159,18 +159,18 @@ export function configToEnv(config: MailServerConfig): Record<string, string> {
   const env: Record<string, string> = {}
 
   if (config.host) env.SMTP_HOST = config.host
-  if (config.port) env.SMTP_PORT = String(config.port)
+  if (config.port !== undefined) env.SMTP_PORT = String(config.port)
   if (config.hostname) env.SMTP_HOSTNAME = config.hostname
   if (config.enableTls !== undefined) env.SMTP_ENABLE_TLS = String(config.enableTls)
   if (config.tlsCert) env.SMTP_TLS_CERT = config.tlsCert
   if (config.tlsKey) env.SMTP_TLS_KEY = config.tlsKey
   if (config.enableAuth !== undefined) env.SMTP_ENABLE_AUTH = String(config.enableAuth)
   if (config.dbPath) env.SMTP_DB_PATH = config.dbPath
-  if (config.maxConnections) env.SMTP_MAX_CONNECTIONS = String(config.maxConnections)
-  if (config.maxMessageSize) env.SMTP_MAX_MESSAGE_SIZE = String(config.maxMessageSize)
-  if (config.maxRecipients) env.SMTP_MAX_RECIPIENTS = String(config.maxRecipients)
-  if (config.rateLimitPerIp) env.SMTP_RATE_LIMIT_PER_IP = String(config.rateLimitPerIp)
-  if (config.rateLimitPerUser) env.SMTP_RATE_LIMIT_PER_USER = String(config.rateLimitPerUser)
+  if (config.maxConnections !== undefined) env.SMTP_MAX_CONNECTIONS = String(config.maxConnections)
+  if (config.maxMessageSize !== undefined) env.SMTP_MAX_MESSAGE_SIZE = String(config.maxMessageSize)
+  if (config.maxRecipients !== undefined) env.SMTP_MAX_RECIPIENTS = String(config.maxRecipients)
+  if (config.rateLimitPerIp !== undefined) env.SMTP_RATE_LIMIT_PER_IP = String(config.rateLimitPerIp)
+  if (config.rateLimitPerUser !== undefined) env.SMTP_RATE_LIMIT_PER_USER = String(config.rateLimitPerUser)
   if (config.logLevel) env.SMTP_LOG_LEVEL = config.logLevel
   if (config.enableJsonLogging !== undefined) env.SMTP_ENABLE_JSON_LOGGING = String(config.enableJsonLogging)
   if (config.mailboxPath) env.SMTP_MAILBOX_PATH = config.mailboxPath
@@ -298,6 +298,8 @@ export class MailAdminClient {
       ...init,
       headers: this.headers(mutating, init.headers),
       signal: this.signal(init.signal),
+      redirect: 'error',
+      cache: 'no-store',
     })
     const body = await this.readBody(response)
     if (mutating && response.status === 403 && !retriedCsrf) {
@@ -318,7 +320,9 @@ export class MailAdminClient {
     const query = new URLSearchParams()
     if (options.offset !== undefined) query.set('offset', String(options.offset))
     if (options.limit !== undefined) query.set('limit', String(options.limit))
-    const result = await this.request<{ users: MailboxUser[], total?: number, count?: number }>(`/api/users${query.size ? `?${query}` : ''}`)
+    const result = await this.request<{ users?: MailboxUser[], total?: number, count?: number }>(`/api/users${query.size ? `?${query}` : ''}`)
+    if (!result || typeof result !== 'object' || !Array.isArray(result.users))
+      throw new MailAdminError(502, 'Mail admin returned an invalid mailbox list payload', result)
     return { users: result.users, total: result.total ?? result.count ?? result.users.length }
   }
 
@@ -378,7 +382,8 @@ export class MailAdminClient {
       throw new TypeError(`Invalid mail domain: ${domain}`)
     const config = await this.getConfig()
     const current = Array.isArray(config.extra_local_domains) ? config.extra_local_domains.map(String) : []
-    if (current.includes(normalized)) return { domain: normalized, configured: false }
+    if (current.some(existing => existing.trim().toLowerCase() === normalized))
+      return { domain: normalized, configured: false }
     await this.updateConfig({ extra_local_domains: [...current, normalized] })
     return { domain: normalized, configured: true }
   }
