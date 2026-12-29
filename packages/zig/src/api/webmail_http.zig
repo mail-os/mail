@@ -1023,7 +1023,9 @@ fn serveAsset(conn: *webmail_tls.Stream, arena: std.mem.Allocator, body: []const
         // A reset page carries its token in the URL fragment; no link on any
         // page should hand the URL to another site.
         try w.writeAll("Referrer-Policy: no-referrer\r\n");
-        try w.writeAll("Content-Security-Policy: default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'\r\n");
+        // The stx runtime compiles template bindings with `new Function`, so
+        // these pages stay blank without 'unsafe-eval'.
+        try w.writeAll("Content-Security-Policy: default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'\r\n");
     } else {
         try w.writeAll("Cache-Control: public, max-age=3600\r\n");
     }
