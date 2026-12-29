@@ -143,6 +143,10 @@ pub fn build(b: *std.Build) void {
 
     const test_filter = b.option([]const u8, "test-filter", "Run tests matching this substring");
 
+    // The coverage job runs the test programs itself: tracing `zig build test`
+    // would measure the build runner rather than the tests it starts.
+    const test_bins_step = b.step("test-bins", "Install the unit and RFC test programs to zig-out/test-bin");
+
     // Add tests for each module
     const test_files = [_][]const u8{
         "src/security_test.zig",
@@ -218,6 +222,7 @@ pub fn build(b: *std.Build) void {
 
         const run_unit_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit_tests.step);
+        installTestProgram(b, test_bins_step, unit_tests, test_file);
     }
 
     // RFC compliance tests
@@ -252,6 +257,7 @@ pub fn build(b: *std.Build) void {
 
         const run_compliance_tests = b.addRunArtifact(compliance_tests);
         rfc_test_step.dependOn(&run_compliance_tests.step);
+        installTestProgram(b, test_bins_step, compliance_tests, test_file);
     }
 
     // End-to-end tests
@@ -387,6 +393,16 @@ fn sqliteModule(
 }
 
 /// Link platform-specific libraries
+/// Install one test program under a name that says which file it came from.
+fn installTestProgram(b: *std.Build, step: *std.Build.Step, program: *std.Build.Step.Compile, source: []const u8) void {
+    const name = b.dupe(std.fs.path.stem(source));
+    const install = b.addInstallArtifact(program, .{
+        .dest_dir = .{ .override = .{ .custom = "test-bin" } },
+        .dest_sub_path = name,
+    });
+    step.dependOn(&install.step);
+}
+
 fn linkPlatformLibraries(exe: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
     const target_query = target.query;
     const os_tag = target_query.os_tag orelse .linux;
