@@ -493,9 +493,9 @@ pub const DiscordHealthMonitor = struct {
         }
         const res = std.process.run(allocator, io_compat.getIo(), .{
             .argv = &.{
-                "curl",         "-s",        "-m", "10",                             "-o",         "/dev/null",
-                "--proto",      "=https",    "-X", "POST",                           "-H",         "Content-Type: application/json",
-                "--data-raw",   json,        "--", webhook_url,
+                "curl",       "-s",     "-m", "10",        "-o", "/dev/null",
+                "--proto",    "=https", "-X", "POST",      "-H", "Content-Type: application/json",
+                "--data-raw", json,     "--", webhook_url,
             },
         }) catch |err| {
             logger.err("Failed to post Discord webhook: {}", .{err});
