@@ -565,8 +565,14 @@ def check_imap(test):
         assert test.bytes(mailbox) == 4 * size
         assert_imap(imap.append("tmp", None, None, raw), "NO", b"[OVERQUOTA]")
 
+        # A full mailbox refuses the message before the client sends any of it.
+        imap.send(f"FULL APPEND INBOX {{{size}}}\r\n".encode())
+        reply = imap.readline()
+        assert reply.startswith(b"FULL NO [OVERQUOTA]"), reply
+
         # Accept the literal handshake before changing the account. The final
         # tagged result must use the new state and leave the stream in sync.
+        test.provision("imap", quota=5 * size)
         imap.send(f"QUOTA APPEND INBOX {{{size}}}\r\n".encode())
         assert imap.readline().startswith(b"+")
         test.provision("imap", quota=5 * size, enabled=False)
