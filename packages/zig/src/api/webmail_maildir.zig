@@ -32,6 +32,7 @@ const html_text = @import("../antispam/html_text.zig");
 const mime_lib = @import("../message/mime.zig").lib;
 const webmail_mime = @import("webmail_mime.zig");
 const thread_ids = @import("../message/thread_ids.zig");
+const message_date = @import("../message/date.zig");
 const maildir_index = @import("../search/maildir_index.zig");
 const ascii_compat = @import("ascii-compat");
 const fs_compat = @import("../core/fs_compat.zig");
@@ -916,55 +917,12 @@ pub fn flagsForUid(allocator: std.mem.Allocator, db: *database.Database, user: [
     return flagsFrom(ref.name);
 }
 
-/// RFC 5322 numeric-offset dates, with arrival-time fallback for malformed or
-/// obsolete dates. Filters and ordering use the same timestamp.
+/// The time in the Date field, or the arrival time when it is malformed.
+/// Filters and ordering use the same timestamp.
 pub fn messageTimestamp(date: []const u8, filename: []const u8) i64 {
-    if (parseDate(date)) |stamp| return stamp;
+    if (message_date.parse(date)) |stamp| return stamp;
     const arrival = imap.parseMessageSortKey(filename);
     return if (arrival > 10_000_000_000) @divTrunc(arrival, 1000) else arrival;
-}
-
-fn parseDate(date: []const u8) ?i64 {
-    var words: [10][]const u8 = undefined;
-    var count: usize = 0;
-    var it = std.mem.tokenizeAny(u8, date, " ,:\t\r\n");
-    while (it.next()) |word| {
-        if (count == words.len) break;
-        words[count] = word;
-        count += 1;
-    }
-    if (count < 7) return null;
-    const start: usize = if (std.ascii.isDigit(words[0][0])) 0 else 1;
-    if (count < start + 7) return null;
-    const day = std.fmt.parseInt(i64, words[start], 10) catch return null;
-    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-    var month: i64 = 0;
-    for (months, 0..) |name, index| if (std.ascii.eqlIgnoreCase(name, words[start + 1])) {
-        month = @intCast(index + 1);
-        break;
-    };
-    var year = std.fmt.parseInt(i64, words[start + 2], 10) catch return null;
-    if (year < 100) year += if (year < 50) @as(i64, 2000) else @as(i64, 1900);
-    const hour = std.fmt.parseInt(i64, words[start + 3], 10) catch return null;
-    const minute = std.fmt.parseInt(i64, words[start + 4], 10) catch return null;
-    const second = std.fmt.parseInt(i64, words[start + 5], 10) catch return null;
-    if (month < 1 or year < 1601 or year > 9999 or day < 1 or hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60) return null;
-    const month_days = [_]i64{ 31, if (@mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0)) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (day > month_days[@intCast(month - 1)]) return null;
-    const zone = words[start + 6];
-    var offset: i64 = 0;
-    if (zone.len == 5 and (zone[0] == '+' or zone[0] == '-')) {
-        const zh = std.fmt.parseInt(i64, zone[1..3], 10) catch return null;
-        const zm = std.fmt.parseInt(i64, zone[3..5], 10) catch return null;
-        if (zh > 23 or zm > 59) return null;
-        offset = (zh * 60 + zm) * 60 * (if (zone[0] == '-') @as(i64, -1) else @as(i64, 1));
-    } else if (!std.ascii.eqlIgnoreCase(zone, "GMT") and !std.ascii.eqlIgnoreCase(zone, "UT") and !std.ascii.eqlIgnoreCase(zone, "Z")) return null;
-    year -= if (month <= 2) @as(i64, 1) else @as(i64, 0);
-    const era = @divFloor(year, 400);
-    const yoe = year - era * 400;
-    const m = month + (if (month > 2) @as(i64, -3) else @as(i64, 9));
-    const days = era * 146097 + yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + @divFloor(153 * m + 2, 5) + day - 1 - 719468;
-    return days * 86400 + hour * 3600 + minute * 60 + second - offset;
 }
 
 /// Load one message's full detail by UID.
