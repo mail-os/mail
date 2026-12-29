@@ -607,7 +607,7 @@ describe('decoders', () => {
     expect(performance.now() - t0).toBeLessThan(200)
   })
 
-  it('returns ArrayBuffer for calendar attachments and preserves quote depth in format=flowed', async () => {
+  it('returns Uint8Array for calendar attachments like postal-mime and preserves quote depth in format=flowed', async () => {
     const icsEmail = await parseEmail(crlf([
       'Content-Type: multipart/mixed; boundary="b"',
       '',
@@ -618,7 +618,7 @@ describe('decoders', () => {
       'END:VCALENDAR',
       '--b--',
     ]))
-    expect(icsEmail.attachments[0]?.content).toBeInstanceOf(ArrayBuffer)
+    expect(icsEmail.attachments[0]?.content).toBeInstanceOf(Uint8Array)
 
     const flowed = await parseEmail(crlf([
       'Content-Type: text/plain; format=flowed; charset=utf-8',
