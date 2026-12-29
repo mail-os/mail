@@ -151,73 +151,7 @@ fn parseRecipientHeader(a: std.mem.Allocator, raw: []const u8, out: *std.ArrayLi
     }
     if (quoted or escaped or comment_depth != 0) return error.InvalidAddress;
 
-    // Split on ';' to unwrap RFC 5322 group lists ("Group: a@b, c@d;")
-    var pos: usize = 0;
-    const text = clean.items;
-    while (pos < text.len) {
-        var q = false;
-        var esc = false;
-        var colon_idx: ?usize = null;
-        var semi_idx: ?usize = null;
-        var i = pos;
-        while (i < text.len) : (i += 1) {
-            const c = text[i];
-            if (esc) {
-                esc = false;
-                continue;
-            }
-            if (q and c == '\\') {
-                esc = true;
-                continue;
-            }
-            if (c == '"') {
-                q = !q;
-                continue;
-            }
-            if (!q) {
-                if (c == ':' and colon_idx == null) colon_idx = i;
-                if (c == ';') {
-                    semi_idx = i;
-                    break;
-                }
-            }
-        }
-        if (colon_idx != null and semi_idx != null and colon_idx.? < semi_idx.?) {
-            // Preserve any standalone recipients preceding the group name, e.g.
-            // "alice@example.com, Team: bob@example.com;".
-            var last_comma: ?usize = null;
-            var pq = false;
-            var pesc = false;
-            var j = pos;
-            while (j < colon_idx.?) : (j += 1) {
-                const c = text[j];
-                if (pesc) {
-                    pesc = false;
-                    continue;
-                }
-                if (pq and c == '\\') {
-                    pesc = true;
-                    continue;
-                }
-                if (c == '"') {
-                    pq = !pq;
-                    continue;
-                }
-                if (!pq and c == ',') last_comma = j;
-            }
-            if (last_comma) |comma| {
-                const before_group = std.mem.trim(u8, text[pos..comma], " \t");
-                if (before_group.len > 0) try addresses.appendMailboxes(a, before_group, out);
-            }
-            const members = std.mem.trim(u8, text[colon_idx.? + 1 .. semi_idx.?], " \t");
-            if (members.len > 0) try addresses.appendMailboxes(a, members, out);
-            pos = semi_idx.? + 1;
-            while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == ',')) pos += 1;
-        } else {
-            try addresses.appendMailboxes(a, text[pos..], out);
-            break;
-        }
-    }
+    try addresses.appendMailboxes(a, clean.items, out);
 }
 
 pub fn render(a: std.mem.Allocator, author: []const u8, to: []const u8, subject: []const u8, body: []const u8, parent: ?[]const u8, now: i64) ![]const u8 {

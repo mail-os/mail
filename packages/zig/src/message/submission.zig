@@ -1,6 +1,7 @@
 //! Extract one unambiguous author for authenticated SMTP submission.
 //! Inbound messages and forwarding keep their existing author semantics.
 const std = @import("std");
+const address_header = @import("address_header.zig");
 
 pub fn validMailbox(value: []const u8) bool {
     const at = std.mem.indexOfScalar(u8, value, '@') orelse return false;
@@ -138,29 +139,34 @@ pub fn prepareClientMime(a: std.mem.Allocator, raw: []const u8, sender: []const 
     return error.InvalidMime;
 }
 
+/// Add each address of an address list, including the members of groups such
+/// as "Team: a@example.com, b@example.com;" or "undisclosed-recipients:;".
 pub fn appendMailboxes(a: std.mem.Allocator, list: []const u8, out: *std.ArrayList([]const u8)) !void {
-    var start: usize = 0;
-    var quoted = false;
-    var escaped = false;
-    for (list, 0..) |byte, index| {
-        if (escaped) {
-            escaped = false;
+    if (std.mem.trim(u8, list, " \t").len == 0) return;
+    var parts: address_header.Iterator = .{ .value = list };
+    var in_group = false;
+    var may_be_empty = false;
+    while (parts.next()) |part| {
+        const text = std.mem.trim(u8, part.text, " \t");
+        if (part.separator == ':') {
+            if (in_group or text.len == 0) return error.InvalidAddress;
+            in_group = true;
+            may_be_empty = true;
             continue;
         }
-        if (quoted and byte == '\\') {
-            escaped = true;
-        } else if (byte == '"') {
-            quoted = !quoted;
-        } else if (!quoted and byte == ',') {
-            const address = mailbox(list[start..index]) catch return error.InvalidAddress;
+        if (part.separator == ';' and !in_group) return error.InvalidAddress;
+        if (text.len > 0) {
+            const address = mailbox(text) catch return error.InvalidAddress;
             try out.append(a, try a.dupe(u8, address));
-            start = index + 1;
+            may_be_empty = false;
+        } else if (!may_be_empty) return error.InvalidAddress;
+        // An empty group has no members, and nothing need follow a group.
+        if (part.separator == ';') {
+            in_group = false;
+            may_be_empty = true;
         }
     }
-    if (quoted or escaped) return error.InvalidAddress;
-    if (start == 0 and std.mem.trim(u8, list, " \t").len == 0) return;
-    const address = mailbox(list[start..]) catch return error.InvalidAddress;
-    try out.append(a, try a.dupe(u8, address));
+    if (in_group) return error.InvalidAddress;
 }
 
 /// Bcc lives only in the stored copy. Remove the field and any folded lines
