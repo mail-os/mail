@@ -454,13 +454,22 @@ fn getItem(ctx: *Context, soap: []const u8) !Response {
     defer arena.deinit();
     const aa = arena.allocator();
 
+    const max_items: usize = 100;
+    const max_response_bytes: usize = @max(maxMailBytes(ctx) * 2, 25 * 1024 * 1024);
+
     try buf.appendSlice(a, "<m:GetItemResponse><m:ResponseMessages>");
     var idx: usize = 0;
+    var item_count: usize = 0;
     const needle = "ItemId Id=\"";
     while (std.mem.indexOfPos(u8, soap, idx, needle)) |p| {
         const vstart = p + needle.len;
         const vend = std.mem.indexOfScalarPos(u8, soap, vstart, '"') orelse break;
         const id = soap[vstart..vend];
+        item_count += 1;
+        if (item_count > max_items or buf.items.len >= max_response_bytes) {
+            try buf.appendSlice(a, "<m:GetItemResponseMessage ResponseClass=\"Error\"><m:ResponseCode>ErrorExceededFindCountLimit</m:ResponseCode><m:Items/></m:GetItemResponseMessage>");
+            break;
+        }
         appendItemMessage(&buf, aa, ctx, try xmlUnescape(aa, id)) catch {
             try buf.appendSlice(a, "<m:GetItemResponseMessage ResponseClass=\"Error\"><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:Items/></m:GetItemResponseMessage>");
         };
@@ -661,6 +670,7 @@ fn appendContactItem(buf: *std.ArrayList(u8), aa: std.mem.Allocator, ctx: *Conte
 const FoundMail = struct { path: []const u8, content: []const u8, seen: bool, epoch: i64 };
 
 fn mailboxDirs(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8) ![][]const u8 {
+    try requireReplyMailbox(a, ctx);
     try maildir_path.validate(mailbox);
     if (std.mem.eql(u8, mailbox, "INBOX")) {
         return a.dupe([]const u8, &.{
@@ -709,11 +719,14 @@ fn collectSyncMail(a: std.mem.Allocator, ctx: *Context, folder: FolderDef, out: 
 
 fn readMailFile(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, basename: []const u8) ?FoundMail {
     const dirs = mailboxDirs(a, ctx, mailbox) catch return null;
+    const max_bytes = maxMailBytes(ctx);
     for (dirs) |dir| {
         const files = fs_compat.listEmlFiles(a, dir) catch continue;
         for (files) |fname| {
             if (std.mem.eql(u8, maildirBaseName(fname), basename)) {
                 const path = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, fname }) catch return null;
+                const sz = fs_compat.getFileSize(path) catch return null;
+                if (sz > max_bytes) return null;
                 const content = fs_compat.readFileAlloc(a, path) catch return null;
                 return .{ .path = path, .content = content, .seen = maildirSeen(fname), .epoch = maildirEpoch(basename) };
             }
@@ -1902,24 +1915,25 @@ fn sendSavedItem(a: std.mem.Allocator, ctx: *Context, item: xml.Element, save_co
     const colon = std.mem.indexOfScalar(u8, id, ':') orelse return error.ItemNotFound;
     const mailbox = ewsFolderToMailbox(id[0..colon]);
     const basename = id[colon + 1 ..];
-    const is_draft = std.mem.eql(u8, mailbox, "Drafts");
+    // Only saved drafts may be submitted via SendItem (prevents re-submitting
+    // arbitrary received messages from INBOX/other folders).
+    if (!std.mem.eql(u8, mailbox, "Drafts")) return error.UnsupportedItem;
     const key = if (item.attribute("ChangeKey")) |value| (if (std.mem.eql(u8, value, "ck0")) null else value) else null;
     const found, const draft, const source = blk: {
         ctx.db.lockMailboxes();
         defer ctx.db.unlockMailboxes();
         try requireReplyMailbox(a, ctx);
         const found = readMailFile(a, ctx, mailbox, basename) orelse {
-            if (is_draft and try ews_drafts.replay(ctx.db, ctx.username, basename, key, save_copy)) return;
+            if (try ews_drafts.replay(ctx.db, ctx.username, basename, key, save_copy)) return;
             return error.ItemNotFound;
         };
         const revision = changeKey(found.content);
         if (key) |value| {
             if (!std.mem.eql(u8, value, &revision)) {
-                if (is_draft and try ews_drafts.replay(ctx.db, ctx.username, basename, value, save_copy)) return;
+                if (try ews_drafts.replay(ctx.db, ctx.username, basename, value, save_copy)) return;
                 return error.StaleDraft;
             }
         }
-        if (!is_draft) break :blk .{ found, null, null };
         const identity = try message_refs.fileFingerprint(a, found.path);
         const at = message_refs.location(mailbox, std.fs.path.basename(found.path));
         const reference = (try message_refs.recoverAt(a, ctx.db, ctx.username, at, identity.stamp, &revision)) orelse
@@ -1934,20 +1948,19 @@ fn sendSavedItem(a: std.mem.Allocator, ctx: *Context, item: xml.Element, save_co
         const source = if (save_copy) draftReplySource(a, ctx, found, reference) catch null else null;
         break :blk .{ found, draft, source };
     };
-    if (draft) |saved| if (try submission.replayEwsDraft(a, ctx.db, ctx.username, saved)) return;
-    const split = headerBodySplit(found.content);
-    const headers = found.content[0..split.header_end];
-    var addresses: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ "To", "Cc", "Bcc" }) |field| try collectHeaderAddrs(a, headers, field, &addresses);
-    const recipients = try submission.distinctRecipients(a, &.{addresses.items});
-    const has_bcc = headerValue(a, headers, "Bcc") != null;
-    const native = if (!has_bcc and source != null)
-        try submission.prepareNativeReply(a, ctx.db, ctx.username, found.content, recipients, source.?, ctx.hostname, maxMailBytes(ctx))
+    if (try submission.replayEwsDraft(a, ctx.db, ctx.username, draft)) return;
+    // Sanitize saved draft MIME through prepareClientMime so From: is strictly
+    // bound to ctx.username, Sender/Return-Path/Resent-* are stripped, and all
+    // To/Cc/Bcc headers (including obs-field "Bcc :") are handled uniformly.
+    const prepared = try message_headers.prepareClientMime(a, found.content, ctx.username);
+    const recipients = try submission.distinctRecipients(a, &.{prepared.recipients});
+    const native = if (!prepared.has_bcc and source != null)
+        try submission.prepareNativeReply(a, ctx.db, ctx.username, prepared.archive, recipients, source.?, ctx.hostname, maxMailBytes(ctx))
     else
         null;
-    const archive = if (native) |approved| approved.archive else found.content;
+    const archive = if (native) |approved| approved.archive else prepared.archive;
     try scanMail(ctx, archive);
-    const raw = if (has_bcc) try message_headers.withoutBcc(a, archive) else archive;
+    const raw = try message_headers.withoutBcc(a, archive);
     const path = if (save_copy) blk: {
         const seq = send_seq.fetchAdd(1, .monotonic);
         const filename = try std.fmt.allocPrint(a, "{d}.{d}.{s}.eml:2,S", .{ time_compat.timestamp(), seq, ctx.hostname });
@@ -1993,39 +2006,22 @@ fn findItem(ctx: *Context, soap: []const u8) !Response {
     if (folderById(parent)) |folder| {
         if (ctx.store) |store| switch (folder.kind) {
             .calendar => {
-                const uid = store.getOrCreateUserId(ctx.username) catch 0;
-                if (uid != 0) {
-                    const cals = store.getUserCalendars(uid) catch &[_]caldav_store.Calendar{};
-                    defer store.allocator.free(cals);
-                    for (cals) |cal| {
-                        const evs = store.getCalendarEvents(cal.id) catch &[_]caldav_store.Event{};
-                        defer store.allocator.free(evs);
-                        for (evs) |ev| {
-                            const fid = std.fmt.allocPrint(aa, "calendar:{d}", .{ev.id}) catch continue;
-                            writeCalendarItemEl(&items, aa, aa, fid, ev) catch continue;
-                            count += 1;
-                        }
-                    }
+                // Deep-copy owned event snapshots under store.mutex so concurrent
+                // CalDAV/EWS writes cannot free string slices mid-serialization.
+                const evs = store.snapshotOwnedEvents(aa, ctx.username) catch &[_]caldav_store.Event{};
+                for (evs) |ev| {
+                    const fid = std.fmt.allocPrint(aa, "calendar:{d}", .{ev.id}) catch continue;
+                    writeCalendarItemEl(&items, aa, aa, fid, ev) catch continue;
+                    count += 1;
                 }
             },
             .contacts => {
-                const uid = store.getOrCreateUserId(ctx.username) catch 0;
-                if (uid != 0) {
-                    const abs = store.getUserAddressBooks(uid) catch &[_]caldav_store.AddressBook{};
-                    defer store.allocator.free(abs);
-                    for (abs) |ab| {
-                        const cts = store.getAddressBookContacts(ab.id) catch &[_]caldav_store.Contact{};
-                        defer store.allocator.free(cts);
-                        for (cts) |c| {
-                            const fid = std.fmt.allocPrint(aa, "contacts:{d}", .{c.id}) catch continue;
-                            const emails = store.getContactEmails(c.id);
-                            defer store.allocator.free(emails);
-                            const phones = store.getContactPhones(c.id);
-                            defer store.allocator.free(phones);
-                            writeContactEl(&items, aa, aa, fid, c, emails, phones) catch continue;
-                            count += 1;
-                        }
-                    }
+                // Deep-copy owned contact snapshots (with emails/phones) under store.mutex.
+                const snaps = store.snapshotOwnedContacts(aa, ctx.username) catch &[_]caldav_store.CalDavStore.OwnedContactSnapshot{};
+                for (snaps) |snap| {
+                    const fid = std.fmt.allocPrint(aa, "contacts:{d}", .{snap.contact.id}) catch continue;
+                    writeContactEl(&items, aa, aa, fid, snap.contact, snap.emails, snap.phones) catch continue;
+                    count += 1;
                 }
             },
             .mail => {},

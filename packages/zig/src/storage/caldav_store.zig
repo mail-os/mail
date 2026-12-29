@@ -2537,6 +2537,34 @@ pub const CalDavStore = struct {
 
     /// Deep-copy an event onto `arena` only if it belongs to `username`.
     /// Prevents cross-user IDOR and concurrent use-after-free after unlock.
+    /// Deep-copy all events owned by `username` into `arena` while holding `self.mutex`.
+    pub fn snapshotOwnedEvents(self: *Self, arena: Allocator, username: []const u8) ![]Event {
+        const mailbox_id = try self.activeMailboxId(username);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const user_id = self.findUserIdLocked(username, mailbox_id) orelse return &.{};
+        var result: std.ArrayList(Event) = .empty;
+        var iter = self.events.valueIterator();
+        while (iter.next()) |event| {
+            const cal = self.calendars.get(event.calendar_id) orelse continue;
+            if (cal.user_id != user_id) continue;
+            var copy = event.*;
+            copy.uid = try arena.dupe(u8, event.uid);
+            copy.summary = try arena.dupe(u8, event.summary);
+            copy.description = try dupeOptional(arena, event.description);
+            copy.location = try dupeOptional(arena, event.location);
+            copy.rrule = try dupeOptional(arena, event.rrule);
+            copy.organizer = try dupeOptional(arena, event.organizer);
+            copy.etag = try arena.dupe(u8, event.etag);
+            copy.ics_data = try arena.dupe(u8, event.ics_data);
+            copy.invitation_revisions = try dupeOptional(arena, event.invitation_revisions);
+            copy.invitation_projections = try dupeOptional(arena, event.invitation_projections);
+            try result.append(arena, copy);
+        }
+        return result.items;
+    }
+
     pub fn snapshotOwnedEvent(self: *Self, arena: Allocator, username: []const u8, id: u64) !?Event {
         const mailbox_id = try self.activeMailboxId(username);
         self.mutex.lock();
@@ -3193,6 +3221,53 @@ pub const CalDavStore = struct {
 
     /// Deep-copy a contact and its emails/phones onto `arena` only if owned by `username`.
     /// Prevents cross-user IDOR, concurrent use-after-free, and leaked relation slices.
+    /// Deep-copy all contacts (with emails and phones) owned by `username` into
+    /// `arena` while holding `self.mutex`.
+    pub fn snapshotOwnedContacts(self: *Self, arena: Allocator, username: []const u8) ![]OwnedContactSnapshot {
+        const mailbox_id = try self.activeMailboxId(username);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const user_id = self.findUserIdLocked(username, mailbox_id) orelse return &.{};
+        var result: std.ArrayList(OwnedContactSnapshot) = .empty;
+        var iter = self.contacts.valueIterator();
+        while (iter.next()) |contact| {
+            const book = self.addressbooks.get(contact.addressbook_id) orelse continue;
+            if (book.user_id != user_id) continue;
+            var copy = contact.*;
+            copy.uid = try arena.dupe(u8, contact.uid);
+            copy.full_name = try arena.dupe(u8, contact.full_name);
+            inline for (optional_contact_fields) |field| {
+                @field(copy, field) = try dupeOptional(arena, @field(contact.*, field));
+            }
+            copy.etag = try arena.dupe(u8, contact.etag);
+            copy.vcf_data = try arena.dupe(u8, contact.vcf_data);
+
+            var emails: std.ArrayList(EmailAddress) = .empty;
+            for (self.emails.items) |em| {
+                if (em.contact_id != contact.id) continue;
+                var em_copy = em;
+                em_copy.email = try arena.dupe(u8, em.email);
+                try emails.append(arena, em_copy);
+            }
+
+            var phones: std.ArrayList(PhoneNumber) = .empty;
+            for (self.phones.items) |ph| {
+                if (ph.contact_id != contact.id) continue;
+                var ph_copy = ph;
+                ph_copy.number = try arena.dupe(u8, ph.number);
+                try phones.append(arena, ph_copy);
+            }
+
+            try result.append(arena, .{
+                .contact = copy,
+                .emails = emails.items,
+                .phones = phones.items,
+            });
+        }
+        return result.items;
+    }
+
     pub fn snapshotOwnedContact(self: *Self, arena: Allocator, username: []const u8, id: u64) !?OwnedContactSnapshot {
         const mailbox_id = try self.activeMailboxId(username);
         self.mutex.lock();
