@@ -73,6 +73,11 @@ def verify_collection(fixture, call, download, owner, peer, witness, outsider, o
             "included": included, "shareCollectionMessage": confirm,
         }, "POST", status)
 
+    def revision():
+        # Membership changes advance the collection as well as renames.
+        current, = [row for row in call(own, collections)["items"] if row["id"] == collection_id]
+        return current["revision"]
+
     def preview(session=own, **changes):
         return call(session, SHARES + "/preview", {**settings, **changes}, "POST")
 
@@ -93,7 +98,7 @@ def verify_collection(fixture, call, download, owner, peer, witness, outsider, o
     call(own, SHARES, issue(review, grantee=outsider), "POST", 409)
     call(own, SHARES, issue(review, downloads=False), "POST", 409)
     renamed, = call(own, collections, {
-        "action": "rename", "id": collection_id, "revision": collection["revision"], "name": "Studio notes",
+        "action": "rename", "id": collection_id, "revision": revision(), "name": "Studio notes",
     }, "POST")["items"]
     call(own, SHARES, issue(review), "POST", 409)
     review = preview()
@@ -152,7 +157,7 @@ def verify_collection(fixture, call, download, owner, peer, witness, outsider, o
     call(other, path + "?before=bad", status=400)
 
     renamed_again, = call(own, collections, {
-        "action": "rename", "id": collection_id, "revision": renamed["revision"], "name": "Studio handoff",
+        "action": "rename", "id": collection_id, "revision": revision(), "name": "Studio handoff",
     }, "POST")["items"]
     assert call(other, path)["grant"]["subject"] == "Studio handoff"
     call(other, path, method="DELETE", status=404)
