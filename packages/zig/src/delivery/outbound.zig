@@ -241,6 +241,12 @@ pub fn deliverToRemote(
         base = with_headers.?;
     }
 
+    // Normalize bare LF/CR line endings to CRLF BEFORE DKIM signing so both
+    // direct SMTP and AWS SES transmit the exact RFC 5322 bytes that were signed.
+    const normalized = try normalizeCrlf(allocator, base);
+    defer allocator.free(normalized);
+    base = normalized;
+
     // DKIM-sign with the sender domain's key if configured (best-effort: never
     // block delivery on a sign error).
     var signed: ?[]u8 = null;
@@ -284,18 +290,14 @@ fn deliverDirect(
     const at_pos = std.mem.indexOf(u8, to, "@") orelse return error.InvalidRecipient;
     const domain = to[at_pos + 1 ..];
 
-    // Look up MX records
-    const mx_host = try lookupMx(allocator, domain);
-    defer allocator.free(mx_host);
-
-    // The MX hostname is used inside getaddrinfo / SNI; reject anything outside
-    // the DNS hostname character set to prevent injection.
-    if (!isSafeHostname(mx_host)) {
-        std.log.err("Refusing delivery: unsafe MX hostname", .{});
-        return error.MxResolutionFailed;
+    // Look up ordered MX hosts (RFC 5321 §5.1). Transient DNS failures return
+    // error.MxLookupTempFail so the queue retries instead of hitting port 25
+    // on the domain's web server.
+    const mx_hosts = try lookupMxList(allocator, domain);
+    defer {
+        for (mx_hosts) |h| allocator.free(h);
+        allocator.free(mx_hosts);
     }
-
-    std.log.info("Direct delivery to {s} via MX: {s}", .{ to, mx_host });
 
     // Build the full RFC 5322 message if not already present
     var raw_message: []const u8 = message_data;
@@ -307,18 +309,53 @@ fn deliverDirect(
         raw_message = owned_message.?;
     }
 
-    // Prefer STARTTLS. Receivers (notably Gmail) penalize cleartext SMTP, so we
-    // upgrade the connection whenever the MX advertises STARTTLS. If the TLS
-    // handshake itself fails after we've committed to STARTTLS, the connection
-    // can't be reused for cleartext — reconnect once and deliver unencrypted
-    // rather than drop the message (opportunistic-TLS semantics).
-    deliverOnce(allocator, from, to, raw_message, our_hostname, mx_host, true) catch |err| {
-        if (err == error.TlsHandshakeFallback) {
-            std.log.warn("STARTTLS to {s} failed; retrying delivery in cleartext", .{mx_host});
-            return deliverOnce(allocator, from, to, raw_message, our_hostname, mx_host, false);
+    var last_err: anyerror = error.MxResolutionFailed;
+    for (mx_hosts) |mx_host| {
+        if (!isSafeHostname(mx_host)) {
+            std.log.err("Skipping unsafe MX hostname", .{});
+            continue;
         }
-        return err;
-    };
+        std.log.info("Direct delivery to {s} via MX: {s}", .{ to, mx_host });
+
+        // Prefer STARTTLS with opportunistic cleartext retry on TLS handshake failure.
+        deliverOnce(allocator, from, to, raw_message, our_hostname, mx_host, true) catch |err| {
+            if (err == error.TlsHandshakeFallback) {
+                std.log.warn("STARTTLS to {s} failed; retrying delivery in cleartext", .{mx_host});
+                deliverOnce(allocator, from, to, raw_message, our_hostname, mx_host, false) catch |err2| {
+                    if (err2 == error.SmtpRecipientRejected) return err2;
+                    last_err = err2;
+                    continue;
+                };
+                return;
+            }
+            if (err == error.SmtpRecipientRejected) return err;
+            last_err = err;
+            continue;
+        };
+        return;
+    }
+    return last_err;
+}
+
+/// Normalize bare LF/CR line endings to CRLF without dot-stuffing, for RFC 5322
+/// canonicalization ahead of DKIM signing and SES raw delivery.
+fn normalizeCrlf(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, data.len + 64);
+    var i: usize = 0;
+    while (i < data.len) : (i += 1) {
+        const c = data[i];
+        if (c == '\r') {
+            if (i + 1 < data.len and data[i + 1] == '\n') i += 1;
+            try out.appendSlice(allocator, "\r\n");
+        } else if (c == '\n') {
+            try out.appendSlice(allocator, "\r\n");
+        } else {
+            try out.append(allocator, c);
+        }
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 /// Reject private, loopback, link-local, CGNAT, multicast, and unspecified
@@ -552,30 +589,52 @@ fn sendAll(sock: std.posix.socket_t, data: []const u8) !void {
 
 /// Look up MX records for a domain using the built-in DNS resolver (in-process
 /// UDP query with a 5s timeout — replaces shelling out to `dig` via a temp
-/// file, which blocked a delivery worker on process spawn + disk I/O per
-/// message). Returns the best-preference MX hostname, or the domain itself
-/// when no MX exists (implicit MX, RFC 5321 §5.1). Results are cached.
-fn lookupMx(allocator: std.mem.Allocator, domain: []const u8) ![]u8 {
-    // Sanity-check that the value looks like a hostname before resolving it.
+/// Return the preference-ordered list of MX hostnames for `domain`, or the
+/// domain itself when DNS returns NOERROR with zero MX records (RFC 5321 §5.1).
+/// Transient DNS errors return `error.MxLookupTempFail` instead of falling back
+/// to the A record, per RFC 5321 §5.1.
+fn lookupMxList(allocator: std.mem.Allocator, domain: []const u8) ![][]u8 {
     if (!isSafeHostname(domain)) {
         std.log.err("Refusing MX lookup: unsafe domain", .{});
         return error.MxResolutionFailed;
     }
 
     var key_buf: [320]u8 = undefined;
-    const cache_key: ?[]const u8 = std.fmt.bufPrint(&key_buf, "mx:{s}", .{domain}) catch null;
+    const cache_key: ?[]const u8 = std.fmt.bufPrint(&key_buf, "mxlist:{s}", .{domain}) catch null;
     if (cache_key) |key| {
         switch (dns_cache.get(allocator, key)) {
-            .hit => |v| return v,
-            .negative => return try allocator.dupe(u8, domain),
+            .hit => |v| {
+                defer allocator.free(v);
+                var hosts: std.ArrayList([]u8) = .empty;
+                errdefer {
+                    for (hosts.items) |h| allocator.free(h);
+                    hosts.deinit(allocator);
+                }
+                var it = std.mem.splitScalar(u8, v, ',');
+                while (it.next()) |h| {
+                    if (h.len > 0) try hosts.append(allocator, try allocator.dupe(u8, h));
+                }
+                if (hosts.items.len > 0) return hosts.toOwnedSlice(allocator);
+            },
+            .negative => {
+                var single = try allocator.alloc([]u8, 1);
+                errdefer allocator.free(single);
+                single[0] = try allocator.dupe(u8, domain);
+                return single;
+            },
             .miss => {},
         }
     }
 
-    const records = spf.dnsQueryMxRecords(allocator, domain) catch {
-        // Transient DNS failure: fall back to the implicit MX (the domain),
-        // matching the old dig-based behavior. Not cached.
-        return try allocator.dupe(u8, domain);
+    const records = spf.dnsQueryMxRecords(allocator, domain) catch |err| switch (err) {
+        error.DNSNameError => {
+            if (cache_key) |key| dns_cache.put(key, null, dns_cache.negative_ttl);
+            var single = try allocator.alloc([]u8, 1);
+            errdefer allocator.free(single);
+            single[0] = try allocator.dupe(u8, domain);
+            return single;
+        },
+        else => return error.MxLookupTempFail,
     };
     defer {
         for (records) |r| allocator.free(r.host);
@@ -584,7 +643,10 @@ fn lookupMx(allocator: std.mem.Allocator, domain: []const u8) ![]u8 {
 
     if (records.len == 0) {
         if (cache_key) |key| dns_cache.put(key, null, dns_cache.negative_ttl);
-        return try allocator.dupe(u8, domain);
+        var single = try allocator.alloc([]u8, 1);
+        errdefer allocator.free(single);
+        single[0] = try allocator.dupe(u8, domain);
+        return single;
     }
 
     // RFC 7505 Null MX (`MX 0 .`) explicitly signals that the domain accepts
@@ -592,12 +654,34 @@ fn lookupMx(allocator: std.mem.Allocator, domain: []const u8) ![]u8 {
     if (records.len == 1 and records[0].preference == 0 and std.mem.eql(u8, records[0].host, ".")) {
         return error.SmtpRecipientRejected;
     }
+
+    var hosts: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (hosts.items) |h| allocator.free(h);
+        hosts.deinit(allocator);
+    }
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(allocator);
+
     for (records) |rec| {
         if (std.mem.eql(u8, rec.host, ".")) continue;
-        if (cache_key) |key| dns_cache.put(key, rec.host, dns_cache.positive_ttl);
-        return try allocator.dupe(u8, rec.host);
+        if (hosts.items.len >= 8) break;
+        try hosts.append(allocator, try allocator.dupe(u8, rec.host));
+        if (joined.items.len > 0) try joined.append(allocator, ',');
+        try joined.appendSlice(allocator, rec.host);
     }
-    return error.SmtpRecipientRejected;
+    if (hosts.items.len == 0) return error.SmtpRecipientRejected;
+    if (cache_key) |key| dns_cache.put(key, joined.items, dns_cache.positive_ttl);
+    return hosts.toOwnedSlice(allocator);
+}
+
+fn lookupMx(allocator: std.mem.Allocator, domain: []const u8) ![]u8 {
+    const list = try lookupMxList(allocator, domain);
+    defer {
+        for (list[1..]) |h| allocator.free(h);
+        allocator.free(list);
+    }
+    return list[0];
 }
 
 /// Deliver an email via AWS SES.
