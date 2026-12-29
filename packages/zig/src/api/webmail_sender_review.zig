@@ -365,7 +365,7 @@ fn process(a: Allocator, db: *Database, job: Job, hostname: []const u8, mail_con
             try attach.bind(3, current.version.reference);
             _ = try attach.step();
         }
-        _ = try maildir.moveMessageLocked(a, db, job.user, row.folder, current.locator.uid, destination);
+        _ = try maildir.moveReviewMessageLocked(a, db, job.user, row.folder, current.locator.uid, destination);
         current = try maildir.resolveVersioned(a, db, job.user, current.version.reference);
     }
     if (!std.mem.eql(u8, current.locator.folder, destination) or !std.mem.eql(u8, database.maildirBaseName(current.name), row.basename)) {

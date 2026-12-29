@@ -165,6 +165,9 @@ fn writeMail(a: Allocator, io: std.Io, archive: *Tar, manifest: *Manifest, mail_
             defer source.close(io);
             const source_keywords = try maildir_keywords.load(a, io, source);
             try writeMessages(io, archive, source, path, "cur", &source_keywords, &keywords, &sequence);
+            // Flat folder directories may also contain Maildir cur/ and new/ slots
+            // (used by EWS/EAS); export any messages inside those subdirectories too.
+            try writeSlots(a, io, archive, source, path, &keywords, &sequence);
         }
         try writeKeywordMap(a, archive, path, &keywords);
     }

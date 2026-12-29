@@ -237,6 +237,7 @@ const share_joins =
 ;
 const active_reader =
     \\ WHERE owner.enabled=1 AND (owner.username=?1 OR (grantee.username=?1 AND grantee.enabled=1))
+    \\ AND NOT EXISTS (SELECT 1 FROM provisioned_mailboxes p WHERE p.user_id=owner.id AND p.mailbox=owner.username AND p.read_until<=unixepoch())
 ;
 const retention_reader =
     \\ WHERE owner.enabled=0 AND owner.id=?3 AND grantee.username=?1 AND grantee.enabled=1

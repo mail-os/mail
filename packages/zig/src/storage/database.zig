@@ -726,6 +726,14 @@ pub const Database = struct {
             \\    FOREIGN KEY(user_id,anchor) REFERENCES mail_private_anchors(user_id,reference) ON DELETE CASCADE
             \\);
             \\CREATE INDEX IF NOT EXISTS mail_private_member_anchor ON mail_private_members(user_id,anchor);
+            \\CREATE TRIGGER IF NOT EXISTS mail_private_members_insert_revision AFTER INSERT ON mail_private_members
+            \\BEGIN
+            \\    UPDATE mail_private_collections SET revision=revision+1 WHERE user_id=NEW.user_id AND id=NEW.collection;
+            \\END;
+            \\CREATE TRIGGER IF NOT EXISTS mail_private_members_delete_revision AFTER DELETE ON mail_private_members
+            \\BEGIN
+            \\    UPDATE mail_private_collections SET revision=revision+1 WHERE user_id=OLD.user_id AND id=OLD.collection;
+            \\END;
             \\CREATE TABLE IF NOT EXISTS mail_attention (
             \\    user_id INTEGER NOT NULL,
             \\    reference TEXT NOT NULL,
@@ -931,6 +939,13 @@ pub const Database = struct {
             \\);
             \\CREATE INDEX IF NOT EXISTS mail_assistant_owner ON mail_assistant_grants(user_id,id);
             \\CREATE INDEX IF NOT EXISTS mail_assistant_expiry ON mail_assistant_grants(expires_at);
+            \\CREATE TRIGGER IF NOT EXISTS invalidate_assistant_grants_on_account_change
+            \\AFTER UPDATE OF username, password_hash, enabled ON users
+            \\WHEN OLD.username IS NOT NEW.username OR OLD.password_hash IS NOT NEW.password_hash OR OLD.enabled IS NOT NEW.enabled
+            \\BEGIN
+            \\    UPDATE mail_assistant_grants SET revoked_at = unixepoch(), payload = '{}'
+            \\    WHERE user_id = OLD.id AND revoked_at IS NULL;
+            \\END;
             \\CREATE TABLE IF NOT EXISTS mail_assistant_audit (
             \\    id INTEGER PRIMARY KEY AUTOINCREMENT,
             \\    grant_id INTEGER NOT NULL REFERENCES mail_assistant_grants(id) ON DELETE CASCADE,

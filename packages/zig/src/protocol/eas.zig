@@ -435,10 +435,10 @@ fn handleComposeMail(ctx: *Context, op: ComposeCommand, body: []const u8) !Respo
         error.MalwareScanUnavailable => .retry_later,
     });
     const raw = try message_headers.withoutBcc(a, archive);
-    const sent_path = if (req.save_copy)
-        submission.maildirPath(a, ctx.local_part, "Sent", ":2,S") catch return sendError(ctx, op, .retry_later)
-    else
-        null;
+    const sent_path = if (req.save_copy) blk: {
+        requireMailboxOwner(a, ctx) catch return sendError(ctx, op, .item_not_found);
+        break :blk submission.maildirPath(a, ctx.local_part, "Sent", ":2,S") catch return sendError(ctx, op, .retry_later);
+    } else null;
 
     submission.sendRaw(a, .{
         .hostname = limits.hostname,

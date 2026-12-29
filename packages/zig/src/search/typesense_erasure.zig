@@ -40,6 +40,16 @@ pub const Service = struct {
     auth_header_value: []const u8,
     namespace: ?[]const u8 = null,
 
+    /// Canonical origin string persisted in the erasure journal so legacy
+    /// `{ .host, .port }` and URL endpoints produce identical identifiers,
+    /// and any namespace change between erase and closeout is detected.
+    pub fn canonicalOrigin(self: *const Service, a: Allocator) ![]u8 {
+        if (self.namespace) |ns| {
+            return std.fmt.allocPrint(a, "{s}#ns={s}", .{ self.base_url, ns });
+        }
+        return a.dupe(u8, self.base_url);
+    }
+
     /// Resolve active external search configuration from environment.
     /// Returns true if any SearchHQ, `zig-search`, or Typesense env var is set.
     pub fn hasAnyConfig() bool {
@@ -297,16 +307,29 @@ pub const Service = struct {
         var frames = std.heap.ArenaAllocator.init(a);
         defer frames.deinit();
 
+        var line_buf: std.ArrayList(u8) = .empty;
+        defer line_buf.deinit(a);
+
+        const max_pages: usize = 10_000;
+        const max_line_bytes: usize = 256 * 1024;
+        var page_count: usize = 0;
+
         while (true) {
+            page_count += 1;
+            if (page_count > max_pages) return error.ErasureTypesenseIncompleteResponse;
+
+            var page_arena = std.heap.ArenaAllocator.init(a);
+            defer page_arena.deinit();
+            const pa = page_arena.allocator();
+
             var path: std.ArrayList(u8) = .empty;
-            defer path.deinit(a);
-            try path.appendSlice(a, try std.fmt.allocPrint(a, "/v1/collections/{s}/documents?limit=1000", .{name}));
+            try path.appendSlice(pa, try std.fmt.allocPrint(pa, "/v1/collections/{s}/documents?limit=1000", .{name}));
             if (cursor) |c| {
-                try path.appendSlice(a, "&after=");
-                try se.http.appendUrlEncoded(&path, a, c);
+                try path.appendSlice(pa, "&after=");
+                try se.http.appendUrlEncoded(&path, pa, c);
             }
 
-            var req = try self.request(a, client, .GET, path.items);
+            var req = try self.request(pa, client, .GET, path.items);
             defer req.deinit();
             var response = try req.receiveHead(&.{});
             if (response.head.status != .ok) return error.ErasureTypesenseUnavailable;
@@ -322,13 +345,45 @@ pub const Service = struct {
             }
             errdefer if (next_cursor) |nc| a.free(nc);
 
-            var buffer: [8192]u8 = undefined;
-            const reader = response.reader(&buffer);
-            while (try reader.takeDelimiter('\n')) |raw_line| {
-                defer _ = frames.reset(.retain_capacity);
-                const line = std.mem.trim(u8, raw_line, " \t\r");
-                if (line.len == 0) continue;
-                try verifyExportedLine(a, frames.allocator(), line, mailbox, &result);
+            if (cursor != null and next_cursor != null and std.mem.eql(u8, cursor.?, next_cursor.?)) {
+                return error.ErasureTypesenseIncompleteResponse;
+            }
+
+            // Stream NDJSON lines using an explicit bounded accumulator instead of
+            // takeDelimiter() into an 8 KB stack buffer (indexed docs can be ~56 KB+).
+            var io_buf: [8192]u8 = undefined;
+            const reader = response.reader(&io_buf);
+            var chunk: [4096]u8 = undefined;
+            line_buf.clearRetainingCapacity();
+            while (true) {
+                const count = try reader.readSliceShort(&chunk);
+                if (count == 0) break;
+                var start: usize = 0;
+                while (std.mem.indexOfScalarPos(u8, chunk[0..count], start, '\n')) |nl| {
+                    const seg = chunk[start..nl];
+                    if (line_buf.items.len + seg.len > max_line_bytes) return error.ErasureTypesenseIncompleteResponse;
+                    try line_buf.appendSlice(a, seg);
+                    const line = std.mem.trim(u8, line_buf.items, " \t\r");
+                    if (line.len > 0) {
+                        defer _ = frames.reset(.retain_capacity);
+                        try verifyExportedLine(a, frames.allocator(), line, mailbox, &result);
+                    }
+                    line_buf.clearRetainingCapacity();
+                    start = nl + 1;
+                }
+                const rem = chunk[start..count];
+                if (rem.len > 0) {
+                    if (line_buf.items.len + rem.len > max_line_bytes) return error.ErasureTypesenseIncompleteResponse;
+                    try line_buf.appendSlice(a, rem);
+                }
+            }
+            if (line_buf.items.len > 0) {
+                const line = std.mem.trim(u8, line_buf.items, " \t\r");
+                if (line.len > 0) {
+                    defer _ = frames.reset(.retain_capacity);
+                    try verifyExportedLine(a, frames.allocator(), line, mailbox, &result);
+                }
+                line_buf.clearRetainingCapacity();
             }
 
             if (cursor) |c| a.free(c);
@@ -383,9 +438,17 @@ pub const Service = struct {
         for (collection.ids.items) |*id| {
             defer _ = request_memory.reset(.retain_capacity);
             const path = try std.fmt.allocPrint(temporary, "/v1/collections/{s}/documents/{s}", .{ name, id });
-            const response = try self.metadata(temporary, client, .DELETE, path);
-            if (response.status == .not_found) return error.ErasureTypesenseCollectionChanged;
-            if (response.status != .ok) return error.ErasureTypesenseUnavailable;
+            var req = try self.request(temporary, client, .DELETE, path);
+            defer req.deinit();
+            var response = try req.receiveHead(&.{});
+            const status = response.head.status;
+            if (status == .not_found) return error.ErasureTypesenseCollectionChanged;
+            if (status != .ok and status != .no_content) return error.ErasureTypesenseUnavailable;
+            if (status == .ok) {
+                try requireFraming(response);
+                var buf: [2048]u8 = undefined;
+                _ = try response.reader(&buf).allocRemaining(temporary, .limited(64 * 1024));
+            }
         }
     }
 

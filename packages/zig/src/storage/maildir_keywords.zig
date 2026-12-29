@@ -67,20 +67,33 @@ pub const Names = struct {
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) continue;
             var parts = std.mem.tokenizeAny(u8, line, " \t");
             const index = std.fmt.parseUnsigned(usize, parts.next() orelse return error.InvalidKeywordMapping, 10) catch
                 return error.InvalidKeywordMapping;
             const name = parts.next() orelse return error.InvalidKeywordMapping;
             if (!validName(name) or parts.next() != null) return error.InvalidKeywordMapping;
             if (index >= count) {
+                if (result.find(name) != 0 or result.hasExtra(name)) return error.InvalidKeywordMapping;
                 try result.extra.appendSlice(a, line);
                 try result.extra.append(a, '\n');
                 continue;
             }
-            if (result.slots[index] != null or result.find(name) != 0) return error.InvalidKeywordMapping;
+            if (result.slots[index] != null or result.find(name) != 0 or result.hasExtra(name)) return error.InvalidKeywordMapping;
             result.slots[index] = name;
         }
         return result;
+    }
+
+    pub fn hasExtra(self: *const Names, name: []const u8) bool {
+        var lines = std.mem.tokenizeScalar(u8, self.extra.items, '\n');
+        while (lines.next()) |raw| {
+            var parts = std.mem.tokenizeAny(u8, raw, " \t");
+            _ = parts.next() orelse continue;
+            const existing = parts.next() orelse continue;
+            if (std.ascii.eqlIgnoreCase(existing, name)) return true;
+        }
+        return false;
     }
 
     pub fn find(self: *const Names, name: []const u8) Bits {
@@ -103,6 +116,7 @@ pub const Names = struct {
         if (!validName(name)) return error.InvalidKeyword;
         const existing = self.find(name);
         if (existing != 0) return existing;
+        if (self.hasExtra(name)) return error.KeywordLimit;
         for (&self.slots, 0..) |*slot, index| {
             if (slot.* != null) continue;
             slot.* = name;

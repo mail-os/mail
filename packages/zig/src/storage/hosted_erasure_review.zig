@@ -134,6 +134,7 @@ pub fn verifyLocalOperationsDrained(tx: Database.Transaction, owner: i64) !void 
         \\SELECT 1 FROM mail_ews_draft_finalizations WHERE user_id=?1 AND confirmed=0 AND retired_at IS NULL
         \\UNION ALL SELECT 1 FROM mail_ews_draft_sends WHERE user_id=?1 AND result IS NULL
         \\UNION ALL SELECT 1 FROM sender_review_messages WHERE user_id=?1 AND operation IS NOT NULL
+        \\UNION ALL SELECT 1 FROM eas_folder_edits WHERE mailbox_root=(SELECT username FROM users WHERE id=?1)
         \\LIMIT 1
     );
     defer row.finalize();

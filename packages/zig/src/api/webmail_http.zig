@@ -1082,8 +1082,24 @@ fn checkSessionWrite(db: *database.Database, req: Request, user: []const u8) !vo
     if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) return;
     const access = try db.mailboxAccess(user);
     if (!access.readable()) return error.Unauthorized;
-    const revoking_client_password = std.mem.eql(u8, req.method, "DELETE") and std.mem.startsWith(u8, req.path, client_password_path ++ "/");
-    if (access == .read_only and !revoking_client_password) return error.HostedReadOnly;
+    if (access == .read_only and !isReadOnlySafeMutation(req)) return error.HostedReadOnly;
+}
+
+fn isReadOnlySafeMutation(req: Request) bool {
+    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/webmail/auth/logout")) return true;
+    if (!std.mem.eql(u8, req.method, "DELETE")) return false;
+    for ([_][]const u8{
+        client_password_path ++ "/",
+        file_links.path ++ "/",
+        "/webmail/api/snapshot-links/",
+        "/webmail/api/assistant-grants/",
+        thread_shares_path ++ "/",
+        "/webmail/api/combined/accounts/",
+        "/webmail/api/outbox/",
+    }) |prefix| {
+        if (std.mem.startsWith(u8, req.path, prefix)) return true;
+    }
+    return false;
 }
 
 // A linked account permits mail operations. Credential, team, calendar, link,
@@ -1191,10 +1207,25 @@ const CombinedRow = struct {
     }
 };
 
+fn validateLinkedSource(server: *WebmailHttpServer, a: std.mem.Allocator, root_session_id: []const u8, link_id: []const u8, now: i64) !account_links.Source {
+    const source = try account_links.resolve(a, server.db, root_session_id, link_id, now);
+    var session = server.sessions.validate(source.private_session) catch return error.LinkedAccountUnavailable;
+    defer session.deinit(server.allocator);
+    if (!std.mem.eql(u8, session.username, source.account.username)) return error.LinkedAccountUnavailable;
+    return source;
+}
+
 fn handleCombinedMessages(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a: std.mem.Allocator, req: Request) !void {
     var root = (try requireSession(server, conn, a, req)) orelse return;
     defer root.deinit(server.allocator);
-    const linked = try account_links.list(a, server.db, root.session_id, time_compat.timestamp());
+    const now = time_compat.timestamp();
+    const candidates = try account_links.list(a, server.db, root.session_id, now);
+    var linked_list: std.ArrayList(account_links.Account) = .empty;
+    for (candidates) |candidate| {
+        const source = validateLinkedSource(server, a, root.session_id, candidate.id, now) catch continue;
+        try linked_list.append(a, source.account);
+    }
+    const linked = linked_list.items;
     const owner: account_links.Account = .{ .id = "", .username = root.username, .address = root.email };
     const sources = try std.mem.concat(a, account_links.Account, &.{ &.{owner}, linked });
     const location = req.queryParam(a, "scope") orelse "inbox";
@@ -1237,8 +1268,9 @@ fn handleCombinedMessages(server: *WebmailHttpServer, conn: *webmail_tls.Stream,
     }
     try w.writeAll("]}");
     // A read made while an account was removed cannot publish its old results.
+    const post_now = time_compat.timestamp();
     for (linked) |source| {
-        _ = account_links.resolve(a, server.db, root.session_id, source.id, time_compat.timestamp()) catch |err|
+        _ = validateLinkedSource(server, a, root.session_id, source.id, post_now) catch |err|
             return combinedError(conn, a, err);
     }
     return sendJson(conn, a, 200, body.items, null);
@@ -1264,8 +1296,10 @@ fn handleCombinedAction(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a
         if (!entry.found_existing) {
             const username = if (message.account.len == 0) root.username else blk: {
                 if (!message_refs.valid(message.account)) return combinedError(conn, a, error.LinkedAccountUnavailable);
-                const source = account_links.resolve(a, server.db, root.session_id, message.account, now) catch |err|
+                const source = validateLinkedSource(server, a, root.session_id, message.account, now) catch |err|
                     return combinedError(conn, a, err);
+                const access = try server.db.mailboxAccess(source.account.username);
+                if (access != .full) return sendError(conn, a, 403, "mailbox_read_only", "This mailbox is available for reading and export.");
                 break :blk source.account.username;
             };
             entry.value_ptr.* = .{ .username = username };
@@ -1287,10 +1321,14 @@ fn handleCombinedAction(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a
     var reports: std.ArrayList(Report) = .empty;
     for (groups.keys(), groups.values()) |account, group| {
         if (account.len > 0) {
-            _ = account_links.resolve(a, server.db, root.session_id, account, time_compat.timestamp()) catch {
+            const source = validateLinkedSource(server, a, root.session_id, account, time_compat.timestamp()) catch {
                 try reports.append(a, .{ .account = account, .affected = 0, .error_code = "linked_account_unavailable" });
                 continue;
             };
+            if ((try server.db.mailboxAccess(source.account.username)) != .full) {
+                try reports.append(a, .{ .account = account, .affected = 0, .error_code = "mailbox_read_only" });
+                continue;
+            }
         }
         const result = server.service.bulk(a, group.username, .{ .action = action, .messages = group.batch.items }, now) catch |err| {
             try reports.append(a, .{ .account = account, .affected = 0, .error_code = @errorName(err) });

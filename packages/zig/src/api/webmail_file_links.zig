@@ -95,7 +95,8 @@ pub fn read(a: std.mem.Allocator, db: *database.Database, token: []const u8, now
     // The metadata path never requests the BLOB.
     const fields = "SELECT link.filename,link.size,link.expires_at";
     const lookup = " FROM mail_file_links AS link JOIN users ON users.id=link.user_id " ++
-        "WHERE link.token_hash=?1 AND link.expires_at>?2 AND users.enabled=1";
+        "WHERE link.token_hash=?1 AND link.expires_at>?2 AND users.enabled=1 " ++
+        "AND NOT EXISTS (SELECT 1 FROM provisioned_mailboxes p WHERE p.user_id=users.id AND p.mailbox=users.username AND p.read_until<=?2)";
     const stmt = try db.prepare(if (include_bytes) fields ++ ",link.data" ++ lookup else fields ++ lookup);
     defer stmt.finalize();
     try stmt.bind(1, @as([]const u8, &hash));

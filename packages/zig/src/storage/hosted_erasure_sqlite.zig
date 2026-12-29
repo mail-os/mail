@@ -59,6 +59,7 @@ const scopes = [_]Scope{
     .{ .table = "eas_mailbox_state" },
     .{ .table = "eas_mailbox_ping" },
     .{ .table = "eas_folder_stamp_aliases" },
+    .{ .table = "eas_folder_edits", .predicate = "mailbox_root=?1", .key = .mailbox, .optional = true },
     .{ .table = "ews_item_sync" },
     .{ .table = "imap_uids", .predicate = "username=?1", .key = .mailbox },
     .{ .table = "imap_mailboxes", .predicate = "username=?1", .key = .mailbox },

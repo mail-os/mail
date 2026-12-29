@@ -514,6 +514,13 @@ pub const Service = struct {
         if (raw.len > self.config.max_message_bytes) return ServiceError.AttachmentLimit;
         self.db.lockMailboxes();
         defer self.db.unlockMailboxes();
+        // A new draftId must never overwrite a Maildir draft UID already owned
+        // by another webmail_records draft (e.g. a queued or shared-reply draft).
+        if (previous == null) {
+            if (existing) |uid| {
+                if (try store.managesDraftAt(self.db, user, "Drafts", uid)) return ServiceError.Conflict;
+            }
+        }
         const write = try maildir.prepareDraft(a, self.db, user, raw.len, existing);
         const uid = write.uid;
         var saved_to_disk = false;
@@ -768,10 +775,14 @@ pub const Service = struct {
     pub fn dispatchDue(self: *Service, a: std.mem.Allocator, now: i64) !bool {
         var row = (try store.claimDue(a, self.db, now)) orelse return false;
         var finished = false;
+        var delivery_started = false;
         errdefer if (!finished) {
             var failed_row = row;
-            failed_row.state = "failed";
-            failed_row.expires_at = now + store.terminal_retention;
+            // Once deliver() has been entered, an error in finishDispatch()
+            // leaves delivery outcome ambiguous; mark as "unknown" (never "failed")
+            // so reconciliation runs and shared-reply claims are not dropped.
+            failed_row.state = if (delivery_started) "unknown" else "failed";
+            failed_row.expires_at = if (delivery_started) 0 else now + store.terminal_retention;
             _ = store.put(self.db, failed_row, failed_row.revision) catch {};
         };
         const parsed = std.json.parseFromSlice(Outbox, a, row.payload, .{ .ignore_unknown_fields = true }) catch {
@@ -792,6 +803,7 @@ pub const Service = struct {
             .message_id = try std.fmt.allocPrint(a, "<{s}@{s}>", .{ delivery_id, self.config.hostname }),
             .message_date = time.timestamp(),
         };
+        delivery_started = true;
         self.deliver(a, &row, &doc) catch |err| {
             if (!try self.reconcileDelivery(a, row.username, &doc)) {
                 doc.error_message = switch (err) {

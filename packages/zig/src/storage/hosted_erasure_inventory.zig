@@ -28,7 +28,7 @@ const by_user_id = [_][]const u8{
     "sender_review_invitations",   "sender_review_messages",    "eas_mailbox_state",            "ews_item_sync",
     "eas_mailbox_ping",            "eas_folder_stamp_aliases",  "mail_team_members",            "mail_client_passwords",
     "webmail_mfa_factors",         "webmail_mfa_enrollment",    "webmail_mfa_recovery_codes",   "webmail_mfa_session_tickets",
-    "provisioned_mailboxes",       "mail_delivery_rules",
+    "hosted_sign_in_proofs",       "provisioned_mailboxes",     "mail_delivery_rules",
 };
 const by_username = [_][]const u8{
     "webmail_sessions", "mailbox_reset_tokens", "password_reset_tokens",    "eas_accepted_submissions",
@@ -62,6 +62,11 @@ const scopes = [_]struct { table: []const u8, predicate: []const u8, key: Key = 
     .{ .table = "mail_team_thread_submissions", .predicate = "owner_id=?1" },
     .{ .table = "mail_team_thread_native_sent", .predicate = "delivery_id IN (SELECT delivery_id FROM mail_team_thread_submissions WHERE owner_id=?1)" },
     .{ .table = "mail_team_smtp_submissions", .predicate = "owner_id=?1" },
+    .{ .table = "hosted_sign_in_factors", .predicate = "digest IN (SELECT digest FROM hosted_sign_in_proofs WHERE user_id=?1)" },
+    .{ .table = "eas_folder_edits", .predicate = "mailbox_root=?1", .key = .mailbox },
+    .{ .table = "mail_shared_inbox_stages", .predicate = "source_id=?1" },
+    .{ .table = "mail_shared_inbox_state", .predicate = "source_id=?1 OR assignee_id=?1 OR changed_by=?2 COLLATE NOCASE", .key = .both },
+    .{ .table = "mail_shared_reply_claims", .predicate = "source_id=?1 OR actor_id=?1" },
     .{ .table = "mail_team_smtp_sent_copies", .predicate = "owner_id=?1" },
 };
 
