@@ -105,12 +105,18 @@ def verify_listener_configuration(binary, directory):
         operator_id = db.execute("SELECT id FROM users WHERE username=?", (operator,)).fetchone()[0]
     test.env.update(SMTP_WEBMAIL_OPERATOR_ID=str(operator_id), SMTP_WEBMAIL_SECURE_COOKIES="true")
     with test.daemon():
-        session = test.login(operator)
+        # Secure cookies mean the browser is on HTTPS, so only the gateway's origin may sign in.
+        direct = {"Origin": test.webmail}
+        gateway = {"Origin": "https://mail.example.test", "X-Forwarded-Host": "mail.example.test", "X-Forwarded-Proto": "https"}
+        credentials = dict(username=operator, password=test.password)
+        sign_in = test.webmail + "/webmail/auth/login"
+        assert test.http(sign_in, credentials, direct)[0] == 403
+        status, headers, raw = test.http(sign_in, credentials, gateway)
+        assert status == 200, (status, raw)
+        gateway["Cookie"] = headers["Set-Cookie"].split(";")[0]
+        session = dict(direct, Cookie=gateway["Cookie"])
         assert get(test, "/mailboxes", session)[0] == 403
         result(test.api(session, endpoint), 403, "operator_required")
-        gateway = dict(session, Origin="https://mail.example.test", **{
-            "X-Forwarded-Host": "mail.example.test", "X-Forwarded-Proto": "https",
-        })
         assert get(test, "/mailboxes", gateway)[0] == 200
         assert result(test.api(gateway, endpoint), 200)["mailboxes"][0]["email"] == operator
         address = f"gateway@{DOMAIN}"
