@@ -313,3 +313,57 @@ test "createFile and readFileAlloc roundtrip" {
 
     try testing.expectEqualStrings("roundtrip test data", content);
 }
+
+extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
+
+test "listEmlFiles - sorts modern dotted Maildir timestamps after legacy numeric names" {
+    const dir = setupTestDir("sort_modern");
+    const test_files = [_][*:0]const u8{
+        "1795802134209.abc.1.route.eml",
+        "1783874410045.eml:2,S",
+        "1787240829037.4.eml:2,S",
+        "legacy-id.eml",
+    };
+    for (test_files) |f| touchFile(dir, f);
+    defer cleanupTestDir(dir, &test_files);
+
+    const files = try fs_compat.listEmlFiles(testing.allocator, std.mem.sliceTo(dir, 0));
+    defer freeEmlFiles(testing.allocator, files);
+
+    try testing.expectEqual(@as(usize, 4), files.len);
+    try testing.expectEqualStrings("legacy-id.eml", files[0]);
+    try testing.expectEqualStrings("1783874410045.eml:2,S", files[1]);
+    try testing.expectEqualStrings("1787240829037.4.eml:2,S", files[2]);
+    try testing.expectEqualStrings("1795802134209.abc.1.route.eml", files[3]);
+}
+
+test "countEmlFiles - skips symlinks like listEmlFiles" {
+    const dir = setupTestDir("count_symlink");
+    const real_files = [_][*:0]const u8{ "100.eml", "200.eml:2,S" };
+    for (real_files) |f| touchFile(dir, f);
+    const link_path = "/tmp/mail_test_count_symlink/300.eml\x00";
+    _ = symlink("/tmp/mail_test_count_symlink/100.eml\x00", link_path);
+    defer {
+        _ = std.c.unlink(link_path);
+        cleanupTestDir(dir, &real_files);
+    }
+
+    const dir_s = std.mem.sliceTo(dir, 0);
+    const files = try fs_compat.listEmlFiles(testing.allocator, dir_s);
+    defer freeEmlFiles(testing.allocator, files);
+
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqual(files.len, fs_compat.countEmlFiles(dir_s));
+}
+
+test "deleteTree - recursively removes nested directories and files" {
+    const root = "/tmp/mail_test_deltree";
+    try fs_compat.ensureDir(root ++ "/sub/deep");
+    {
+        const f = try fs_compat.cwd().createFile(root ++ "/sub/deep/a.eml", .{});
+        defer f.close();
+        try f.writeAll("hi");
+    }
+    try fs_compat.cwd().deleteTree(root);
+    try testing.expect(!dirExists(root ++ "\x00"));
+}

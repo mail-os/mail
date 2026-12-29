@@ -143,15 +143,10 @@ pub const Dir = struct {
         }
     }
 
-    /// Delete a directory tree recursively.
+    /// Delete a directory tree recursively (without following symlinks).
     pub fn deleteTree(self: Dir, sub_path: []const u8) DeleteError!void {
         _ = self;
-        // Use system "rm -rf" via libc - simplified implementation
-        const path_z = toZ(sub_path) orelse return;
-        defer freeZ(path_z, sub_path.len);
-        // Try rmdir first (for empty dirs), then unlink (for files)
-        _ = std.c.rmdir(path_z);
-        _ = std.c.unlink(path_z);
+        deleteTreePath(sub_path);
     }
 
     /// Open a subdirectory.
@@ -253,7 +248,12 @@ pub const File = struct {
         var total: usize = 0;
         while (total < data.len) {
             const n = std.c.write(self.handle, data[total..].ptr, data.len - total);
-            if (n <= 0) return error.BrokenPipe;
+            if (n < 0) {
+                const err: std.posix.E = @fromBackingInt(@intCast(std.c._errno().*));
+                if (err == .INTR) continue;
+                return error.BrokenPipe;
+            }
+            if (n == 0) return error.BrokenPipe;
             total += @intCast(n);
         }
     }
@@ -312,14 +312,47 @@ const EmlEntry = struct {
     sort_key: i64, // epoch millis from filename, or 0 for non-timestamp names
 };
 
-/// Extract epoch millis from a filename like "1772486685658.eml" → 1772486685658.
-/// Returns 0 for filenames that aren't numeric timestamps (e.g. SES message IDs).
-fn parseFilenameTimestamp(filename: []const u8) i64 {
+fn deleteTreePath(path: []const u8) void {
+    const path_z = toZ(path) orelse return;
+    defer freeZ(path_z, path.len);
+
+    // Never follow symlinks when deleting a tree — unlink the link itself.
+    if (isSymlink(path_z)) {
+        _ = std.c.unlink(path_z);
+        return;
+    }
+
+    if (std.c.opendir(path_z)) |dir| {
+        defer _ = std.c.closedir(dir);
+        var child_buf: [4097]u8 = undefined;
+        while (std.c.readdir(dir)) |entry| {
+            const name_ptr: [*:0]const u8 = @ptrCast(&entry.name);
+            const name = std.mem.sliceTo(name_ptr, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            const child = std.fmt.bufPrint(&child_buf, "{s}/{s}", .{ path, name }) catch continue;
+            deleteTreePath(child);
+        }
+        _ = std.c.rmdir(path_z);
+        return;
+    }
+
+    _ = std.c.unlink(path_z);
+}
+
+/// Extract epoch millis from a Maildir filename like "1772486685658.eml",
+/// "1784428368187.9.eml:2,S", or "1795802134209.abc.1.route.eml" -> millis.
+/// Returns 0 for filenames that don't start with a numeric timestamp (e.g. SES IDs).
+pub fn parseFilenameTimestamp(filename: []const u8) i64 {
     const basename = if (std.mem.lastIndexOfScalar(u8, filename, '/')) |pos| filename[pos + 1 ..] else filename;
     // Strip Maildir flag suffix (":2,XXX") first, then ".eml" extension
     const no_flags = if (std.mem.indexOf(u8, basename, ":2,")) |pos| basename[0..pos] else basename;
     const name_no_ext = if (std.mem.endsWith(u8, no_flags, ".eml")) no_flags[0 .. no_flags.len - 4] else no_flags;
-    return std.fmt.parseInt(i64, name_no_ext, 10) catch return 0;
+    // Modern Maildir names carry a counter/id suffix after the millis prefix
+    // (e.g. `<millis>.<pid>.imap.<seq>.eml`, `<millis>.<id>.0.route.eml`).
+    // Parse the leading numeric prefix so non-INBOX folders sort identically to
+    // INBOX and webmail instead of collapsing every modern file to sort_key=0.
+    const numeric_prefix = if (std.mem.indexOfScalar(u8, name_no_ext, '.')) |dot| name_no_ext[0..dot] else name_no_ext;
+    return std.fmt.parseInt(i64, numeric_prefix, 10) catch return 0;
 }
 
 /// Ensure a directory exists, creating it (and parent directories) if needed.
@@ -357,10 +390,15 @@ pub fn countEmlFiles(dir_path: []const u8) usize {
     defer _ = std.c.closedir(dir);
 
     var count: usize = 0;
+    var path_buf: [4097]u8 = undefined;
     while (std.c.readdir(dir)) |entry| {
         const name_ptr: [*:0]const u8 = @ptrCast(&entry.name);
         const name = std.mem.sliceTo(name_ptr, 0);
-        if (isEmlFilename(name)) count += 1;
+        if (isEmlFilename(name)) {
+            const full = std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ dir_path, name }, 0) catch continue;
+            if (isSymlink(full)) continue;
+            count += 1;
+        }
     }
     return count;
 }
