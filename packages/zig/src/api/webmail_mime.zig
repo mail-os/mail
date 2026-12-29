@@ -140,11 +140,13 @@ const Collector = struct {
         } else if (self.mode != .calendar) {
             if (p.content_type.is("text", "html")) {
                 if (self.output.html.len == 0) slot.display = .html;
-            } else if (p.content_type.is("text", "plain") or (p.depth == 0 and self.depth == 0)) {
+            } else if (p.content_type.is("text", "plain") or (p.depth == 0 and self.depth == 0 and p.headers.get("content-type") == null)) {
                 if (self.output.text.len == 0) slot.display = .text;
             }
         }
     }
+
+    const preview_body_cap: usize = 16 * 1024;
 
     fn body(self: *Collector, b: mime.lib.Body) !void {
         if (b.raw or b.region != .content) return;
@@ -152,6 +154,16 @@ const Collector = struct {
         if (slot.skipped or b.part.kind != .leaf) return;
         const has_file = slot.file != null and self.mode == .full;
         if (!has_file and slot.display == .none and slot.method == null and !slot.encoded_multipart) return;
+        // Metadata mode needs no display body bytes; preview mode only needs a bounded prefix.
+        if (!has_file and slot.method == null and !slot.encoded_multipart and slot.display != .none) {
+            if (self.mode == .metadata) return;
+            if (self.mode == .preview) {
+                if (slot.bytes.items.len >= preview_body_cap) return;
+                const take = @min(b.bytes.len, preview_body_cap - slot.bytes.items.len);
+                try slot.bytes.appendSlice(self.a, b.bytes[0..take]);
+                return;
+            }
+        }
         // Calendar delivery reads only bounded calendar payloads. The walker
         // can continue counting larger files without retaining their content.
         if (!has_file and slot.display == .none and !slot.encoded_multipart and

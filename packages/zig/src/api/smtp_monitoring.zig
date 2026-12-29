@@ -24,6 +24,7 @@ pub const Listener = struct {
             self.socket.waitReadable(250);
             const client = self.socket.accept() catch continue;
             defer client.close();
+            client.setBlocking();
             serve(client, server, shutdown) catch {};
         }
     }

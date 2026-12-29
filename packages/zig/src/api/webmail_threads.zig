@@ -20,9 +20,16 @@ pub fn bundleSenders(a: std.mem.Allocator, rows: []const maildir.MessageSummary)
     var grouped: std.ArrayList(Thread) = .empty;
     for ([_]bool{ false, true }) |seen| {
         var by_sender: std.StringHashMapUnmanaged(usize) = .empty;
-        defer by_sender.deinit(a);
+        defer {
+            var kit = by_sender.keyIterator();
+            while (kit.next()) |k| a.free(k.*);
+            by_sender.deinit(a);
+        }
         var lists: std.ArrayList(std.ArrayList(maildir.MessageSummary)) = .empty;
-        defer lists.deinit(a);
+        defer {
+            for (lists.items) |*l| l.deinit(a);
+            lists.deinit(a);
+        }
         var ids: std.ArrayList([]const u8) = .empty;
         defer ids.deinit(a);
         for (rows) |row| {
@@ -37,6 +44,8 @@ pub fn bundleSenders(a: std.mem.Allocator, rows: []const maildir.MessageSummary)
                 slot.value_ptr.* = lists.items.len;
                 try lists.append(a, .empty);
                 try ids.append(a, try std.fmt.allocPrint(a, "{s}:{s}", .{ if (seen) "read" else "unread", key }));
+            } else {
+                a.free(key);
             }
             try lists.items[slot.value_ptr.*].append(a, row);
         }
@@ -65,6 +74,7 @@ pub const Graph = struct {
     }
 
     pub fn deinit(self: *Graph) void {
+        for (self.names.items) |name| self.allocator.free(name);
         self.ids.deinit();
         self.parents.deinit(self.allocator);
         self.names.deinit(self.allocator);
@@ -114,8 +124,10 @@ pub fn group(allocator: std.mem.Allocator, rows: []const maildir.MessageSummary)
     var graph = Graph.init(allocator);
     defer graph.deinit();
     const row_nodes = try allocator.alloc(usize, rows.len);
+    defer allocator.free(row_nodes);
     for (rows, 0..) |row, index| {
         const fallback = try std.fmt.allocPrint(allocator, "maildir:{s}:{d}", .{ row.folder, row.uid });
+        defer allocator.free(fallback);
         const owner = try graph.node(fallback);
         row_nodes[index] = owner;
         try graph.references(owner, row.message_id);

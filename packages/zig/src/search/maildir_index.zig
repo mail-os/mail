@@ -164,7 +164,7 @@ pub fn reconcileOne(a: Allocator, db: *Database, now: i64) !bool {
         // Dead-letter permanently invalid path/folder rows so a single poison
         // entry cannot keep search bypassed indefinitely for the mailbox.
         const is_permanent = switch (err) {
-            error.InvalidMaildirPath, error.InvalidFolderName, error.InvalidPath => true,
+            error.InvalidMaildirPath, error.InvalidMailboxPath => true,
             else => false,
         };
         if (is_permanent) {

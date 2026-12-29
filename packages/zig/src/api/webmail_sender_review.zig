@@ -198,9 +198,10 @@ pub fn list(a: Allocator, db: *Database, user: []const u8, view: View, page: usi
 }
 
 pub fn invite(a: Allocator, db: *Database, user: []const u8, request: InvitationRequest) !Invitation {
-    const author = std.mem.trim(u8, request.author, " \t");
-    if (author.len > 254 or !std.unicode.utf8ValidateSlice(author) or !addressing.validMailbox(author) or
+    const trimmed_author = std.mem.trim(u8, request.author, " \t");
+    if (trimmed_author.len > 254 or !std.unicode.utf8ValidateSlice(trimmed_author) or !addressing.validMailbox(trimmed_author) or
         !link_tokens.validLifetime(request.lifetime)) return error.InvalidSenderInvitation;
+    const author = try std.ascii.allocLowerString(a, trimmed_author);
     db.lockMailboxes();
     defer db.unlockMailboxes();
     var tx = try db.beginTransaction(.write);

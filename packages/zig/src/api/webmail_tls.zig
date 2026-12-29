@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const socket = @import("../core/socket_compat.zig");
+const time_compat = @import("../core/time_compat.zig");
 const tls = @import("tls");
 
 pub const TlsError = error{
@@ -144,8 +145,10 @@ pub fn handshake(conn: socket.Connection, cert: *tls.config.CertKeyPair) !Stream
     var recv_buf: [tls.input_buffer_len]u8 = undefined;
     var send_buf: [tls.output_buffer_len]u8 = undefined;
     var recv_len: usize = 0;
+    const deadline_ms = time_compat.milliTimestamp() + 15_000;
 
     while (!server.done()) {
+        if (time_compat.milliTimestamp() > deadline_ms) return TlsError.HandshakeFailed;
         const result = server.run(recv_buf[0..recv_len], &send_buf) catch {
             return TlsError.HandshakeFailed;
         };
@@ -168,6 +171,7 @@ pub fn handshake(conn: socket.Connection, cert: *tls.config.CertKeyPair) !Stream
         }
 
         if (!server.done()) {
+            if (recv_len >= recv_buf.len) return TlsError.HandshakeFailed;
             const n = conn.read(recv_buf[recv_len..]) catch return TlsError.HandshakeFailed;
             if (n == 0) return TlsError.HandshakeFailed;
             recv_len += n;

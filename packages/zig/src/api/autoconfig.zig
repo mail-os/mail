@@ -251,7 +251,9 @@ pub const AutoconfigServer = struct {
             if (std.mem.eql(u8, path, "/.well-known/autoconfig/mail/config-v1.1.xml") or
                 std.mem.eql(u8, path, "/mail/config-v1.1.xml"))
             {
-                const domain = extractQueryParam(query, "domain") orelse self.config.domain;
+                const raw_domain = extractQueryParam(query, "domain") orelse self.config.domain;
+                const domain = try urlDecodeAlloc(self.allocator, raw_domain);
+                defer self.allocator.free(domain);
                 return self.handleThunderbirdRequest(domain);
             }
 
@@ -259,7 +261,9 @@ pub const AutoconfigServer = struct {
             if (std.mem.eql(u8, path, "/email.mobileconfig") or
                 std.mem.eql(u8, path, "/.well-known/autoconfig/email.mobileconfig"))
             {
-                const email = extractQueryParam(query, "email") orelse "";
+                const raw_email = extractQueryParam(query, "email") orelse "";
+                const email = try urlDecodeAlloc(self.allocator, raw_email);
+                defer self.allocator.free(email);
                 return self.handleAppleRequest(email);
             }
         }
@@ -267,7 +271,9 @@ pub const AutoconfigServer = struct {
         // Outlook autodiscover routes (POST only)
         if (std.mem.eql(u8, method, "POST")) {
             if (std.ascii.eqlIgnoreCase(path, "/autodiscover/autodiscover.xml")) {
-                const email = extractQueryParam(query, "email") orelse "";
+                const raw_email = extractQueryParam(query, "email") orelse "";
+                const email = try urlDecodeAlloc(self.allocator, raw_email);
+                defer self.allocator.free(email);
                 return self.handleOutlookRequest(email, body);
             }
         }
@@ -325,11 +331,68 @@ pub const AutoconfigServer = struct {
 /// - Incoming server configuration (IMAP and/or POP3)
 /// - Outgoing server configuration (SMTP)
 /// - Authentication and socket type details
+fn xmlEscapeAlloc(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (s) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(allocator, "&amp;"),
+            '<' => try out.appendSlice(allocator, "&lt;"),
+            '>' => try out.appendSlice(allocator, "&gt;"),
+            '"' => try out.appendSlice(allocator, "&quot;"),
+            '\'' => try out.appendSlice(allocator, "&apos;"),
+            0...8, 11, 12, 14...31 => {},
+            else => try out.append(allocator, c),
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn hexVal(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return null;
+}
+
+fn urlDecodeAlloc(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            if (hexVal(s[i + 1])) |hi| {
+                if (hexVal(s[i + 2])) |lo| {
+                    try out.append(allocator, (hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if (s[i] == '+') {
+            try out.append(allocator, ' ');
+            i += 1;
+            continue;
+        }
+        try out.append(allocator, s[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn generateThunderbirdXML(
     allocator: std.mem.Allocator,
     config: AutoconfigConfig,
     domain: []const u8,
 ) ![]u8 {
+    const safe_domain = try xmlEscapeAlloc(allocator, domain);
+    defer allocator.free(safe_domain);
+    const safe_display = try xmlEscapeAlloc(allocator, config.display_name);
+    defer allocator.free(safe_display);
+    const safe_short = try xmlEscapeAlloc(allocator, config.display_short_name);
+    defer allocator.free(safe_short);
+    const safe_host = try xmlEscapeAlloc(allocator, config.hostname);
+    defer allocator.free(safe_host);
+
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
@@ -338,16 +401,16 @@ pub fn generateThunderbirdXML(
     try buf.appendSlice(allocator, "<clientConfig version=\"1.1\">\n");
 
     // Email provider section
-    try buf.print(allocator, "  <emailProvider id=\"{s}\">\n", .{domain});
-    try buf.print(allocator, "    <domain>{s}</domain>\n", .{domain});
-    try buf.print(allocator, "    <displayName>{s}</displayName>\n", .{config.display_name});
-    try buf.print(allocator, "    <displayShortName>{s}</displayShortName>\n", .{config.display_short_name});
+    try buf.print(allocator, "  <emailProvider id=\"{s}\">\n", .{safe_domain});
+    try buf.print(allocator, "    <domain>{s}</domain>\n", .{safe_domain});
+    try buf.print(allocator, "    <displayName>{s}</displayName>\n", .{safe_display});
+    try buf.print(allocator, "    <displayShortName>{s}</displayShortName>\n", .{safe_short});
 
     // IMAP incoming server (if enabled)
     if (config.enable_imap) {
         // Primary: IMAPS (implicit TLS on port 993)
         try buf.appendSlice(allocator, "    <incomingServer type=\"imap\">\n");
-        try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{config.hostname});
+        try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{safe_host});
         try buf.print(allocator, "      <port>{d}</port>\n", .{config.imaps_port});
         try buf.appendSlice(allocator, "      <socketType>SSL</socketType>\n");
         try buf.appendSlice(allocator, "      <authentication>password-encrypted</authentication>\n");
@@ -356,7 +419,7 @@ pub fn generateThunderbirdXML(
 
         // Secondary: IMAP with STARTTLS (port 143)
         try buf.appendSlice(allocator, "    <incomingServer type=\"imap\">\n");
-        try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{config.hostname});
+        try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{safe_host});
         try buf.print(allocator, "      <port>{d}</port>\n", .{config.imap_port});
         try buf.appendSlice(allocator, "      <socketType>STARTTLS</socketType>\n");
         try buf.appendSlice(allocator, "      <authentication>password-encrypted</authentication>\n");
@@ -367,7 +430,7 @@ pub fn generateThunderbirdXML(
     // POP3 incoming server (if enabled)
     if (config.enable_pop3) {
         try buf.appendSlice(allocator, "    <incomingServer type=\"pop3\">\n");
-        try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{config.hostname});
+        try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{safe_host});
         try buf.print(allocator, "      <port>{d}</port>\n", .{config.pop3_port});
         try buf.appendSlice(allocator, "      <socketType>SSL</socketType>\n");
         try buf.appendSlice(allocator, "      <authentication>password-encrypted</authentication>\n");
@@ -377,7 +440,7 @@ pub fn generateThunderbirdXML(
 
     // SMTP outgoing server
     try buf.appendSlice(allocator, "    <outgoingServer type=\"smtp\">\n");
-    try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{config.hostname});
+    try buf.print(allocator, "      <hostname>{s}</hostname>\n", .{safe_host});
     try buf.print(allocator, "      <port>{d}</port>\n", .{config.smtp_port});
     try buf.appendSlice(allocator, "      <socketType>STARTTLS</socketType>\n");
     try buf.appendSlice(allocator, "      <authentication>password-encrypted</authentication>\n");
@@ -385,15 +448,16 @@ pub fn generateThunderbirdXML(
     try buf.appendSlice(allocator, "    </outgoingServer>\n");
 
     // Documentation URL
-    try buf.print(allocator, "    <documentation url=\"https://{s}/help/email-setup\">\n", .{domain});
-    try buf.print(allocator, "      <descr lang=\"en\">Email setup instructions for {s}</descr>\n", .{config.display_name});
+    try buf.print(allocator, "    <documentation url=\"https://{s}/help/email-setup\">\n", .{safe_domain});
+    try buf.print(allocator, "      <descr lang=\"en\">Email setup instructions for {s}</descr>\n", .{safe_display});
     try buf.appendSlice(allocator, "    </documentation>\n");
 
     try buf.appendSlice(allocator, "  </emailProvider>\n");
 
     // CardDAV addressbook (Thunderbird supports this since v102+)
     if (config.enable_carddav) {
-        const carddav_host = config.caldav_hostname orelse config.hostname;
+        const carddav_host = try xmlEscapeAlloc(allocator, config.caldav_hostname orelse config.hostname);
+        defer allocator.free(carddav_host);
         try buf.appendSlice(allocator, "  <addressBook type=\"carddav\">\n");
         try buf.print(allocator, "    <hostname>{s}</hostname>\n", .{carddav_host});
         try buf.print(allocator, "    <port>{d}</port>\n", .{config.caldav_port});
@@ -424,6 +488,11 @@ pub fn generateOutlookXML(
     config: AutoconfigConfig,
     email: []const u8,
 ) ![]u8 {
+    const safe_email = try xmlEscapeAlloc(allocator, email);
+    defer allocator.free(safe_email);
+    const safe_host = try xmlEscapeAlloc(allocator, config.hostname);
+    defer allocator.free(safe_host);
+
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
@@ -439,9 +508,9 @@ pub fn generateOutlookXML(
     if (config.enable_imap) {
         try buf.appendSlice(allocator, "      <Protocol>\n");
         try buf.appendSlice(allocator, "        <Type>IMAP</Type>\n");
-        try buf.print(allocator, "        <Server>{s}</Server>\n", .{config.hostname});
+        try buf.print(allocator, "        <Server>{s}</Server>\n", .{safe_host});
         try buf.print(allocator, "        <Port>{d}</Port>\n", .{config.imaps_port});
-        try buf.print(allocator, "        <LoginName>{s}</LoginName>\n", .{email});
+        try buf.print(allocator, "        <LoginName>{s}</LoginName>\n", .{safe_email});
         try buf.appendSlice(allocator, "        <DomainRequired>off</DomainRequired>\n");
         try buf.appendSlice(allocator, "        <SPA>off</SPA>\n");
         try buf.appendSlice(allocator, "        <SSL>on</SSL>\n");
@@ -453,9 +522,9 @@ pub fn generateOutlookXML(
     if (config.enable_pop3) {
         try buf.appendSlice(allocator, "      <Protocol>\n");
         try buf.appendSlice(allocator, "        <Type>POP3</Type>\n");
-        try buf.print(allocator, "        <Server>{s}</Server>\n", .{config.hostname});
+        try buf.print(allocator, "        <Server>{s}</Server>\n", .{safe_host});
         try buf.print(allocator, "        <Port>{d}</Port>\n", .{config.pop3_port});
-        try buf.print(allocator, "        <LoginName>{s}</LoginName>\n", .{email});
+        try buf.print(allocator, "        <LoginName>{s}</LoginName>\n", .{safe_email});
         try buf.appendSlice(allocator, "        <DomainRequired>off</DomainRequired>\n");
         try buf.appendSlice(allocator, "        <SPA>off</SPA>\n");
         try buf.appendSlice(allocator, "        <SSL>on</SSL>\n");
@@ -466,9 +535,9 @@ pub fn generateOutlookXML(
     // SMTP protocol
     try buf.appendSlice(allocator, "      <Protocol>\n");
     try buf.appendSlice(allocator, "        <Type>SMTP</Type>\n");
-    try buf.print(allocator, "        <Server>{s}</Server>\n", .{config.hostname});
+    try buf.print(allocator, "        <Server>{s}</Server>\n", .{safe_host});
     try buf.print(allocator, "        <Port>{d}</Port>\n", .{config.smtp_port});
-    try buf.print(allocator, "        <LoginName>{s}</LoginName>\n", .{email});
+    try buf.print(allocator, "        <LoginName>{s}</LoginName>\n", .{safe_email});
     try buf.appendSlice(allocator, "        <DomainRequired>off</DomainRequired>\n");
     try buf.appendSlice(allocator, "        <SPA>off</SPA>\n");
     try buf.appendSlice(allocator, "        <Encryption>TLS</Encryption>\n");
@@ -502,9 +571,22 @@ pub fn generateAppleMobileconfig(
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    // Extract username and domain from the email address
-    const username = extractLocalPart(email) orelse email;
-    const email_domain = extractDomainFromEmail(email) orelse config.domain;
+    // Extract username and domain from the email address (un-escaped for UUID hashing)
+    const raw_username = extractLocalPart(email) orelse email;
+    const raw_email_domain = extractDomainFromEmail(email) orelse config.domain;
+
+    const safe_email = try xmlEscapeAlloc(allocator, email);
+    defer allocator.free(safe_email);
+    const safe_username = try xmlEscapeAlloc(allocator, raw_username);
+    defer allocator.free(safe_username);
+    const safe_email_domain = try xmlEscapeAlloc(allocator, raw_email_domain);
+    defer allocator.free(safe_email_domain);
+    const safe_display = try xmlEscapeAlloc(allocator, config.display_name);
+    defer allocator.free(safe_display);
+    const safe_host = try xmlEscapeAlloc(allocator, config.hostname);
+    defer allocator.free(safe_host);
+    const safe_dav_host = try xmlEscapeAlloc(allocator, config.caldav_hostname orelse config.hostname);
+    defer allocator.free(safe_dav_host);
 
     // Generate payload UUIDs from the email and domain, folding in the optional
     // per-download nonce. With an empty nonce these are stable (so a reinstall
@@ -523,10 +605,12 @@ pub fn generateAppleMobileconfig(
     // Suffix appended to every PayloadIdentifier so identifiers are unique per
     // download too (the UUID alone is not what Apple's dedup keys on). Empty
     // when no nonce is set, leaving identifiers unchanged.
-    const id_suffix = if (nonce.len > 0)
+    const raw_id_suffix = if (nonce.len > 0)
         try std.fmt.allocPrint(allocator, ".{s}", .{nonce})
     else
         try allocator.dupe(u8, "");
+    defer allocator.free(raw_id_suffix);
+    const id_suffix = try xmlEscapeAlloc(allocator, raw_id_suffix);
     defer allocator.free(id_suffix);
 
     // Plist XML header
@@ -546,15 +630,14 @@ pub fn generateAppleMobileconfig(
     if (config.enable_eas) {
         const eas_uuid = try uuidFor(allocator, email, "eas", nonce);
         defer allocator.free(eas_uuid);
-        const eas_host = config.caldav_hostname orelse config.hostname;
 
         try buf.appendSlice(allocator, "    <dict>\n");
         try buf.appendSlice(allocator, "      <key>PayloadDescription</key>\n");
-        try buf.print(allocator, "      <string>Exchange ActiveSync account for {s}</string>\n", .{email_domain});
+        try buf.print(allocator, "      <string>Exchange ActiveSync account for {s}</string>\n", .{safe_email_domain});
         try buf.appendSlice(allocator, "      <key>PayloadDisplayName</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{config.display_name});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_display});
         try buf.appendSlice(allocator, "      <key>PayloadIdentifier</key>\n");
-        try buf.print(allocator, "      <string>com.{s}.eas.account{s}</string>\n", .{ email_domain, id_suffix });
+        try buf.print(allocator, "      <string>com.{s}.eas.account{s}</string>\n", .{ safe_email_domain, id_suffix });
         try buf.appendSlice(allocator, "      <key>PayloadType</key>\n");
         try buf.appendSlice(allocator, "      <string>com.apple.eas.account</string>\n");
         try buf.appendSlice(allocator, "      <key>PayloadUUID</key>\n");
@@ -563,11 +646,11 @@ pub fn generateAppleMobileconfig(
         try buf.appendSlice(allocator, "      <integer>1</integer>\n");
 
         try buf.appendSlice(allocator, "      <key>EmailAddress</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>Host</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{eas_host});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_dav_host});
         try buf.appendSlice(allocator, "      <key>UserName</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>SSL</key>\n");
         try buf.appendSlice(allocator, "      <true/>\n");
         try buf.appendSlice(allocator, "      <key>PreventMove</key>\n");
@@ -587,25 +670,25 @@ pub fn generateAppleMobileconfig(
 
         // Incoming mail server (IMAP)
         try buf.appendSlice(allocator, "      <key>EmailAccountDescription</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{config.display_name});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_display});
         try buf.appendSlice(allocator, "      <key>EmailAccountName</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{username});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_username});
         try buf.appendSlice(allocator, "      <key>EmailAccountType</key>\n");
         try buf.appendSlice(allocator, "      <string>EmailTypeIMAP</string>\n");
         try buf.appendSlice(allocator, "      <key>EmailAddress</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_email});
 
         // Incoming server settings
         try buf.appendSlice(allocator, "      <key>IncomingMailServerAuthentication</key>\n");
         try buf.appendSlice(allocator, "      <string>EmailAuthPassword</string>\n");
         try buf.appendSlice(allocator, "      <key>IncomingMailServerHostName</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{config.hostname});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_host});
         try buf.appendSlice(allocator, "      <key>IncomingMailServerPortNumber</key>\n");
         try buf.print(allocator, "      <integer>{d}</integer>\n", .{config.imaps_port});
         try buf.appendSlice(allocator, "      <key>IncomingMailServerUseSSL</key>\n");
         try buf.appendSlice(allocator, "      <true/>\n");
         try buf.appendSlice(allocator, "      <key>IncomingMailServerUsername</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>IncomingPassword</key>\n");
         try buf.appendSlice(allocator, "      <string></string>\n");
 
@@ -613,13 +696,13 @@ pub fn generateAppleMobileconfig(
         try buf.appendSlice(allocator, "      <key>OutgoingMailServerAuthentication</key>\n");
         try buf.appendSlice(allocator, "      <string>EmailAuthPassword</string>\n");
         try buf.appendSlice(allocator, "      <key>OutgoingMailServerHostName</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{config.hostname});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_host});
         try buf.appendSlice(allocator, "      <key>OutgoingMailServerPortNumber</key>\n");
         try buf.print(allocator, "      <integer>{d}</integer>\n", .{config.smtp_port});
         try buf.appendSlice(allocator, "      <key>OutgoingMailServerUseSSL</key>\n");
         try buf.appendSlice(allocator, "      <true/>\n");
         try buf.appendSlice(allocator, "      <key>OutgoingMailServerUsername</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>OutgoingPassword</key>\n");
         try buf.appendSlice(allocator, "      <string></string>\n");
         try buf.appendSlice(allocator, "      <key>OutgoingPasswordSameAsIncomingPassword</key>\n");
@@ -627,11 +710,11 @@ pub fn generateAppleMobileconfig(
 
         // Payload identification for the email account
         try buf.appendSlice(allocator, "      <key>PayloadDescription</key>\n");
-        try buf.print(allocator, "      <string>Email account configuration for {s}</string>\n", .{email_domain});
+        try buf.print(allocator, "      <string>Email account configuration for {s}</string>\n", .{safe_email_domain});
         try buf.appendSlice(allocator, "      <key>PayloadDisplayName</key>\n");
-        try buf.print(allocator, "      <string>{s} Email</string>\n", .{config.display_name});
+        try buf.print(allocator, "      <string>{s} Email</string>\n", .{safe_display});
         try buf.appendSlice(allocator, "      <key>PayloadIdentifier</key>\n");
-        try buf.print(allocator, "      <string>com.{s}.email.account{s}</string>\n", .{ email_domain, id_suffix });
+        try buf.print(allocator, "      <string>com.{s}.email.account{s}</string>\n", .{ safe_email_domain, id_suffix });
         try buf.appendSlice(allocator, "      <key>PayloadType</key>\n");
         try buf.appendSlice(allocator, "      <string>com.apple.mail.managed</string>\n");
         try buf.appendSlice(allocator, "      <key>PayloadUUID</key>\n");
@@ -652,27 +735,26 @@ pub fn generateAppleMobileconfig(
     if (config.enable_carddav) {
         const carddav_uuid = try uuidFor(allocator, email, "carddav", nonce);
         defer allocator.free(carddav_uuid);
-        const carddav_host = config.caldav_hostname orelse config.hostname;
 
         try buf.appendSlice(allocator, "    <dict>\n");
         try buf.appendSlice(allocator, "      <key>CardDAVAccountDescription</key>\n");
-        try buf.print(allocator, "      <string>{s} Contacts</string>\n", .{config.display_name});
+        try buf.print(allocator, "      <string>{s} Contacts</string>\n", .{safe_display});
         try buf.appendSlice(allocator, "      <key>CardDAVHostName</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{carddav_host});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_dav_host});
         try buf.appendSlice(allocator, "      <key>CardDAVPort</key>\n");
         try buf.print(allocator, "      <integer>{d}</integer>\n", .{config.caldav_port});
         try buf.appendSlice(allocator, "      <key>CardDAVPrincipalURL</key>\n");
-        try buf.print(allocator, "      <string>/principals/{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>/principals/{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>CardDAVUseSSL</key>\n");
         try buf.appendSlice(allocator, "      <true/>\n");
         try buf.appendSlice(allocator, "      <key>CardDAVUsername</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>PayloadDescription</key>\n");
-        try buf.print(allocator, "      <string>CardDAV contacts for {s}</string>\n", .{email_domain});
+        try buf.print(allocator, "      <string>CardDAV contacts for {s}</string>\n", .{safe_email_domain});
         try buf.appendSlice(allocator, "      <key>PayloadDisplayName</key>\n");
-        try buf.print(allocator, "      <string>{s} Contacts</string>\n", .{config.display_name});
+        try buf.print(allocator, "      <string>{s} Contacts</string>\n", .{safe_display});
         try buf.appendSlice(allocator, "      <key>PayloadIdentifier</key>\n");
-        try buf.print(allocator, "      <string>com.{s}.carddav.account{s}</string>\n", .{ email_domain, id_suffix });
+        try buf.print(allocator, "      <string>com.{s}.carddav.account{s}</string>\n", .{ safe_email_domain, id_suffix });
         try buf.appendSlice(allocator, "      <key>PayloadType</key>\n");
         try buf.appendSlice(allocator, "      <string>com.apple.carddav.account</string>\n");
         try buf.appendSlice(allocator, "      <key>PayloadUUID</key>\n");
@@ -686,27 +768,26 @@ pub fn generateAppleMobileconfig(
     if (config.enable_caldav_profile) {
         const caldav_uuid = try uuidFor(allocator, email, "caldav", nonce);
         defer allocator.free(caldav_uuid);
-        const caldav_host = config.caldav_hostname orelse config.hostname;
 
         try buf.appendSlice(allocator, "    <dict>\n");
         try buf.appendSlice(allocator, "      <key>CalDAVAccountDescription</key>\n");
-        try buf.print(allocator, "      <string>{s} Calendar</string>\n", .{config.display_name});
+        try buf.print(allocator, "      <string>{s} Calendar</string>\n", .{safe_display});
         try buf.appendSlice(allocator, "      <key>CalDAVHostName</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{caldav_host});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_dav_host});
         try buf.appendSlice(allocator, "      <key>CalDAVPort</key>\n");
         try buf.print(allocator, "      <integer>{d}</integer>\n", .{config.caldav_port});
         try buf.appendSlice(allocator, "      <key>CalDAVPrincipalURL</key>\n");
-        try buf.print(allocator, "      <string>/principals/{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>/principals/{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>CalDAVUseSSL</key>\n");
         try buf.appendSlice(allocator, "      <true/>\n");
         try buf.appendSlice(allocator, "      <key>CalDAVUsername</key>\n");
-        try buf.print(allocator, "      <string>{s}</string>\n", .{email});
+        try buf.print(allocator, "      <string>{s}</string>\n", .{safe_email});
         try buf.appendSlice(allocator, "      <key>PayloadDescription</key>\n");
-        try buf.print(allocator, "      <string>CalDAV calendar for {s}</string>\n", .{email_domain});
+        try buf.print(allocator, "      <string>CalDAV calendar for {s}</string>\n", .{safe_email_domain});
         try buf.appendSlice(allocator, "      <key>PayloadDisplayName</key>\n");
-        try buf.print(allocator, "      <string>{s} Calendar</string>\n", .{config.display_name});
+        try buf.print(allocator, "      <string>{s} Calendar</string>\n", .{safe_display});
         try buf.appendSlice(allocator, "      <key>PayloadIdentifier</key>\n");
-        try buf.print(allocator, "      <string>com.{s}.caldav.account{s}</string>\n", .{ email_domain, id_suffix });
+        try buf.print(allocator, "      <string>com.{s}.caldav.account{s}</string>\n", .{ safe_email_domain, id_suffix });
         try buf.appendSlice(allocator, "      <key>PayloadType</key>\n");
         try buf.appendSlice(allocator, "      <string>com.apple.caldav.account</string>\n");
         try buf.appendSlice(allocator, "      <key>PayloadUUID</key>\n");
@@ -720,13 +801,13 @@ pub fn generateAppleMobileconfig(
 
     // Profile-level metadata
     try buf.appendSlice(allocator, "  <key>PayloadDescription</key>\n");
-    try buf.print(allocator, "  <string>Configures email account for {s}</string>\n", .{email_domain});
+    try buf.print(allocator, "  <string>Configures email account for {s}</string>\n", .{safe_email_domain});
     try buf.appendSlice(allocator, "  <key>PayloadDisplayName</key>\n");
-    try buf.print(allocator, "  <string>{s} Mail</string>\n", .{config.display_name});
+    try buf.print(allocator, "  <string>{s} Mail</string>\n", .{safe_display});
     try buf.appendSlice(allocator, "  <key>PayloadIdentifier</key>\n");
-    try buf.print(allocator, "  <string>com.{s}.email.profile{s}</string>\n", .{ email_domain, id_suffix });
+    try buf.print(allocator, "  <string>com.{s}.email.profile{s}</string>\n", .{ safe_email_domain, id_suffix });
     try buf.appendSlice(allocator, "  <key>PayloadOrganization</key>\n");
-    try buf.print(allocator, "  <string>{s}</string>\n", .{config.display_name});
+    try buf.print(allocator, "  <string>{s}</string>\n", .{safe_display});
     try buf.appendSlice(allocator, "  <key>PayloadRemovalDisallowed</key>\n");
     try buf.appendSlice(allocator, "  <false/>\n");
     try buf.appendSlice(allocator, "  <key>PayloadType</key>\n");

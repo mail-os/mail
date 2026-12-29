@@ -2277,8 +2277,6 @@ fn webMobileconfig(allocator: std.mem.Allocator, config: *const CalDavConfig, pa
     var email_buffer: [254]u8 = undefined;
     const email = percentDecodeOnce(encoded_email, &email_buffer) orelse return error.InvalidEmail;
     if (!security.validateEmailAddress(email)) return error.InvalidEmail;
-    const escaped_email = try xmlEscape(allocator, email);
-    defer allocator.free(escaped_email);
     const services = autoconfig.extractQueryParam(query, "services");
     const dav_only = services != null and std.mem.eql(u8, services.?, "dav");
     const eas_only = services != null and std.mem.eql(u8, services.?, "eas");
@@ -2298,7 +2296,7 @@ fn webMobileconfig(allocator: std.mem.Allocator, config: *const CalDavConfig, pa
         .caldav_port = config.public_dav_port,
         .profile_nonce = nextProfileNonce(&nonce_buf),
     };
-    const profile = try autoconfig.generateAppleMobileconfig(allocator, ac, escaped_email);
+    const profile = try autoconfig.generateAppleMobileconfig(allocator, ac, email);
     return .{ .content_type = "application/x-apple-aspen-config; charset=utf-8", .body = profile, .disposition = "attachment; filename=\"mail.mobileconfig\"" };
 }
 

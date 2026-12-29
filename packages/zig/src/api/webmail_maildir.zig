@@ -1388,6 +1388,13 @@ pub fn setFlags(
     return setFlagsLocked(allocator, db, user, folder, uid, flags);
 }
 
+pub fn getFlagsLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, uid: i64) !Flags {
+    if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
+    const canonical = canonicalFolder(folder);
+    const ref = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
+    return flagsFrom(ref.name);
+}
+
 pub fn setFlagsLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, uid: i64, flags: Flags) !Flags {
     if (!isValidFolderName(folder)) return MaildirError.InvalidFolderName;
     const canonical = canonicalFolder(folder);

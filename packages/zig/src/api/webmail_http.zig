@@ -275,6 +275,7 @@ pub const WebmailHttpServer = struct {
 
     pub fn deinit(self: *WebmailHttpServer) void {
         self.stop();
+        if (self.cert_key_pair) |*ckp| ckp.deinit(self.allocator);
         self.login_limiter.deinit();
         self.reset_limiter.deinit();
     }
@@ -284,7 +285,7 @@ pub const WebmailHttpServer = struct {
         self.listener = try socket.Server.listen(address, .{ .reuse_address = true });
         errdefer self.stop();
         try self.listener.?.setNonBlocking(true);
-        self.running.store(true, .monotonic);
+        self.running.store(true, .release);
     }
 
     pub fn start(self: *WebmailHttpServer) !void {
@@ -302,17 +303,21 @@ pub const WebmailHttpServer = struct {
             break :blk try std.Thread.spawn(.{}, deliveryWorker, .{self});
         } else null;
         defer {
-            self.running.store(false, .monotonic);
+            self.running.store(false, .release);
             if (worker) |thread| thread.join();
             // Main joins this listener before freeing the shared database,
-            // session manager and CardDAV contact store. Detached handlers
-            // must finish before those owners can be destroyed.
-            while (self.active_connections.load(.acquire) != 0) time_compat.sleepMs(10);
+            // session manager and CardDAV contact store. Drain in-flight
+            // handlers with a bounded wait so a wedged peer cannot hang shutdown.
+            var waited_ms: u32 = 0;
+            while (self.active_connections.load(.acquire) != 0 and waited_ms < 10_000) {
+                time_compat.sleepMs(10);
+                waited_ms += 10;
+            }
         }
         var last_sweep = time_compat.timestamp();
         const sweep_interval_seconds: i64 = 600;
 
-        while (self.running.load(.monotonic)) {
+        while (self.running.load(.acquire)) {
             const now = time_compat.timestamp();
             if (!is_private and now - last_sweep >= sweep_interval_seconds) {
                 last_sweep = now;
@@ -324,7 +329,7 @@ pub const WebmailHttpServer = struct {
             }
 
             const connection = self.listener.?.accept() catch |err| {
-                if (!self.running.load(.monotonic)) break;
+                if (!self.running.load(.acquire)) break;
                 if (err == error.OperationCancelled or err == error.WouldBlock) {
                     self.listener.?.waitReadable(1000);
                     continue;
@@ -360,7 +365,7 @@ pub const WebmailHttpServer = struct {
     }
 
     pub fn requestStop(self: *WebmailHttpServer) void {
-        self.running.store(false, .monotonic);
+        self.running.store(false, .release);
     }
 };
 
@@ -371,7 +376,7 @@ const ConnCtx = struct {
 
 fn deliveryWorker(server: *WebmailHttpServer) void {
     var next_retention_check: i64 = 0;
-    while (server.running.load(.monotonic)) {
+    while (server.running.load(.acquire)) {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const now = time_compat.timestamp();
         const delivered = server.service.dispatchDue(scratch.allocator(), now) catch |err| blk: {
@@ -505,15 +510,46 @@ const Request = struct {
     }
 };
 
+/// Validate HTTP/1.x header framing against request smuggling (RFC 9112):
+/// reject bare CR/LF, obs-fold, whitespace before ':', duplicate Host, and
+/// any Transfer-Encoding header (including obfuscated spacing).
+fn validateHeaders(headers_block: []const u8) error{MalformedRequest}!void {
+    var pos: usize = 0;
+    var host_count: usize = 0;
+    while (pos < headers_block.len) {
+        const crlf = std.mem.indexOfPos(u8, headers_block, pos, "\r\n") orelse return error.MalformedRequest;
+        const line = headers_block[pos..crlf];
+        pos = crlf + 2;
+        if (line.len == 0) {
+            if (pos != headers_block.len) return error.MalformedRequest;
+            break;
+        }
+        // Reject bare CR or LF inside a header line
+        if (std.mem.indexOfAny(u8, line, "\r\n") != null) return error.MalformedRequest;
+        // Reject obs-fold (leading whitespace)
+        if (line[0] == ' ' or line[0] == '\t') return error.MalformedRequest;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.MalformedRequest;
+        const raw_name = line[0..colon];
+        if (!Request.validHeaderName(raw_name)) return error.MalformedRequest;
+        if (std.ascii.eqlIgnoreCase(raw_name, "Transfer-Encoding")) return error.MalformedRequest;
+        if (std.ascii.eqlIgnoreCase(raw_name, "Host")) {
+            host_count += 1;
+            if (host_count > 1) return error.MalformedRequest;
+        }
+    }
+}
+
 /// Read and parse a full HTTP request (request line + headers + body, honoring
 /// Content-Length). Returns null if the connection closed cleanly with no data.
 fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator: std.mem.Allocator) !?Request {
     var buf: std.ArrayList(u8) = .empty;
     var chunk: [8192]u8 = undefined;
+    const header_deadline_ms = time_compat.milliTimestamp() + 30_000;
 
     // Read until we have the full header block.
     var header_len: usize = 0;
     while (true) {
+        if (time_compat.milliTimestamp() > header_deadline_ms) return error.MalformedRequest;
         const n = conn.read(&chunk) catch |err| {
             if (buf.items.len == 0) return null;
             return err;
@@ -538,12 +574,20 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
 
     const head = buf.items[0..header_len];
 
-    // Request line.
+    // Request line: METHOD SP request-target SP HTTP/1.x
     const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return error.MalformedRequest;
     const request_line = head[0..line_end];
+    if (std.mem.indexOfAny(u8, request_line, "\r\n") != null) return error.MalformedRequest;
     var parts = std.mem.splitScalar(u8, request_line, ' ');
-    const method = try allocator.dupe(u8, parts.next() orelse return error.MalformedRequest);
-    const target = try allocator.dupe(u8, parts.next() orelse return error.MalformedRequest);
+    const method_raw = parts.next() orelse return error.MalformedRequest;
+    const target_raw = parts.next() orelse return error.MalformedRequest;
+    const version_raw = parts.next() orelse return error.MalformedRequest;
+    if (parts.next() != null) return error.MalformedRequest;
+    if (method_raw.len == 0 or target_raw.len == 0) return error.MalformedRequest;
+    if (!std.mem.eql(u8, version_raw, "HTTP/1.1") and !std.mem.eql(u8, version_raw, "HTTP/1.0")) return error.MalformedRequest;
+    for (target_raw) |c| if (c <= 0x20 or c == 0x7f) return error.MalformedRequest;
+    const method = try allocator.dupe(u8, method_raw);
+    const target = try allocator.dupe(u8, target_raw);
 
     // Split path?query.
     var path = target;
@@ -554,6 +598,7 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
     }
 
     const headers_block = try allocator.dupe(u8, head[line_end + 2 .. header_len]);
+    try validateHeaders(headers_block);
     const loopback_bind = std.mem.eql(u8, server.config.bind_host, "127.0.0.1") or std.mem.eql(u8, server.config.bind_host, "::1");
     const peer = conn.peerIp();
     const loopback_peer = std.mem.eql(u8, peer, "127.0.0.1") or std.mem.eql(u8, peer, "::1");
@@ -578,9 +623,10 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
     if (std.mem.eql(u8, path, "/webmail/auth/hosted")) body_limit = session_mod.token_hex_len + "proof=".len;
     if (std.mem.eql(u8, path, mfa_path) or std.mem.eql(u8, path, hosted_factor_path)) body_limit = @min(body_limit, 4096);
     const file_upload = std.mem.eql(u8, path, file_links.path);
+    const attachment_upload = std.mem.eql(u8, path, "/webmail/api/uploads");
     errdefer if (request.holds_file_transfer) server.releaseFileTransfer();
     if (server.config.provisioning == null and std.mem.eql(u8, method, "POST") and
-        (file_upload or std.mem.eql(u8, path, "/webmail/api/uploads")))
+        (file_upload or attachment_upload))
     {
         if (!isSameOrigin(request)) return error.CrossOrigin;
         var session = try resolveRequestSession(server, allocator, request);
@@ -589,24 +635,27 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
             if (!try expectedAccountMatches(allocator, request, session.username)) return error.AccountChanged;
             body_limit = try file_links.uploadLimit(server.db, session.username);
             if (body_limit == 0) return error.Unauthorized;
-            if (!server.claimFileTransfer()) return error.FileTransfersBusy;
-            request.holds_file_transfer = true;
-        } else body_limit = (try server.service.limits(session.username)).maxFileBytes;
+        } else {
+            body_limit = (try server.service.limits(session.username)).maxFileBytes;
+        }
+        if (!server.claimFileTransfer()) return error.FileTransfersBusy;
+        request.holds_file_transfer = true;
     }
 
     // Body, per Content-Length.
     var body: []const u8 = "";
     if (try findContentLength(headers_block)) |clen| {
         if (clen > body_limit) return error.RequestTooLarge;
-        const have = buf.items.len - header_len;
+        try buf.ensureTotalCapacity(allocator, header_len + clen);
+        const body_deadline_ms = time_compat.milliTimestamp() + @as(i64, if (file_upload or attachment_upload) 300_000 else 60_000);
         while (buf.items.len - header_len < clen) {
+            if (time_compat.milliTimestamp() > body_deadline_ms) return error.MalformedRequest;
             const remaining = header_len + clen - buf.items.len;
             const n = try conn.read(chunk[0..@min(chunk.len, remaining)]);
             if (n == 0) break;
             try buf.appendSlice(allocator, chunk[0..n]);
             if (buf.items.len > header_len + body_limit) return error.RequestTooLarge;
         }
-        _ = have;
         if (buf.items.len < header_len + clen) return error.MalformedRequest;
         const end = header_len + clen;
         body = buf.items[header_len..end];
@@ -904,51 +953,52 @@ fn handleConnection(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena
     // unconditionally — an unauthenticated visitor is redirected client-side to
     // /login (and the shell starts hidden, so nothing leaks).
     if (std.mem.eql(u8, req.method, "GET")) {
+        const is_https = publicHttps(server);
         if (std.mem.eql(u8, p, "/")) {
-            return serveAsset(conn, arena, index_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, index_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/status")) {
-            return serveAsset(conn, arena, status_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, status_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/mailboxes") and server.config.operator_id != null) {
             if (!isSecureBrowserRequest(server, req))
                 return sendError(conn, arena, 403, "https_required", "Use HTTPS to manage server mailboxes");
-            return serveAsset(conn, arena, mailbox_admin_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, mailbox_admin_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/calendar")) {
-            return serveAsset(conn, arena, calendar_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, calendar_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/shared")) {
-            return serveAsset(conn, arena, shared_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, shared_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/combined")) {
-            return serveAsset(conn, arena, combined_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, combined_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/snapshot")) {
-            return serveAsset(conn, arena, snapshot_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, snapshot_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/file-link")) {
-            return serveAsset(conn, arena, file_link_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, file_link_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/login")) {
-            return serveAsset(conn, arena, login_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, login_html, "text/html; charset=utf-8", is_https);
         }
         // One page asks for a link (/forgot) and spends it (/reset#token=...).
         if (std.mem.eql(u8, p, "/forgot") or std.mem.eql(u8, p, "/reset")) {
-            return serveAsset(conn, arena, recover_html, "text/html; charset=utf-8");
+            return serveAsset(conn, arena, recover_html, "text/html; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/styles.css")) {
-            return serveAsset(conn, arena, styles_css, "text/css; charset=utf-8");
+            return serveAsset(conn, arena, styles_css, "text/css; charset=utf-8", is_https);
         }
         if (std.mem.eql(u8, p, "/mail.webmanifest")) {
-            return serveAsset(conn, arena, @embedFile("webmail_dist/mail.webmanifest"), "application/manifest+json; charset=utf-8");
+            return serveAsset(conn, arena, @embedFile("webmail_dist/mail.webmanifest"), "application/manifest+json; charset=utf-8", is_https);
         }
         inline for (.{ "mail-icon-192.png", "mail-icon-512.png", "mail-icon-maskable.png" }) |icon| {
             if (std.mem.eql(u8, p, "/" ++ icon))
-                return serveAsset(conn, arena, @embedFile("webmail_dist/" ++ icon), "image/png");
+                return serveAsset(conn, arena, @embedFile("webmail_dist/" ++ icon), "image/png", is_https);
         }
         if (std.mem.eql(u8, p, "/mail-notifications.js")) {
-            return serveAsset(conn, arena, notifications_worker, "application/javascript; charset=utf-8");
+            return serveAsset(conn, arena, notifications_worker, "application/javascript; charset=utf-8", is_https);
         }
     }
 
@@ -957,7 +1007,7 @@ fn handleConnection(server: *WebmailHttpServer, conn: *webmail_tls.Stream, arena
 
 /// Serve an embedded static asset with sensible caching + security headers.
 /// HTML is not cached (so a deploy is picked up immediately); CSS caches briefly.
-fn serveAsset(conn: *webmail_tls.Stream, arena: std.mem.Allocator, body: []const u8, content_type: []const u8) !void {
+fn serveAsset(conn: *webmail_tls.Stream, arena: std.mem.Allocator, body: []const u8, content_type: []const u8, is_https: bool) !void {
     var resp: std.ArrayList(u8) = .empty;
     const w = jw(&resp, arena);
     try w.writeAll("HTTP/1.1 200 OK\r\n");
@@ -965,11 +1015,15 @@ fn serveAsset(conn: *webmail_tls.Stream, arena: std.mem.Allocator, body: []const
     try w.print("Content-Length: {d}\r\n", .{body.len});
     try w.writeAll("X-Content-Type-Options: nosniff\r\n");
     try w.writeAll("X-Frame-Options: DENY\r\n");
+    if (is_https) {
+        try w.writeAll("Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n");
+    }
     if (std.mem.indexOf(u8, content_type, "text/html") != null) {
         try w.writeAll("Cache-Control: no-cache\r\n");
         // A reset page carries its token in the URL fragment; no link on any
         // page should hand the URL to another site.
         try w.writeAll("Referrer-Policy: no-referrer\r\n");
+        try w.writeAll("Content-Security-Policy: default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'\r\n");
     } else {
         try w.writeAll("Cache-Control: public, max-age=3600\r\n");
     }
@@ -1092,7 +1146,7 @@ fn handleCombinedAccounts(server: *WebmailHttpServer, conn: *webmail_tls.Stream,
             return combinedError(conn, a, service_mod.ServiceError.InvalidPayload);
         if (credentials.factor != null and !publicHttps(server)) return mfaError(conn, a, error.MfaUnavailable);
         const link = try store.newId(a);
-        const ip = if (req.trust_forwarded_headers) req.header("X-Real-IP") orelse conn.peerIp() else conn.peerIp();
+        const ip = clientIp(req, conn);
         const attempt = (server.login_limiter.beginAuthAttempt(ip) catch null) orelse
             return sendError(conn, a, 429, "rate_limited", "Too many sign-in attempts. Try again later.");
         var source = server.sessions.loginWithFactor(credentials.username, credentials.password, ip, req.header("User-Agent"), .{
@@ -1315,7 +1369,10 @@ fn handleHostedFactor(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a: 
     const challenge = session_mod.parseCookie(req.header("Cookie") orelse "", hosted_factor_cookie) orelse
         return invalidHostedProof(conn, a);
     if (challenge.len != session_mod.token_hex_len) return invalidHostedProof(conn, a);
-    const code = (try jsonStringFieldAlloc(a, req.body, "factor")) orelse return mfaError(conn, a, error.FactorRequired);
+    const FactorPayload = struct { factor: ?[]const u8 = null };
+    const parsed_factor = std.json.parseFromSliceLeaky(FactorPayload, a, req.body, .{ .ignore_unknown_fields = true }) catch
+        return mfaError(conn, a, error.FactorRequired);
+    const code = parsed_factor.factor orelse return mfaError(conn, a, error.FactorRequired);
     const ip = clientIp(req, conn);
     const attempt = (server.login_limiter.beginAuthAttempt(ip) catch null) orelse return mfaError(conn, a, error.AuthenticationRateLimited);
     const input = try hostedSessionRequest(server, a, req);
@@ -1352,15 +1409,20 @@ fn handleMfaSettings(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a: s
     const available = key != null and publicHttps(server) and server.config.secure_cookies;
     if ((op == .begin or op == .confirm) and !available)
         return sendError(conn, a, 503, "mfa_unavailable", "Two-step setup is unavailable on this server.");
+    const MfaBody = struct { currentPassword: ?[]const u8 = null, factor: ?[]const u8 = null };
+    const mfa_body: MfaBody = if (op == .status) .{} else (std.json.parseFromSliceLeaky(MfaBody, a, req.body, .{ .ignore_unknown_fields = true }) catch
+        return sendError(conn, a, 400, "bad_request", "Invalid request body."));
+    defer if (mfa_body.currentPassword) |pw| std.crypto.secureZero(u8, @constCast(pw));
+
     var user = if (op == .begin) blk: {
-        const password = (try jsonStringFieldAlloc(a, req.body, "currentPassword")) orelse "";
+        const password = mfa_body.currentPassword orelse "";
         if (password.len == 0 or password.len > 1024) return sendError(conn, a, 400, "bad_request", "Enter your current password.");
         const verified = server.auth.verifyWebmailPrimary(clientIp(req, conn), session.username, password) catch |err| return mfaError(conn, a, err);
         break :blk verified orelse return sendError(conn, a, 400, "invalid_credentials", "Current password is incorrect.");
     } else try server.db.getUserByUsername(session.username);
     defer user.deinit(if (op == .begin) server.auth.allocator else server.db.allocator);
     const code = switch (op) {
-        .confirm, .disable => (try jsonStringFieldAlloc(a, req.body, "factor")) orelse return mfaError(conn, a, error.FactorRequired),
+        .confirm, .disable => mfa_body.factor orelse return mfaError(conn, a, error.FactorRequired),
         else => "",
     };
     const now = time_compat.timestamp();
@@ -1868,8 +1930,12 @@ fn handleRecoveryUpdate(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a
     if (!isSameOrigin(req)) return sendError(conn, arena, 403, "forbidden", "Cross-origin request rejected");
     var sess = (try requireSession(server, conn, arena, req)) orelse return;
     defer sess.deinit(server.allocator);
-    const current_password = (try jsonStringFieldAlloc(arena, req.body, "currentPassword")) orelse return sendError(conn, arena, 400, "bad_request", "Enter your current password");
-    const wanted_raw = (try jsonStringFieldAlloc(arena, req.body, "recovery")) orelse return sendError(conn, arena, 400, "bad_request", "Missing recovery address");
+    const RecoveryPayload = struct { currentPassword: ?[]const u8 = null, recovery: ?[]const u8 = null };
+    const parsed_recovery = std.json.parseFromSliceLeaky(RecoveryPayload, arena, req.body, .{ .ignore_unknown_fields = true }) catch
+        return sendError(conn, arena, 400, "bad_request", "Invalid request body");
+    defer if (parsed_recovery.currentPassword) |pw| std.crypto.secureZero(u8, @constCast(pw));
+    const current_password = parsed_recovery.currentPassword orelse return sendError(conn, arena, 400, "bad_request", "Enter your current password");
+    const wanted_raw = parsed_recovery.recovery orelse return sendError(conn, arena, 400, "bad_request", "Missing recovery address");
     const key = try std.fmt.allocPrint(arena, "recovery:{s}", .{sess.username});
     if (!try server.login_limiter.checkAndIncrementUser(key)) return sendError(conn, arena, 429, "rate_limited", "Too many attempts. Please wait five minutes");
     if (!try server.auth.verifyCredentials(sess.username, current_password)) return sendError(conn, arena, 400, "invalid_credentials", "Current password is incorrect");
@@ -4260,7 +4326,10 @@ fn handlePrivateGroupUndo(server: *WebmailHttpServer, conn: *webmail_tls.Stream,
     if (!isSameOrigin(req)) return sendError(conn, a, 403, "forbidden", "Cross-origin request rejected");
     var sess = (try requireSession(server, conn, a, req)) orelse return;
     defer sess.deinit(server.allocator);
-    const id = privateID(try jsonStringFieldAlloc(a, req.body, "id")) catch |err| return privateError(conn, a, err);
+    const UndoPayload = struct { id: ?[]const u8 = null };
+    const parsed_undo = std.json.parseFromSliceLeaky(UndoPayload, a, req.body, .{ .ignore_unknown_fields = true }) catch
+        return privateError(conn, a, error.InvalidPrivateGroup);
+    const id = privateID(parsed_undo.id) catch |err| return privateError(conn, a, err);
     {
         server.db.lockMailboxes();
         defer server.db.unlockMailboxes();
@@ -4687,7 +4756,7 @@ fn handleClientPasswords(server: *WebmailHttpServer, conn: *webmail_tls.Stream, 
                 return sendError(conn, a, 400, "bad_request", "Enter your mailbox password");
             var user = try server.db.getUserByUsername(session.username);
             defer user.deinit(server.db.allocator);
-            const peer = if (req.trust_forwarded_headers) req.header("X-Real-IP") orelse conn.peerIp() else conn.peerIp();
+            const peer = clientIp(req, conn);
             const valid = server.auth.verifyCredentialsForPeer(peer, session.username, input.current_password) catch |err| {
                 if (err == error.AuthenticationRateLimited)
                     return sendError(conn, a, 429, "rate_limited", "Too many attempts. Try again in five minutes");
@@ -4715,7 +4784,7 @@ const AssistantOwnerAction = enum { list, preview, issue, revoke };
 
 fn isSecureBrowserRequest(server: *WebmailHttpServer, req: Request) bool {
     return server.cert_key_pair != null or
-        (req.trust_forwarded_headers and std.ascii.eqlIgnoreCase(req.header("X-Forwarded-Proto") orelse "", "https"));
+        (req.trust_forwarded_headers and std.ascii.eqlIgnoreCase(req.lastHeader("X-Forwarded-Proto") orelse "", "https"));
 }
 
 fn operatorSession(server: *WebmailHttpServer, req: Request, session: session_mod.Session) ?mailbox_operator.Operator {
@@ -5036,22 +5105,37 @@ fn updateMessage(server: *WebmailHttpServer, arena: std.mem.Allocator, user: []c
     var current_uid = current.uid;
     var current_folder = current.folder;
 
+    const FlagsPatch = struct {
+        seen: ?bool = null,
+        answered: ?bool = null,
+        flagged: ?bool = null,
+        draft: ?bool = null,
+        deleted: ?bool = null,
+    };
+    const UpdateBody = struct {
+        folder: ?[]const u8 = null,
+        flags: ?FlagsPatch = null,
+    };
+    const patch = std.json.parseFromSliceLeaky(UpdateBody, arena, body, .{ .ignore_unknown_fields = true }) catch
+        return error.InvalidPayload;
+
     // Move first if a destination folder is given, so a subsequent flag change
     // applies to the message in its new home.
-    if (jsonStringField(body, "folder")) |dest| {
+    if (patch.folder) |dest| {
         current_uid = try maildir.moveMessageLocked(arena, server.db, user, current.folder, current.uid, dest);
         current_folder = dest;
         try server.service.updateDraftLocation(arena, user, .{ .uid = current.uid, .folder = current.folder }, .{ .uid = current_uid, .folder = dest });
     }
 
-    // Apply flags if present.
-    if (std.mem.indexOf(u8, body, "\"flags\"") != null) {
+    // Apply flags if present, preserving any flags omitted from the patch.
+    if (patch.flags) |fp| {
+        const existing = try maildir.getFlagsLocked(arena, server.db, user, current_folder, current_uid);
         const flags = maildir.Flags{
-            .seen = jsonBoolField(body, "seen") orelse false,
-            .answered = jsonBoolField(body, "answered") orelse false,
-            .flagged = jsonBoolField(body, "flagged") orelse false,
-            .draft = jsonBoolField(body, "draft") orelse false,
-            .deleted = jsonBoolField(body, "deleted") orelse false,
+            .seen = fp.seen orelse existing.seen,
+            .answered = fp.answered orelse existing.answered,
+            .flagged = fp.flagged orelse existing.flagged,
+            .draft = fp.draft orelse existing.draft,
+            .deleted = fp.deleted orelse existing.deleted,
         };
         _ = try maildir.setFlagsLocked(arena, server.db, user, current_folder, current_uid, flags);
     }

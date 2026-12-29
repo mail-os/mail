@@ -213,10 +213,18 @@ fn io_random(buf: []u8) void {
 }
 
 /// Choose a Content-Transfer-Encoding: 8bit raises interop issues with strict
-/// relays for non-ASCII, so use base64 when the body has any byte >= 0x80.
+/// relays for non-ASCII, NUL bytes, or RFC 5322 lines > 998 octets, so switch
+/// to base64 in any of those cases.
 fn needsBase64(body: []const u8) bool {
+    var line_len: usize = 0;
     for (body) |c| {
-        if (c >= 0x80) return true;
+        if (c == 0 or c >= 0x80) return true;
+        if (c == '\n') {
+            line_len = 0;
+        } else if (c != '\r') {
+            line_len += 1;
+            if (line_len > 998) return true;
+        }
     }
     return false;
 }
@@ -423,9 +431,11 @@ pub fn sendWithJournal(allocator: std.mem.Allocator, msg: Message, cfg: SendConf
     const msgid = if (dispatch) |send_record| send_record.message_id else try std.fmt.allocPrint(allocator, "<{d}.{d}@{s}>", .{ ts, seq, cfg.hostname });
 
     const raw = try buildMime(allocator, msg, ts, msgid);
-    var private_msg = msg;
-    private_msg.include_bcc = true;
-    const sent_raw = try buildMime(allocator, private_msg, ts, msgid);
+    const sent_raw = if (msg.bcc.len == 0 and !msg.include_bcc) raw else blk: {
+        var private_msg = msg;
+        private_msg.include_bcc = true;
+        break :blk try buildMime(allocator, private_msg, ts, msgid);
+    };
 
     // To, Cc and Bcc share one allowance. Keep only the first occurrence of
     // each address, and reserve the full envelope before starting delivery.

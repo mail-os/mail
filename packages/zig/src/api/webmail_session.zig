@@ -34,6 +34,11 @@ pub const token_hex_len = token_bytes_len * 2;
 /// this often. 7 days is a reasonable webmail default.
 pub const default_idle_ttl_seconds: i64 = 7 * 24 * 60 * 60;
 
+/// Absolute maximum session lifetime (30 days) even under continuous sliding activity.
+pub const max_absolute_lifetime_seconds: i64 = 30 * 24 * 60 * 60;
+/// Minimum interval between sliding-expiry DB writes (5 minutes).
+const touch_throttle_seconds: i64 = 300;
+
 /// Cookie name for the session token.
 pub const cookie_name = "webmail_session";
 
@@ -162,10 +167,11 @@ pub const SessionManager = struct {
             if (err == database.DatabaseError.NotFound) return SessionError.SessionNotFound;
             return err;
         };
-        defer row.deinit(self.allocator);
+        defer row.deinit(self.db.allocator);
 
         const now = time_compat.timestamp();
-        if (row.expires_at <= now) {
+        const absolute_deadline = row.created_at + max_absolute_lifetime_seconds;
+        if (row.expires_at <= now or now >= absolute_deadline) {
             self.db.deleteWebmailSession(session_id) catch {};
             return SessionError.SessionExpired;
         }
@@ -176,14 +182,17 @@ pub const SessionManager = struct {
             self.logout(session_id);
             return SessionError.SessionNotFound;
         };
-        defer user.deinit(self.allocator);
+        defer user.deinit(self.db.allocator);
         if (!user.enabled or user.password_change_required or !(try self.db.mailboxAccess(row.username)).readable()) {
             self.logout(session_id);
             return SessionError.SessionNotFound;
         }
 
-        // Sliding expiry: push the window forward. Best-effort.
-        self.db.touchWebmailSession(session_id, now + self.idle_ttl_seconds) catch {};
+        // Sliding expiry: throttle DB writes to once every 5 minutes and cap at absolute lifetime.
+        if (now - row.last_activity >= touch_throttle_seconds) {
+            const next_expiry = @min(now + self.idle_ttl_seconds, absolute_deadline);
+            self.db.touchWebmailSession(session_id, next_expiry) catch {};
+        }
 
         const session_id_dup = try self.allocator.dupe(u8, row.session_id);
         errdefer self.allocator.free(session_id_dup);

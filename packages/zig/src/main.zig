@@ -487,7 +487,10 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
             enable_raft,
         });
     }
-    defer if (cluster_manager) |cm| cm.deinit();
+    defer if (cluster_manager) |cm| {
+        cm.stop();
+        cm.deinit();
+    };
 
     // Initialize multi-tenancy if enabled
     // Note: MultiTenancyManager requires a TenantDB - disabled for now
@@ -883,11 +886,13 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
         log.info("ManageSieve Server listening on 0.0.0.0:{d}", .{cfg.managesieve_port});
     }
 
-    // Start Webmail HTTP server in a separate thread
+    // Start Webmail HTTP server in a separate thread.
+    // Signal stop before joining so the accept loop exits before deinit()
+    // closes the listening socket (avoiding concurrent close/accept races).
     defer {
         if (webmail_server) |*ws| {
-            ws.stop();
-            log.info("Webmail HTTP server stopped", .{});
+            ws.requestStop();
+            log.info("Webmail HTTP server stopping", .{});
         }
         if (webmail_thread) |t| t.join();
     }
@@ -1038,11 +1043,6 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
         return err;
     };
 
-    // Cleanup
-    if (cluster_manager) |cm| {
-        cm.stop();
-        log.info("Cluster manager stopped", .{});
-    }
-
+    // Cleanup (cluster_manager.stop() runs in defer before deinit)
     log.info("=== SMTP Server Shutdown Complete ===", .{});
 }
