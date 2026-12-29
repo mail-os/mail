@@ -423,18 +423,18 @@ fn formatReceivedHeader(
     try appendTraceToken(allocator, &out, helo, "unknown");
     try out.appendSlice(allocator, " ([");
     try appendTraceToken(allocator, &out, remote_addr, "unknown");
-    try out.appendSlice(allocator, "])\n\tby ");
+    try out.appendSlice(allocator, "])\r\n\tby ");
     try appendTraceToken(allocator, &out, our_hostname, "localhost");
     try out.appendSlice(allocator, " with ");
     try out.appendSlice(allocator, receivedProtocol(over_tls, authenticated));
     if (single_recipient) |rcpt| {
-        try out.appendSlice(allocator, "\n\tfor <");
+        try out.appendSlice(allocator, "\r\n\tfor <");
         try appendTraceToken(allocator, &out, rcpt, "unknown");
         try out.append(allocator, '>');
     }
-    try out.appendSlice(allocator, ";\n\t");
+    try out.appendSlice(allocator, ";\r\n\t");
     try out.appendSlice(allocator, date);
-    try out.append(allocator, '\n');
+    try out.appendSlice(allocator, "\r\n");
     return out.toOwnedSlice(allocator);
 }
 
@@ -1195,9 +1195,9 @@ pub const Session = struct {
 
     pub fn handle(self: *Session) !void {
         // Send greeting
-        self.logger.info("SMTP: Sending 220 greeting (tls={s})", .{if (self.conn_wrapper.using_tls) "yes" else "no"});
+        self.logger.debug("SMTP: Sending 220 greeting (tls={s})", .{if (self.conn_wrapper.using_tls) "yes" else "no"});
         try self.sendResponse(null, 220, self.config.hostname, "ESMTP Service Ready");
-        self.logger.info("SMTP: Greeting sent, waiting for client command", .{});
+        self.logger.debug("SMTP: Greeting sent, waiting for client command", .{});
 
         // RFC 5321 §4.5.3.1.4 allows 512 octets per command line; this is
         // generous on purpose. A longer line is answered and skipped, not
@@ -1217,7 +1217,7 @@ pub const Session = struct {
             };
 
             if (chunk.len == 0) {
-                self.logger.info("SMTP: Client disconnected (0 bytes read, line_pos={d})", .{line_pos});
+                self.logger.debug("SMTP: Client disconnected (0 bytes read, line_pos={d})", .{line_pos});
                 break;
             }
 
@@ -1268,10 +1268,10 @@ pub const Session = struct {
                 const mech_end = std.mem.indexOfScalarPos(u8, line, search_start, ' ') orelse line.len;
                 const shown = line[0..mech_end];
                 const san = sanitizeForLog(shown);
-                self.logger.info("SMTP CMD: {s} <redacted>", .{sanitizedSlice(&san, shown.len)});
+                self.logger.debug("SMTP CMD: {s} <redacted>", .{sanitizedSlice(&san, shown.len)});
             } else {
                 const san = sanitizeForLog(line);
-                self.logger.info("SMTP CMD: {s}", .{sanitizedSlice(&san, line.len)});
+                self.logger.debug("SMTP CMD: {s}", .{sanitizedSlice(&san, line.len)});
             }
 
             const should_quit = try self.processCommand(null, line);
@@ -1407,7 +1407,8 @@ pub const Session = struct {
             _ = try self.conn_wrapper.write("250-AUTH PLAIN LOGIN\r\n");
         }
 
-        if (self.config.enable_tls) {
+        // RFC 3207 §4.2: a server MUST NOT advertise STARTTLS once TLS is active.
+        if (self.config.enable_tls and !self.conn_wrapper.using_tls) {
             _ = try self.conn_wrapper.write("250-STARTTLS\r\n");
         }
 
@@ -1734,7 +1735,7 @@ pub const Session = struct {
         }
 
         for (self.rcpt_to.items) |previous| {
-            if (std.mem.eql(u8, addr, previous)) {
+            if (std.ascii.eqlIgnoreCase(addr, previous)) {
                 try self.sendResponse(writer, 250, "OK", null);
                 return;
             }
@@ -2049,20 +2050,8 @@ pub const Session = struct {
         };
 
         var ar_buf: [600]u8 = undefined;
-        const ar = std.fmt.bufPrint(&ar_buf, "Authentication-Results: {s}; spf={s} smtp.mailfrom={s}; dkim={s}; dmarc={s} header.from={s}; arc={s}\n", .{ self.config.hostname, spf_res.toString(), spf_domain, dkim_res.toString(), dmarc_res.toString(), from_domain, arc_res.toString() }) catch return result;
-        // Prepend the header by rebuilding the buffer (only append/deinit, which
-        // are the unmanaged-ArrayList APIs used throughout this codebase).
-        var combined: std.ArrayList(u8) = .empty;
-        combined.appendSlice(self.allocator, ar) catch {
-            combined.deinit(self.allocator);
-            return result;
-        };
-        combined.appendSlice(self.allocator, message_data.items) catch {
-            combined.deinit(self.allocator);
-            return result;
-        };
-        message_data.deinit(self.allocator);
-        message_data.* = combined;
+        const ar = std.fmt.bufPrint(&ar_buf, "Authentication-Results: {s}; spf={s} smtp.mailfrom={s}; dkim={s}; dmarc={s} header.from={s}; arc={s}\r\n", .{ self.config.hostname, spf_res.toString(), spf_domain, dkim_res.toString(), dmarc_res.toString(), from_domain, arc_res.toString() }) catch return result;
+        message_data.insertSlice(self.allocator, 0, ar) catch {};
 
         return result;
     }
@@ -2118,7 +2107,7 @@ pub const Session = struct {
         // simply skip the headers and keep the original message.
         var hdr_buf: [768]u8 = undefined;
         const flag = if (report.disposition == .accept) "NO" else "YES";
-        const spam_headers = std.fmt.bufPrint(&hdr_buf, "X-Spam-Flag: {s}\nX-Spam-Score: {d:.1}\nX-Spam-Status: {s}, score={d:.1} required={d:.1} tests={s}\n", .{
+        const spam_headers = std.fmt.bufPrint(&hdr_buf, "X-Spam-Flag: {s}\r\nX-Spam-Score: {d:.1}\r\nX-Spam-Status: {s}, score={d:.1} required={d:.1} tests={s}\r\n", .{
             flag,
             report.score,
             flag,
@@ -2127,17 +2116,7 @@ pub const Session = struct {
             report.tests(),
         }) catch return report;
 
-        var combined: std.ArrayList(u8) = .empty;
-        combined.appendSlice(self.allocator, spam_headers) catch {
-            combined.deinit(self.allocator);
-            return report;
-        };
-        combined.appendSlice(self.allocator, message_data.items) catch {
-            combined.deinit(self.allocator);
-            return report;
-        };
-        message_data.deinit(self.allocator);
-        message_data.* = combined;
+        message_data.insertSlice(self.allocator, 0, spam_headers) catch {};
 
         return report;
     }
@@ -2217,9 +2196,7 @@ pub const Session = struct {
                 const message = session.getMessage() catch |err| {
                     try self.sendResponse(writer, 554, "Transaction failed", null);
                     self.logger.err("Failed to get message: {}", .{err});
-                    var s = session.*;
-                    s.deinit();
-                    self.bdat_session = null;
+                    self.resetTransactionState();
                     return false;
                 };
                 defer self.allocator.free(message);
@@ -2661,9 +2638,9 @@ pub const Session = struct {
             self.logger.err("SMTPS: TLS not configured", .{});
             return error.TlsNotConfigured;
         }
-        self.logger.info("SMTPS: Starting implicit TLS handshake", .{});
+        self.logger.debug("SMTPS: Starting implicit TLS handshake", .{});
         try self.doTlsHandshake();
-        self.logger.info("SMTPS: TLS handshake completed", .{});
+        self.logger.debug("SMTPS: TLS handshake completed", .{});
     }
 
     /// Sanitize a string by removing CR and LF characters to prevent header injection
@@ -2852,7 +2829,7 @@ test "Received header: from, by, with and for, per RFC 5321 4.4" {
     const hdr = try formatReceivedHeader(a, "mail.stacksjs.com", "178.105.248.188", "mail.stacksjs.com", true, true, "chris@example.com", "Tue, 29 Sep 2026 16:39:46 +0000");
     defer a.free(hdr);
     try std.testing.expectEqualStrings(
-        "Received: from mail.stacksjs.com ([178.105.248.188])\n\tby mail.stacksjs.com with ESMTPSA\n\tfor <chris@example.com>;\n\tTue, 29 Sep 2026 16:39:46 +0000\n",
+        "Received: from mail.stacksjs.com ([178.105.248.188])\r\n\tby mail.stacksjs.com with ESMTPSA\r\n\tfor <chris@example.com>;\r\n\tTue, 29 Sep 2026 16:39:46 +0000\r\n",
         hdr,
     );
 }
@@ -2868,15 +2845,15 @@ test "Received header: a HELO cannot inject a header, and several recipients sta
     const a = std.testing.allocator;
     const hdr = try formatReceivedHeader(a, "evil\r\nBcc: victim@example.com", "10.0.0.1", "mx.local", false, false, null, "Tue, 29 Sep 2026 16:39:46 +0000");
     defer a.free(hdr);
-    // One header: the only line breaks are the header's own folds.
+    // One header: the only line breaks are the header's own CRLF folds.
     try std.testing.expect(std.mem.indexOf(u8, hdr, "\nBcc:") == null);
-    try std.testing.expect(std.mem.indexOf(u8, hdr, "\r") == null);
     try std.testing.expect(std.mem.indexOf(u8, hdr, "for <") == null);
-    try std.testing.expect(std.mem.startsWith(u8, hdr, "Received: from evilBcc:victim@example.com ([10.0.0.1])"));
+    try std.testing.expect(std.mem.startsWith(u8, hdr, "Received: from evilBcc:victim@example.com ([10.0.0.1])\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, hdr, "\r\n"));
 
     const blank = try formatReceivedHeader(a, "", "", "mx.local", false, false, null, "d");
     defer a.free(blank);
-    try std.testing.expect(std.mem.startsWith(u8, blank, "Received: from unknown ([unknown])"));
+    try std.testing.expect(std.mem.startsWith(u8, blank, "Received: from unknown ([unknown])\r\n"));
 }
 
 /// A real SMTP Session on one end of a socketpair, in a scratch directory (the

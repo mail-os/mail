@@ -270,7 +270,11 @@ pub const Server = struct {
         // For SMTPS (port 465), perform TLS handshake before SMTP banner
         if (ctx.implicit_tls) {
             session.performImplicitTls() catch |err| {
-                ctx.server.logger.warn("SMTPS TLS handshake failed from {s}: {}", .{ remote_addr, err });
+                if (err == error.ConnectionClosed) {
+                    ctx.server.logger.debug("SMTPS peer {s} closed before TLS handshake", .{remote_addr});
+                } else {
+                    ctx.server.logger.warn("SMTPS TLS handshake failed from {s}: {}", .{ remote_addr, err });
+                }
                 return;
             };
         }
@@ -321,7 +325,8 @@ pub const Server = struct {
                 continue;
             }
 
-            self.logger.logConnection("client", "SMTPS connected");
+            const addr_str = if (connection.peerIp().len > 0) connection.peerIp() else "client";
+            self.logger.logConnection(addr_str, "SMTPS connected");
 
             const ctx = ConnectionContext{
                 .server = self,
@@ -383,7 +388,8 @@ pub const Server = struct {
                 continue;
             }
 
-            self.logger.logConnection("client", "Submission connected");
+            const addr_str = if (connection.peerIp().len > 0) connection.peerIp() else "client";
+            self.logger.logConnection(addr_str, "Submission connected");
 
             const ctx = ConnectionContext{
                 .server = self,
