@@ -202,7 +202,7 @@ def verify(test, engine):
         receipt = success(erase())
         assert receipt["state"] == "typesense_removed_other_stores_pending"
         assert receipt["mailbox"] == target and receipt["start_audit_id"] == start
-        assert receipt["endpoint"] == f"{HOST}:{engine.port}"
+        assert receipt["endpoint"] == f"http://{HOST}:{engine.port}"
         assert [item["name"] for item in receipt["collections"]] == list(COLLECTIONS)
         assert all(item["created_at"] > 0 for item in receipt["collections"])
         assert journal() == (receipt["audit_id"],)
