@@ -133,7 +133,7 @@ pub fn sendWebhook(allocator: std.mem.Allocator, cfg: WebhookConfig, payload: We
     while (sent < request.len) {
         const n = std.c.write(fd, request.ptr + sent, request.len - sent);
         if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(posix.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(posix.E.INTR)) continue;
             log.err("Failed to send webhook request", .{});
             return;
         }
@@ -149,7 +149,7 @@ pub fn sendWebhook(allocator: std.mem.Allocator, cfg: WebhookConfig, payload: We
     var bytes_read: isize = 0;
     while (true) {
         bytes_read = std.c.read(fd, &response_buf, response_buf.len);
-        if (bytes_read < 0 and std.c._errno().* == @intFromEnum(posix.E.INTR)) continue;
+        if (bytes_read < 0 and std.c._errno().* == @backingInt(posix.E.INTR)) continue;
         break;
     }
     if (bytes_read < 0) {
