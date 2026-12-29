@@ -5,14 +5,16 @@ Search-engine integrations for Zig services — a Zig take on
 
 Collections are declared as model-style `Schema`s (searchable / filterable /
 sortable attributes), and a driver turns that declaration into the
-engine-native data structure. **Typesense** is the first driver.
+engine-native data structure. **SearchHQ / `zig-search`** (native `/v1` API over
+HTTPS or HTTP) is the primary driver; **Typesense** is also supported for
+backwards compatibility.
 
 ## Usage
 
 ```zig
 const se = @import("search-engine");
 
-// The model: which attributes are searchable, filterable (facets), sortable.
+// The model: which attributes are searchable, filterable (columns/facets), sortable.
 const messages_schema = se.Schema{
     .name = "messages",
     .searchable = &.{ .{ .name = "subject" }, .{ .name = "body" } },
@@ -20,7 +22,10 @@ const messages_schema = se.Schema{
     .sortable = &.{ .{ .name = "date", .type = .int64 } },
 };
 
-const engine = se.Typesense.init(.{ .api_key = key }); // host/port default to 127.0.0.1:8108
+// Hosted SearchHQ (defaults to https://pool.searchhq.org)
+const engine = se.SearchHQ.init(.{ .api_key = key });
+// Or self-hosted zig-search:
+// const engine = se.ZigSearch.init(.{ .base_url = "http://127.0.0.1:8108", .api_key = key });
 try engine.ensureCollection(allocator, messages_schema);
 
 // Index a document
@@ -36,7 +41,7 @@ try engine.upsertDocument(allocator, "messages", json);
 var result = try engine.search(allocator, "messages", .{
     .query = "hello",
     .query_by = "subject,body",
-    .filter_by = "username:=`chris`",
+    .filter_by = "username = \"chris\"",
 });
 defer result.deinit();
 

@@ -21,6 +21,16 @@ pub const FieldType = enum {
             .bool_ => "bool",
         };
     }
+
+    /// Column type name for SearchHQ / zig-search native `/v1` collections.
+    pub fn searchhqColumnType(self: FieldType) []const u8 {
+        return switch (self) {
+            .string => "keyword",
+            .int64 => "int",
+            .float => "float",
+            .bool_ => "int",
+        };
+    }
 };
 
 pub const Field = struct {

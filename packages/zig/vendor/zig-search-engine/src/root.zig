@@ -45,6 +45,11 @@ pub const FieldType = types.FieldType;
 pub const SearchParams = types.SearchParams;
 pub const Error = types.Error;
 
+pub const searchhq = @import("drivers/searchhq.zig");
+pub const SearchHQ = searchhq.SearchHQ;
+pub const ZigSearch = searchhq.ZigSearch;
+pub const SearchHQConfig = searchhq.Config;
+
 pub const typesense = @import("drivers/typesense.zig");
 pub const Typesense = typesense.Typesense;
 pub const TypesenseConfig = typesense.Config;
@@ -54,5 +59,6 @@ pub const DocBuilder = typesense.DocBuilder;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("http.zig");
+    _ = @import("drivers/searchhq.zig");
     _ = @import("drivers/typesense.zig");
 }

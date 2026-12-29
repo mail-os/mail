@@ -1,7 +1,7 @@
-//! Minimal HTTP/1.1 client over plain TCP via libc, for talking to local
-//! search engines (Typesense/Meilisearch listen on localhost without TLS).
-//! `Connection: close` keeps response framing trivial; chunked responses
-//! are de-chunked defensively.
+//! HTTP/1.1 client helpers for search engines:
+//! - `requestUrl`: full HTTP and HTTPS client backed by `std.http.Client` for
+//!   hosted SearchHQ (`https://pool.searchhq.org`) and self-hosted `zig-search`.
+//! - `request`: minimal plain-TCP HTTP/1.1 client for legacy localhost drivers.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -44,7 +44,7 @@ fn tcpConnect(host: [:0]const u8, port: u16, timeout_seconds: u32) types.Error!s
     const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{port}, 0) catch return error.ConnectFailed;
 
     const hints = std.mem.zeroInit(std.c.addrinfo, .{
-        .family = std.posix.AF.INET,
+        .family = std.posix.AF.UNSPEC,
         .socktype = std.posix.SOCK.STREAM,
     });
     var result: ?*std.c.addrinfo = null;
@@ -52,10 +52,10 @@ fn tcpConnect(host: [:0]const u8, port: u16, timeout_seconds: u32) types.Error!s
     if (@backingInt(gai) != 0 or result == null) return error.ConnectFailed;
     defer std.c.freeaddrinfo(result.?);
 
-    const family: c_uint = @intCast(std.posix.AF.INET);
+    const family: c_uint = @intCast(result.?.family);
     const sock_type: c_uint = @intCast(@as(u32, std.posix.SOCK.STREAM) |
         (if (builtin.os.tag == .linux) @as(u32, std.posix.SOCK.CLOEXEC) else 0));
-    const raw_fd = std.c.socket(family, sock_type, 0);
+    const raw_fd = std.c.socket(family, sock_type, @intCast(result.?.protocol));
     if (raw_fd < 0) return error.ConnectFailed;
     const sock: std.posix.socket_t = @intCast(raw_fd);
     errdefer _ = std.c.close(sock);
@@ -148,6 +148,67 @@ pub fn request(
     return .{ .status = status, .body = owned };
 }
 
+/// Perform an HTTP or HTTPS request against `base_url` + `path` using
+/// `std.http.Client` (supports TLS for hosted SearchHQ and plain HTTP for
+/// self-hosted `zig-search`).
+pub fn requestUrl(
+    allocator: std.mem.Allocator,
+    base_url: []const u8,
+    timeout_seconds: u32,
+    method: std.http.Method,
+    path: []const u8,
+    extra_headers: []const Header,
+    body: ?[]const u8,
+) types.Error!Response {
+    const trimmed_base = std.mem.trimEnd(u8, base_url, "/");
+    const full_url = std.fmt.allocPrint(allocator, "{s}{s}", .{ trimmed_base, path }) catch return error.OutOfMemory;
+    defer allocator.free(full_url);
+
+    const uri = std.Uri.parse(full_url) catch return error.RequestFailed;
+
+    var http_headers: std.ArrayList(std.http.Header) = .empty;
+    defer http_headers.deinit(allocator);
+    for (extra_headers) |h| {
+        http_headers.append(allocator, .{ .name = h.name, .value = h.value }) catch return error.OutOfMemory;
+    }
+
+    var threaded = std.Io.Threaded.init_single_threaded;
+    var client: std.http.Client = .{
+        .allocator = allocator,
+        .io = threaded.io(),
+    };
+    defer client.deinit();
+
+    var req = client.request(method, uri, .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+        .headers = .{ .accept_encoding = .omit },
+        .extra_headers = http_headers.items,
+    }) catch return error.ConnectFailed;
+    defer req.deinit();
+
+    if (req.connection) |conn| {
+        const sock = conn.stream_reader.stream.socket.handle;
+        const tv: std.posix.timeval = .{ .sec = @intCast(timeout_seconds), .usec = 0 };
+        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+    }
+
+    if (body) |b| {
+        const mutable_body = allocator.dupe(u8, b) catch return error.OutOfMemory;
+        defer allocator.free(mutable_body);
+        req.sendBodyComplete(mutable_body) catch return error.WriteFailed;
+    } else {
+        req.sendBodiless() catch return error.WriteFailed;
+    }
+
+    var response = req.receiveHead(&.{}) catch return error.BadResponse;
+    const status: u16 = @intFromEnum(response.head.status);
+    var read_buf: [8192]u8 = undefined;
+    const resp_body = response.reader(&read_buf).allocRemaining(allocator, .limited(max_response_bytes)) catch return error.BadResponse;
+    return .{ .status = status, .body = resp_body };
+}
+
 fn appendf(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
     const s = try std.fmt.allocPrint(allocator, fmt, args);
     defer allocator.free(s);
@@ -197,6 +258,17 @@ pub fn appendUrlEncoded(list: *std.ArrayList(u8), allocator: std.mem.Allocator, 
             try list.append(allocator, hex[c & 0x0f]);
         }
     }
+}
+
+/// Append `s` escaped for a double-quoted literal in SearchHQ / `zig-search`
+/// native filter expressions (`column = "value"`).
+pub fn appendNativeFilterString(list: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try list.append(allocator, '"');
+    for (s) |c| {
+        if (c == '"' or c == '\\') try list.append(allocator, '\\');
+        try list.append(allocator, c);
+    }
+    try list.append(allocator, '"');
 }
 
 test "json string escaping" {
