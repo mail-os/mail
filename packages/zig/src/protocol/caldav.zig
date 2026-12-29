@@ -289,9 +289,17 @@ fn scanDavField(a: std.mem.Allocator, scanner: *clamav.ClamAVScanner, line: []co
         const bytes = try a.alloc(u8, uri_data.len);
         unescaped = bytes;
         const decoded_uri = percentDecodeOnce(uri_data, bytes) orelse unreachable;
-        const metadata = value[0..comma];
-        const marker = ";base64";
-        if (metadata.len < marker.len or !std.ascii.eqlIgnoreCase(metadata[metadata.len - marker.len ..], marker)) {
+        const metadata = value["data:".len..comma];
+        var is_base64 = false;
+        var meta_parts = std.mem.splitScalar(u8, metadata, ';');
+        _ = meta_parts.next();
+        while (meta_parts.next()) |param| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, param, " \t"), "base64")) {
+                is_base64 = true;
+                break;
+            }
+        }
+        if (!is_base64) {
             return clamav.requireAllowed(scanner, decoded_uri);
         }
         break :blk decoded_uri;
@@ -832,7 +840,7 @@ pub const CalDavSession = struct {
         const access = try self.auth_backend.db.mailboxAccess(username);
         if (!access.readable()) return self.sendError(403, "Forbidden");
         if (access == .read_only) switch (method) {
-            .get, .options, .propfind, .report => {},
+            .get, .head, .options, .propfind, .report => {},
             else => return self.sendError(403, "Mailbox is read-only"),
         };
 
@@ -1994,13 +2002,16 @@ pub const CalDavSession = struct {
             const end = @min(pos + max_chunk, data.len);
             var send_buf: [tls.output_buffer_len]u8 = undefined;
             const enc_result = try connection.encrypt(data[pos..end], &send_buf);
+            if (enc_result.cleartext_pos == 0 and enc_result.ciphertext.len == 0) {
+                return error.TlsEncryptFailed;
+            }
             var sent: usize = 0;
             while (sent < enc_result.ciphertext.len) {
                 const n = try self.connection.write(enc_result.ciphertext[sent..]);
                 if (n == 0) return error.ConnectionClosed;
                 sent += n;
             }
-            pos = end;
+            pos += enc_result.cleartext_pos;
         }
     }
 
@@ -2324,7 +2335,7 @@ const CalDavConnContext = struct {
 };
 
 fn calDavConnectionThread(ctx: CalDavConnContext) void {
-    defer _ = ctx.server.active_connections.fetchSub(1, .monotonic);
+    defer _ = ctx.server.active_connections.fetchSub(1, .release);
     ctx.server.handleConnection(ctx.connection, ctx.is_ssl) catch |err| {
         if (err == error.ConnectionClosed) {
             logger.debug("CalDAV peer {s} closed before TLS handshake", .{ctx.connection.peerIp()});
@@ -2405,12 +2416,31 @@ pub const CalDavServer = struct {
 
         logger.info("CalDAV/CardDAV server listening on port {d}", .{self.config.port});
 
-        // Also start CalDAVS (SSL) if enabled and certs are configured
+        // Also start CalDAVS (SSL) if enabled and certs are configured.
+        // Open the SSL listener synchronously before spawning the accept thread
+        // so `stop()` can safely wake and close it without racing on `ssl_listener`.
         if (self.config.enable_ssl and self.config.cert_path != null and self.config.key_path != null) {
-            self.ssl_thread = std.Thread.spawn(.{}, startSslListener, .{self}) catch |err| blk: {
-                logger.warn("Failed to start CalDAV SSL listener: {} (CalDAV on port {d} still available)", .{ err, self.config.port });
-                break :blk null;
-            };
+            if (socket.Address.parseIp(self.config.bind_host, self.config.ssl_port)) |ssl_address| {
+                if (socket.Server.listen(ssl_address, .{ .reuse_address = true })) |ssl_srv| {
+                    var listener = ssl_srv;
+                    if (listener.setNonBlocking(true)) {
+                        self.ssl_listener = listener;
+                        self.ssl_thread = std.Thread.spawn(.{}, startSslListener, .{self}) catch |err| blk: {
+                            logger.warn("Failed to start CalDAV SSL listener: {} (CalDAV on port {d} still available)", .{ err, self.config.port });
+                            self.ssl_listener.?.close();
+                            self.ssl_listener = null;
+                            break :blk null;
+                        };
+                    } else |err| {
+                        logger.err("Failed to set CalDAV SSL listener nonblocking: {}", .{err});
+                        listener.close();
+                    }
+                } else |err| {
+                    logger.err("Failed to start CalDAV SSL listener: {}", .{err});
+                }
+            } else |err| {
+                logger.err("Failed to parse CalDAV SSL address: {}", .{err});
+            }
         }
 
         while (self.running.load(.monotonic)) {
@@ -2443,29 +2473,9 @@ pub const CalDavServer = struct {
         }
     }
 
-    /// Start the SSL listener (runs in separate thread)
+    /// Start the SSL listener (runs in separate thread; `self.ssl_listener` is opened by `start()`).
     fn startSslListener(self: *CalDavServer) void {
-        const ssl_address = socket.Address.parseIp(self.config.bind_host, self.config.ssl_port) catch |err| {
-            logger.err("Failed to parse CalDAV SSL address: {}", .{err});
-            return;
-        };
-
-        self.ssl_listener = socket.Server.listen(ssl_address, .{
-            .reuse_address = true,
-        }) catch |err| {
-            logger.err("Failed to start CalDAV SSL listener: {}", .{err});
-            return;
-        };
-        defer {
-            if (self.ssl_listener) |*l| {
-                l.close();
-                self.ssl_listener = null;
-            }
-        }
-        self.ssl_listener.?.setNonBlocking(true) catch |err| {
-            logger.err("Failed to set CalDAV SSL listener nonblocking: {}", .{err});
-            return;
-        };
+        if (self.ssl_listener == null) return;
 
         logger.info("CalDAV SSL server listening on port {d} (HTTPS)", .{self.config.ssl_port});
 
@@ -2507,13 +2517,20 @@ pub const CalDavServer = struct {
             self.listener = null;
         }
         if (self.ssl_listener) |*ssl_listener| {
-            // Wake the SSL accept loop without closing its fd out from under it;
-            // `startSslListener`'s defer closes the fd cleanly before join returns.
             _ = std.c.shutdown(ssl_listener.fd, std.c.SHUT.RDWR);
         }
         if (self.ssl_thread) |thread| {
             thread.join();
             self.ssl_thread = null;
+        }
+        if (self.ssl_listener) |*ssl_listener| {
+            ssl_listener.close();
+            self.ssl_listener = null;
+        }
+        // Drain in-flight worker threads before deinit() can free cert_key_pair.
+        var waited_ms: usize = 0;
+        while (self.active_connections.load(.acquire) > 0 and waited_ms < 5000) : (waited_ms += 10) {
+            time_compat.sleepMs(10);
         }
     }
 
