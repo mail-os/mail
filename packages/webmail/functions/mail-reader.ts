@@ -91,14 +91,37 @@ function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean,
         const url = readerURL(source.getAttribute('href') || '')
         if (url && ['https:', 'http:', 'mailto:'].includes(url.protocol) && !url.username && !url.password) {
           element.setAttribute('href', url.href)
+          element.setAttribute('title', url.href)
           element.setAttribute('target', '_blank')
           element.setAttribute('rel', 'noopener noreferrer')
           element.setAttribute('referrerpolicy', 'no-referrer')
+          if (url.protocol === 'http:' || url.protocol === 'https:') {
+            const host = url.hostname.toLowerCase()
+            const visible = (source.textContent || '').trim()
+            const visibleUrlMatch = /https?:\/\/([^\s/?#]+)/i.exec(visible)
+            const visibleHost = visibleUrlMatch ? visibleUrlMatch[1].replace(/:\d+$/, '').toLowerCase() : ''
+            const hostMismatch = Boolean(visibleHost && visibleHost !== host && !host.endsWith(`.${visibleHost}`) && !visibleHost.endsWith(`.${host}`))
+            const punycode = host.startsWith('xn--') || host.includes('.xn--')
+            const ipLiteral = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)
+            if (hostMismatch || punycode || ipLiteral) {
+              element.setAttribute('data-phish-warning', host)
+            }
+          }
         }
       }
       destination.appendChild(element)
     }
     for (const child of source.childNodes) visit(child, element || destination, depth + 1)
+    if (element && tag === 'a') {
+      const warnHost = element.getAttribute('data-phish-warning')
+      if (warnHost) {
+        element.removeAttribute('data-phish-warning')
+        const badge = inert.createElement('span')
+        badge.setAttribute('style', 'margin-left:4px;padding:1px 5px;border-radius:4px;background:#fef2f2;color:#991b1b;font-size:12px;font-weight:600;border:1px solid #fecaca')
+        badge.textContent = `-> ${warnHost}`
+        element.appendChild(badge)
+      }
+    }
     if (preview && block.has(tag)) destination.appendChild(inert.createTextNode(' '))
   }
 
