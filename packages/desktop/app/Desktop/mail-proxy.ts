@@ -1,7 +1,7 @@
 import type { AgentHandler } from '@stacksjs/desktop-build'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import {
   DEFAULT_MAIL_SERVER_URL,
   extractSessionCookies,
@@ -28,7 +28,81 @@ function json(data: unknown, status = 200): Response {
   })
 }
 
+const SAFE_DIRECT_OPEN_EXTENSIONS = new Set([
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.txt',
+  '.csv',
+  '.md',
+  '.json',
+])
+
+function isCrossSiteRequest(req: Request): boolean {
+  const secFetchSite = req.headers.get('sec-fetch-site')?.toLowerCase()
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'same-site' && secFetchSite !== 'none')
+    return true
+  const origin = req.headers.get('origin')
+  if (origin) {
+    try {
+      const parsed = new URL(origin)
+      const loopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+      if (!loopback)
+        return true
+    }
+    catch {
+      return true
+    }
+  }
+  return false
+}
+
+function isSafeUpstreamSubpath(rawSubpath: string): boolean {
+  if (!rawSubpath.startsWith('/') || rawSubpath.includes('\\') || rawSubpath.includes('\0'))
+    return false
+  if (/%2e|%2f|%5c|%00/i.test(rawSubpath))
+    return false
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawSubpath)
+  }
+  catch {
+    return false
+  }
+  if (decoded.includes('\\') || decoded.includes('\0') || /%2e|%2f|%5c|%00/i.test(decoded))
+    return false
+  for (const segment of decoded.split('/')) {
+    if (segment === '..' || segment === '.')
+      return false
+  }
+  return true
+}
+
+function isRedirectResponse(res: Response): boolean {
+  return res.status >= 300 && res.status < 400
+}
+
+function quarantineAttachment(dest: string): void {
+  if (typeof Bun === 'undefined' || process.platform !== 'darwin')
+    return
+  try {
+    const hexTime = Math.floor(Date.now() / 1000).toString(16)
+    const value = `0081;${hexTime};Mail OS;`
+    Bun.spawnSync(['xattr', '-w', 'com.apple.quarantine', value, '--', dest], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    })
+  }
+  catch {}
+}
+
 async function readJsonBody<T>(req: Request): Promise<T | null> {
+  const ct = req.headers.get('content-type')?.toLowerCase() ?? ''
+  if (!ct.includes('application/json'))
+    return null
   try {
     return await req.json() as T
   }
@@ -43,6 +117,9 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
   const version = options.version ?? '0.3.26'
 
   return async (req: Request): Promise<Response> => {
+    if (isCrossSiteRequest(req))
+      return json({ error: 'forbidden', message: 'Cross-origin requests are not allowed.' }, 403)
+
     const url = new URL(req.url)
     const path = url.pathname
 
@@ -94,6 +171,7 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       try {
         loginRes = await doFetch(`${serverUrl}/webmail/auth/login`, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'Content-Type': 'application/json',
             'Accept': 'application/json',
@@ -107,6 +185,13 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
         return json({
           error: 'unreachable',
           message: err instanceof Error ? `Could not reach ${serverUrl}: ${err.message}` : `Could not reach ${serverUrl}.`,
+        }, 502)
+      }
+
+      if (isRedirectResponse(loginRes)) {
+        return json({
+          error: 'unexpected_redirect',
+          message: 'Mail server attempted to redirect sign-in request.',
         }, 502)
       }
 
@@ -143,6 +228,7 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       try {
         const meRes = await doFetch(`${serverUrl}/webmail/auth/me`, {
           method: 'GET',
+          redirect: 'manual',
           headers: {
             Accept: 'application/json',
             Cookie: cookie,
@@ -199,6 +285,7 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
         try {
           await doFetch(`${removed.serverUrl}/webmail/auth/logout`, {
             method: 'POST',
+            redirect: 'manual',
             headers: {
               'Content-Type': 'application/json',
               'Cookie': removed.cookie,
@@ -223,6 +310,7 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       try {
         const res = await doFetch(`${account.serverUrl}/webmail/auth/me`, {
           method: 'GET',
+          redirect: 'manual',
           headers: {
             'Accept': 'application/json',
             'Cookie': account.cookie,
@@ -299,6 +387,7 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       try {
         upstreamRes = await doFetch(upstreamUrl, {
           method: 'GET',
+          redirect: 'manual',
           headers: {
             'Origin': account.serverUrl,
             'Referer': `${account.serverUrl}/`,
@@ -314,10 +403,13 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
         }, 502)
       }
 
+      if (isRedirectResponse(upstreamRes))
+        return json({ error: 'download_failed', message: 'Mail server attempted to redirect attachment download.' }, 502)
       if (!upstreamRes.ok)
         return json({ error: 'download_failed', message: `Server returned HTTP ${upstreamRes.status}.` }, upstreamRes.status)
 
-      const rawName = basename(String(body.filename || `attachment-${body.index}`)).replace(/[\\/\0<>:"|?*]+/g, '_') || `attachment-${body.index}`
+      const cleaned = basename(String(body.filename || `attachment-${body.index}`)).replace(/[\\/\0<>:"|?*]+/g, '_')
+      const rawName = (!cleaned || cleaned === '.' || cleaned === '..') ? `attachment-${body.index}` : cleaned
       const downloadsDir = join(homedir(), 'Downloads', 'Mail OS')
       mkdirSync(downloadsDir, { recursive: true })
       let dest = join(downloadsDir, rawName)
@@ -329,14 +421,23 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
           : join(downloadsDir, `${rawName}-${stamp}`)
       }
       const bytes = new Uint8Array(await upstreamRes.arrayBuffer())
-      writeFileSync(dest, bytes)
-      if (!body.revealOnly && typeof Bun !== 'undefined' && process.platform === 'darwin') {
+      writeFileSync(dest, bytes, { mode: 0o600 })
+      quarantineAttachment(dest)
+      const ext = extname(dest).toLowerCase()
+      const canDirectOpen = SAFE_DIRECT_OPEN_EXTENSIONS.has(ext)
+      if (typeof Bun !== 'undefined' && process.platform === 'darwin') {
         try {
-          Bun.spawn(['open', dest], { stdout: 'ignore', stderr: 'ignore' })
+          if (!body.revealOnly && canDirectOpen) {
+            Bun.spawn(['open', '--', dest], { stdout: 'ignore', stderr: 'ignore' })
+          }
+          else if (!body.revealOnly) {
+            // Never launch untrusted executable/handler extensions directly; reveal in Finder instead.
+            Bun.spawn(['open', '-R', '--', dest], { stdout: 'ignore', stderr: 'ignore' })
+          }
         }
         catch {}
       }
-      return json({ ok: true, path: dest, filename: basename(dest), size: bytes.byteLength })
+      return json({ ok: true, path: dest, filename: basename(dest), size: bytes.byteLength, revealedOnly: body.revealOnly || !canDirectOpen })
     }
 
     // Authenticated reverse proxy: /__desktop/mail/* -> {account.serverUrl}/webmail/*
@@ -351,10 +452,16 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       }
 
       const upstreamSubpath = path.slice('/__desktop/mail'.length)
+      if (!isSafeUpstreamSubpath(upstreamSubpath))
+        return json({ error: 'invalid_path', message: 'Invalid upstream mail path.' }, 400)
+
       const upstreamParams = new URLSearchParams(url.searchParams)
       upstreamParams.delete('accountId')
       const qs = upstreamParams.toString()
       const upstreamUrl = `${account.serverUrl}/webmail${upstreamSubpath}${qs ? `?${qs}` : ''}`
+      const parsedUpstream = new URL(upstreamUrl)
+      if (parsedUpstream.origin !== account.serverUrl || !parsedUpstream.pathname.startsWith('/webmail/'))
+        return json({ error: 'invalid_path', message: 'Upstream mail path escaped /webmail scope.' }, 400)
 
       const forwardHeaders = new Headers()
       forwardHeaders.set('Accept', req.headers.get('accept') || 'application/json')
@@ -380,6 +487,7 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       try {
         upstreamRes = await doFetch(upstreamUrl, {
           method: req.method,
+          redirect: 'manual',
           headers: forwardHeaders,
           body: bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : undefined,
         })
@@ -390,6 +498,9 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
           message: err instanceof Error ? `Mail server unreachable: ${err.message}` : 'Mail server unreachable.',
         }, 502)
       }
+
+      if (isRedirectResponse(upstreamRes))
+        return json({ error: 'unexpected_redirect', message: 'Mail server returned an unexpected redirect.' }, 502)
 
       const refreshedCookie = extractSessionCookies(upstreamRes.headers)
       if (refreshedCookie)

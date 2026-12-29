@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -213,11 +213,23 @@ export class MailAccountStore {
     const dir = dirname(this.filePath)
     if (!existsSync(dir))
       mkdirSync(dir, { recursive: true, mode: 0o700 })
-    writeFileSync(this.filePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+    const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
     try {
-      chmodSync(this.filePath, 0o600)
+      writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+      try {
+        chmodSync(tmpPath, 0o600)
+      }
+      catch {}
+      renameSync(tmpPath, this.filePath)
     }
-    catch {}
+    catch (err) {
+      try {
+        if (existsSync(tmpPath))
+          unlinkSync(tmpPath)
+      }
+      catch {}
+      throw err
+    }
   }
 
   snapshot(): AccountsSnapshot {
