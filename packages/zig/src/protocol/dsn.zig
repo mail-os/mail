@@ -1,4 +1,5 @@
 const std = @import("std");
+const io_compat = @import("../core/io_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
 
 /// DSN (Delivery Status Notification) extension (RFC 3461)
@@ -22,16 +23,18 @@ pub const DSNHandler = struct {
 
         var parts = std.mem.splitScalar(u8, params, ' ');
         while (parts.next()) |part| {
-            if (std.mem.startsWith(u8, part, "RET=")) {
+            if (std.ascii.startsWithIgnoreCase(part, "RET=")) {
                 const ret_value = part[4..];
-                if (std.mem.eql(u8, ret_value, "FULL")) {
+                if (std.ascii.eqlIgnoreCase(ret_value, "FULL")) {
                     result.ret = .full_message;
-                } else if (std.mem.eql(u8, ret_value, "HDRS")) {
+                } else if (std.ascii.eqlIgnoreCase(ret_value, "HDRS")) {
                     result.ret = .headers_only;
                 }
-            } else if (std.mem.startsWith(u8, part, "ENVID=")) {
+            } else if (std.ascii.startsWithIgnoreCase(part, "ENVID=")) {
                 const envid = part[6..];
-                result.envid = try self.allocator.dupe(u8, envid);
+                const copy = try self.allocator.dupe(u8, envid);
+                if (result.envid) |old| self.allocator.free(old);
+                result.envid = copy;
             }
         }
 
@@ -48,12 +51,14 @@ pub const DSNHandler = struct {
 
         var parts = std.mem.splitScalar(u8, params, ' ');
         while (parts.next()) |part| {
-            if (std.mem.startsWith(u8, part, "NOTIFY=")) {
+            if (std.ascii.startsWithIgnoreCase(part, "NOTIFY=")) {
                 const notify_value = part[7..];
                 result.notify = try self.parseNotifyValue(notify_value);
-            } else if (std.mem.startsWith(u8, part, "ORCPT=")) {
+            } else if (std.ascii.startsWithIgnoreCase(part, "ORCPT=")) {
                 const orcpt = part[6..];
-                result.orcpt = try self.allocator.dupe(u8, orcpt);
+                const copy = try self.allocator.dupe(u8, orcpt);
+                if (result.orcpt) |old| self.allocator.free(old);
+                result.orcpt = copy;
             }
         }
 
@@ -65,23 +70,40 @@ pub const DSNHandler = struct {
 
         var notify = DSNNotify{};
 
-        if (std.mem.eql(u8, value, "NEVER")) {
+        if (std.ascii.eqlIgnoreCase(value, "NEVER")) {
             notify.never = true;
             return notify;
         }
 
         var conditions = std.mem.splitScalar(u8, value, ',');
         while (conditions.next()) |condition| {
-            if (std.mem.eql(u8, condition, "SUCCESS")) {
+            if (std.ascii.eqlIgnoreCase(condition, "SUCCESS")) {
                 notify.success = true;
-            } else if (std.mem.eql(u8, condition, "FAILURE")) {
+            } else if (std.ascii.eqlIgnoreCase(condition, "FAILURE")) {
                 notify.failure = true;
-            } else if (std.mem.eql(u8, condition, "DELAY")) {
+            } else if (std.ascii.eqlIgnoreCase(condition, "DELAY")) {
                 notify.delay = true;
             }
         }
 
         return notify;
+    }
+
+    fn appendSanitized(self: *DSNHandler, out: *std.ArrayList(u8), s: []const u8) !void {
+        for (s) |c| {
+            if (c == '\r' or c == '\n' or c == 0) continue;
+            try out.append(self.allocator, c);
+        }
+    }
+
+    fn makeBoundary() [36]u8 {
+        var nonce: [16]u8 = undefined;
+        io_compat.randomBytes(&nonce);
+        var buf: [36]u8 = undefined;
+        @memcpy(buf[0..4], "DSN_");
+        const hex = std.fmt.bytesToHex(nonce, .lower);
+        @memcpy(buf[4..36], &hex);
+        return buf;
     }
 
     /// Generate DSN success notification
@@ -91,66 +113,72 @@ pub const DSNHandler = struct {
         recipient: []const u8,
         original_message: ?[]const u8,
     ) ![]const u8 {
-        var dsn = std.ArrayList(u8).init(self.allocator);
-        defer dsn.deinit();
+        var dsn: std.ArrayList(u8) = .empty;
+        errdefer dsn.deinit(self.allocator);
 
         const now = time_compat.timestamp();
+        const date = try time_compat.formatRfc5322Date(self.allocator, now);
+        defer self.allocator.free(date);
+        const boundary_arr = makeBoundary();
+        const boundary = boundary_arr[0..];
 
         // Headers
-        try dsn.appendSlice("Content-Type: multipart/report; report-type=delivery-status; boundary=\"DSN_BOUNDARY\"\r\n");
-        try std.fmt.format(dsn.writer(), "Date: {d}\r\n", .{now});
-        try std.fmt.format(dsn.writer(), "To: {s}\r\n", .{recipient});
-        try dsn.appendSlice("Subject: Delivery Status Notification (Success)\r\n");
-        try dsn.appendSlice("Auto-Submitted: auto-replied\r\n");
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "From: Mail Delivery System <MAILER-DAEMON>\r\n");
+        try dsn.print(self.allocator, "Date: {s}\r\n", .{date});
+        try dsn.appendSlice(self.allocator, "To: ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, "\r\n");
+        try dsn.appendSlice(self.allocator, "Subject: Delivery Status Notification (Success)\r\n");
+        try dsn.appendSlice(self.allocator, "Auto-Submitted: auto-replied\r\n");
+        try dsn.appendSlice(self.allocator, "MIME-Version: 1.0\r\n");
+        try dsn.print(self.allocator, "Content-Type: multipart/report; report-type=delivery-status; boundary=\"{s}\"\r\n\r\n", .{boundary});
 
         // Human-readable part
-        try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-        try dsn.appendSlice("Content-Type: text/plain; charset=UTF-8\r\n");
-        try dsn.appendSlice("\r\n");
-        try dsn.appendSlice("This is a delivery status notification.\r\n\r\n");
-        try std.fmt.format(dsn.writer(), "Your message was successfully delivered to {s}.\r\n", .{recipient});
-        try dsn.appendSlice("\r\n");
+        try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
+        try dsn.appendSlice(self.allocator, "Content-Type: text/plain; charset=UTF-8\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "This is a delivery status notification.\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "Your message was successfully delivered to ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, ".\r\n\r\n");
 
         // Machine-readable DSN part
-        try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-        try dsn.appendSlice("Content-Type: message/delivery-status\r\n");
-        try dsn.appendSlice("\r\n");
+        try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
+        try dsn.appendSlice(self.allocator, "Content-Type: message/delivery-status\r\n\r\n");
 
         // Per-Message DSN fields
-        try dsn.appendSlice("Reporting-MTA: dns; mail\r\n");
+        try dsn.appendSlice(self.allocator, "Reporting-MTA: dns; mail\r\n");
         if (params.envid) |envid| {
-            try std.fmt.format(dsn.writer(), "Original-Envelope-Id: {s}\r\n", .{envid});
+            try dsn.appendSlice(self.allocator, "Original-Envelope-Id: ");
+            try self.appendSanitized(&dsn, envid);
+            try dsn.appendSlice(self.allocator, "\r\n");
         }
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "\r\n");
 
         // Per-Recipient DSN fields
-        try std.fmt.format(dsn.writer(), "Final-Recipient: rfc822; {s}\r\n", .{recipient});
-        try dsn.appendSlice("Action: delivered\r\n");
-        try dsn.appendSlice("Status: 2.0.0\r\n");
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "Final-Recipient: rfc822; ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, "\r\n");
+        try dsn.appendSlice(self.allocator, "Action: delivered\r\n");
+        try dsn.appendSlice(self.allocator, "Status: 2.0.0\r\n\r\n");
 
-        // Original message (full or headers only)
+        // Original message (full or headers only per RFC 3464 §2.1)
         if (original_message) |msg| {
-            try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-            try dsn.appendSlice("Content-Type: message/rfc822\r\n");
-            try dsn.appendSlice("\r\n");
-
+            try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
             if (params.ret == .headers_only) {
-                // Extract and include only headers
+                try dsn.appendSlice(self.allocator, "Content-Type: text/rfc822-headers\r\n\r\n");
                 const headers = try self.extractHeaders(msg);
                 defer self.allocator.free(headers);
-                try dsn.appendSlice(headers);
+                try dsn.appendSlice(self.allocator, headers);
             } else {
-                // Include full message
-                try dsn.appendSlice(msg);
+                try dsn.appendSlice(self.allocator, "Content-Type: message/rfc822\r\n\r\n");
+                try dsn.appendSlice(self.allocator, msg);
             }
-            try dsn.appendSlice("\r\n");
+            try dsn.appendSlice(self.allocator, "\r\n");
         }
 
-        try dsn.appendSlice("--DSN_BOUNDARY--\r\n");
+        try dsn.print(self.allocator, "--{s}--\r\n", .{boundary});
 
-        return try dsn.toOwnedSlice();
+        return try dsn.toOwnedSlice(self.allocator);
     }
 
     /// Generate DSN failure notification
@@ -161,66 +189,78 @@ pub const DSNHandler = struct {
         error_message: []const u8,
         original_message: ?[]const u8,
     ) ![]const u8 {
-        var dsn = std.ArrayList(u8).init(self.allocator);
-        defer dsn.deinit();
+        var dsn: std.ArrayList(u8) = .empty;
+        errdefer dsn.deinit(self.allocator);
 
         const now = time_compat.timestamp();
+        const date = try time_compat.formatRfc5322Date(self.allocator, now);
+        defer self.allocator.free(date);
+        const boundary_arr = makeBoundary();
+        const boundary = boundary_arr[0..];
 
         // Headers
-        try dsn.appendSlice("Content-Type: multipart/report; report-type=delivery-status; boundary=\"DSN_BOUNDARY\"\r\n");
-        try std.fmt.format(dsn.writer(), "Date: {d}\r\n", .{now});
-        try std.fmt.format(dsn.writer(), "To: {s}\r\n", .{recipient});
-        try dsn.appendSlice("Subject: Delivery Status Notification (Failure)\r\n");
-        try dsn.appendSlice("Auto-Submitted: auto-replied\r\n");
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "From: Mail Delivery System <MAILER-DAEMON>\r\n");
+        try dsn.print(self.allocator, "Date: {s}\r\n", .{date});
+        try dsn.appendSlice(self.allocator, "To: ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, "\r\n");
+        try dsn.appendSlice(self.allocator, "Subject: Delivery Status Notification (Failure)\r\n");
+        try dsn.appendSlice(self.allocator, "Auto-Submitted: auto-replied\r\n");
+        try dsn.appendSlice(self.allocator, "MIME-Version: 1.0\r\n");
+        try dsn.print(self.allocator, "Content-Type: multipart/report; report-type=delivery-status; boundary=\"{s}\"\r\n\r\n", .{boundary});
 
         // Human-readable part
-        try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-        try dsn.appendSlice("Content-Type: text/plain; charset=UTF-8\r\n");
-        try dsn.appendSlice("\r\n");
-        try dsn.appendSlice("This is a delivery status notification.\r\n\r\n");
-        try std.fmt.format(dsn.writer(), "Delivery to {s} failed.\r\n\r\n", .{recipient});
-        try std.fmt.format(dsn.writer(), "Error: {s}\r\n", .{error_message});
-        try dsn.appendSlice("\r\n");
+        try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
+        try dsn.appendSlice(self.allocator, "Content-Type: text/plain; charset=UTF-8\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "This is a delivery status notification.\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "Delivery to ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, " failed.\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "Error: ");
+        try self.appendSanitized(&dsn, error_message);
+        try dsn.appendSlice(self.allocator, "\r\n\r\n");
 
         // Machine-readable DSN part
-        try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-        try dsn.appendSlice("Content-Type: message/delivery-status\r\n");
-        try dsn.appendSlice("\r\n");
+        try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
+        try dsn.appendSlice(self.allocator, "Content-Type: message/delivery-status\r\n\r\n");
 
         // Per-Message DSN fields
-        try dsn.appendSlice("Reporting-MTA: dns; mail\r\n");
+        try dsn.appendSlice(self.allocator, "Reporting-MTA: dns; mail\r\n");
         if (params.envid) |envid| {
-            try std.fmt.format(dsn.writer(), "Original-Envelope-Id: {s}\r\n", .{envid});
+            try dsn.appendSlice(self.allocator, "Original-Envelope-Id: ");
+            try self.appendSanitized(&dsn, envid);
+            try dsn.appendSlice(self.allocator, "\r\n");
         }
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "\r\n");
 
         // Per-Recipient DSN fields
-        try std.fmt.format(dsn.writer(), "Final-Recipient: rfc822; {s}\r\n", .{recipient});
-        try dsn.appendSlice("Action: failed\r\n");
-        try dsn.appendSlice("Status: 5.0.0\r\n");
-        try std.fmt.format(dsn.writer(), "Diagnostic-Code: smtp; {s}\r\n", .{error_message});
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "Final-Recipient: rfc822; ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, "\r\n");
+        try dsn.appendSlice(self.allocator, "Action: failed\r\n");
+        try dsn.appendSlice(self.allocator, "Status: 5.0.0\r\n");
+        try dsn.appendSlice(self.allocator, "Diagnostic-Code: smtp; ");
+        try self.appendSanitized(&dsn, error_message);
+        try dsn.appendSlice(self.allocator, "\r\n\r\n");
 
         // Original message
         if (original_message) |msg| {
-            try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-            try dsn.appendSlice("Content-Type: message/rfc822\r\n");
-            try dsn.appendSlice("\r\n");
-
+            try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
             if (params.ret == .headers_only) {
+                try dsn.appendSlice(self.allocator, "Content-Type: text/rfc822-headers\r\n\r\n");
                 const headers = try self.extractHeaders(msg);
                 defer self.allocator.free(headers);
-                try dsn.appendSlice(headers);
+                try dsn.appendSlice(self.allocator, headers);
             } else {
-                try dsn.appendSlice(msg);
+                try dsn.appendSlice(self.allocator, "Content-Type: message/rfc822\r\n\r\n");
+                try dsn.appendSlice(self.allocator, msg);
             }
-            try dsn.appendSlice("\r\n");
+            try dsn.appendSlice(self.allocator, "\r\n");
         }
 
-        try dsn.appendSlice("--DSN_BOUNDARY--\r\n");
+        try dsn.print(self.allocator, "--{s}--\r\n", .{boundary});
 
-        return try dsn.toOwnedSlice();
+        return try dsn.toOwnedSlice(self.allocator);
     }
 
     /// Generate DSN delay notification
@@ -230,45 +270,58 @@ pub const DSNHandler = struct {
         recipient: []const u8,
         delay_reason: []const u8,
     ) ![]const u8 {
-        var dsn = std.ArrayList(u8).init(self.allocator);
-        defer dsn.deinit();
+        var dsn: std.ArrayList(u8) = .empty;
+        errdefer dsn.deinit(self.allocator);
 
         const now = time_compat.timestamp();
+        const date = try time_compat.formatRfc5322Date(self.allocator, now);
+        defer self.allocator.free(date);
+        const boundary_arr = makeBoundary();
+        const boundary = boundary_arr[0..];
 
-        try dsn.appendSlice("Content-Type: multipart/report; report-type=delivery-status; boundary=\"DSN_BOUNDARY\"\r\n");
-        try std.fmt.format(dsn.writer(), "Date: {d}\r\n", .{now});
-        try std.fmt.format(dsn.writer(), "To: {s}\r\n", .{recipient});
-        try dsn.appendSlice("Subject: Delivery Status Notification (Delay)\r\n");
-        try dsn.appendSlice("Auto-Submitted: auto-replied\r\n");
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "From: Mail Delivery System <MAILER-DAEMON>\r\n");
+        try dsn.print(self.allocator, "Date: {s}\r\n", .{date});
+        try dsn.appendSlice(self.allocator, "To: ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, "\r\n");
+        try dsn.appendSlice(self.allocator, "Subject: Delivery Status Notification (Delay)\r\n");
+        try dsn.appendSlice(self.allocator, "Auto-Submitted: auto-replied\r\n");
+        try dsn.appendSlice(self.allocator, "MIME-Version: 1.0\r\n");
+        try dsn.print(self.allocator, "Content-Type: multipart/report; report-type=delivery-status; boundary=\"{s}\"\r\n\r\n", .{boundary});
 
-        try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-        try dsn.appendSlice("Content-Type: text/plain; charset=UTF-8\r\n");
-        try dsn.appendSlice("\r\n");
-        try dsn.appendSlice("This is a delivery status notification.\r\n\r\n");
-        try std.fmt.format(dsn.writer(), "Delivery to {s} has been delayed.\r\n\r\n", .{recipient});
-        try std.fmt.format(dsn.writer(), "Reason: {s}\r\n", .{delay_reason});
-        try dsn.appendSlice("\r\n");
+        try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
+        try dsn.appendSlice(self.allocator, "Content-Type: text/plain; charset=UTF-8\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "This is a delivery status notification.\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "Delivery to ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, " has been delayed.\r\n\r\n");
+        try dsn.appendSlice(self.allocator, "Reason: ");
+        try self.appendSanitized(&dsn, delay_reason);
+        try dsn.appendSlice(self.allocator, "\r\n\r\n");
 
-        try dsn.appendSlice("--DSN_BOUNDARY\r\n");
-        try dsn.appendSlice("Content-Type: message/delivery-status\r\n");
-        try dsn.appendSlice("\r\n");
+        try dsn.print(self.allocator, "--{s}\r\n", .{boundary});
+        try dsn.appendSlice(self.allocator, "Content-Type: message/delivery-status\r\n\r\n");
 
-        try dsn.appendSlice("Reporting-MTA: dns; mail\r\n");
+        try dsn.appendSlice(self.allocator, "Reporting-MTA: dns; mail\r\n");
         if (params.envid) |envid| {
-            try std.fmt.format(dsn.writer(), "Original-Envelope-Id: {s}\r\n", .{envid});
+            try dsn.appendSlice(self.allocator, "Original-Envelope-Id: ");
+            try self.appendSanitized(&dsn, envid);
+            try dsn.appendSlice(self.allocator, "\r\n");
         }
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "\r\n");
 
-        try std.fmt.format(dsn.writer(), "Final-Recipient: rfc822; {s}\r\n", .{recipient});
-        try dsn.appendSlice("Action: delayed\r\n");
-        try dsn.appendSlice("Status: 4.0.0\r\n");
-        try std.fmt.format(dsn.writer(), "Diagnostic-Code: smtp; {s}\r\n", .{delay_reason});
-        try dsn.appendSlice("\r\n");
+        try dsn.appendSlice(self.allocator, "Final-Recipient: rfc822; ");
+        try self.appendSanitized(&dsn, recipient);
+        try dsn.appendSlice(self.allocator, "\r\n");
+        try dsn.appendSlice(self.allocator, "Action: delayed\r\n");
+        try dsn.appendSlice(self.allocator, "Status: 4.0.0\r\n");
+        try dsn.appendSlice(self.allocator, "Diagnostic-Code: smtp; ");
+        try self.appendSanitized(&dsn, delay_reason);
+        try dsn.appendSlice(self.allocator, "\r\n\r\n");
 
-        try dsn.appendSlice("--DSN_BOUNDARY--\r\n");
+        try dsn.print(self.allocator, "--{s}--\r\n", .{boundary});
 
-        return try dsn.toOwnedSlice();
+        return try dsn.toOwnedSlice(self.allocator);
     }
 
     fn extractHeaders(self: *DSNHandler, message: []const u8) ![]const u8 {
@@ -383,7 +436,7 @@ test "generate success DSN" {
     const testing = std.testing;
     var handler = DSNHandler.init(testing.allocator);
 
-    var params = DSNMailParams{
+    const params = DSNMailParams{
         .ret = .headers_only,
         .envid = try testing.allocator.dupe(u8, "test-123"),
     };
@@ -401,7 +454,7 @@ test "generate failure DSN" {
     const testing = std.testing;
     var handler = DSNHandler.init(testing.allocator);
 
-    var params = DSNMailParams{
+    const params = DSNMailParams{
         .ret = .headers_only,
         .envid = null,
     };

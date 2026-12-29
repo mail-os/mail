@@ -65,7 +65,7 @@ fn parseField(a: std.mem.Allocator, headers: *Headers, field: Field, value: []co
         .content_type => {
             if (std.ascii.eqlIgnoreCase(token, "multipart/report") or std.ascii.eqlIgnoreCase(token, "message/delivery-status")) return false;
         },
-        .recipient => addresses.appendMailboxes(a, value, &headers.recipients) catch |err| switch (err) {
+        .recipient => parseRecipientHeader(a, value, &headers.recipients) catch |err| switch (err) {
             error.InvalidAddress => return false,
             else => return err,
         },
@@ -112,9 +112,96 @@ pub fn inspect(a: std.mem.Allocator, raw: []const u8) !?Headers {
     return null;
 }
 
+/// Parse RFC 5322 recipient lists tolerating comments `(...)` and group syntax `Group: a@b, c@d;`.
+fn parseRecipientHeader(a: std.mem.Allocator, raw: []const u8, out: *std.ArrayList([]const u8)) !void {
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(a);
+
+    var quoted = false;
+    var escaped = false;
+    var comment_depth: usize = 0;
+    for (raw) |c| {
+        if (escaped) {
+            escaped = false;
+            if (comment_depth == 0) try clean.append(a, c);
+            continue;
+        }
+        if ((quoted or comment_depth > 0) and c == '\\') {
+            escaped = true;
+            if (comment_depth == 0) try clean.append(a, c);
+            continue;
+        }
+        if (comment_depth == 0 and c == '"') {
+            quoted = !quoted;
+            try clean.append(a, c);
+            continue;
+        }
+        if (!quoted) {
+            if (c == '(') {
+                comment_depth += 1;
+                continue;
+            }
+            if (c == ')') {
+                if (comment_depth == 0) return error.InvalidAddress;
+                comment_depth -= 1;
+                continue;
+            }
+        }
+        if (comment_depth == 0) try clean.append(a, c);
+    }
+    if (quoted or escaped or comment_depth != 0) return error.InvalidAddress;
+
+    // Split on ';' to unwrap RFC 5322 group lists ("Group: a@b, c@d;")
+    var pos: usize = 0;
+    const text = clean.items;
+    while (pos < text.len) {
+        var q = false;
+        var esc = false;
+        var colon_idx: ?usize = null;
+        var semi_idx: ?usize = null;
+        var i = pos;
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (esc) {
+                esc = false;
+                continue;
+            }
+            if (q and c == '\\') {
+                esc = true;
+                continue;
+            }
+            if (c == '"') {
+                q = !q;
+                continue;
+            }
+            if (!q) {
+                if (c == ':' and colon_idx == null) colon_idx = i;
+                if (c == ';') {
+                    semi_idx = i;
+                    break;
+                }
+            }
+        }
+        if (colon_idx != null and semi_idx != null and colon_idx.? < semi_idx.?) {
+            const members = std.mem.trim(u8, text[colon_idx.? + 1 .. semi_idx.?], " \t");
+            if (members.len > 0) try addresses.appendMailboxes(a, members, out);
+            pos = semi_idx.? + 1;
+            while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == ',')) pos += 1;
+        } else {
+            try addresses.appendMailboxes(a, text[pos..], out);
+            break;
+        }
+    }
+}
+
 pub fn render(a: std.mem.Allocator, author: []const u8, to: []const u8, subject: []const u8, body: []const u8, parent: ?[]const u8, now: i64) ![]const u8 {
     if (!addresses.validMailbox(author) or !addresses.validMailbox(to)) return error.InvalidAddress;
     if (!std.unicode.utf8ValidateSlice(subject)) return error.InvalidSubject;
+    if (parent) |id| {
+        for (id) |byte| {
+            if (byte == '\r' or byte == '\n' or byte == 0) return error.InvalidMessageId;
+        }
+    }
     const domain = author[std.mem.indexOfScalar(u8, author, '@').? + 1 ..];
     const date = try time.formatRfc5322Date(a, now);
     defer a.free(date);

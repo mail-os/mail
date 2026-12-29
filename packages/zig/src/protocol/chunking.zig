@@ -25,10 +25,12 @@ pub const ChunkingHandler = struct {
         const size_str = parts.next() orelse return error.InvalidBDATCommand;
         const chunk_size = try std.fmt.parseInt(usize, size_str, 10);
 
-        // Check if this is the LAST chunk
+        // Check if this is the LAST chunk; reject any unrecognized or trailing tokens (RFC 3030 §3)
         const is_last = blk: {
             if (parts.next()) |next_part| {
-                break :blk std.ascii.eqlIgnoreCase(next_part, "LAST");
+                if (!std.ascii.eqlIgnoreCase(next_part, "LAST")) return error.InvalidBDATCommand;
+                if (parts.next() != null) return error.InvalidBDATCommand;
+                break :blk true;
             }
             break :blk false;
         };
@@ -90,15 +92,13 @@ pub const ChunkingHandler = struct {
 
     /// Accumulate message chunks
     pub fn accumulateChunks(self: *ChunkingHandler, chunks: *std.ArrayList([]const u8)) ![]const u8 {
-        // Calculate total size
+        // Calculate total size with overflow protection
         var total_size: usize = 0;
         for (chunks.items) |chunk| {
-            total_size += chunk.len;
-        }
-
-        // Check against max message size
-        if (total_size > self.max_message_size) {
-            return error.MessageTooLarge;
+            total_size = std.math.add(usize, total_size, chunk.len) catch return error.MessageTooLarge;
+            if (total_size > self.max_message_size) {
+                return error.MessageTooLarge;
+            }
         }
 
         // Combine all chunks
@@ -150,6 +150,8 @@ pub const BDATSession = struct {
     allocator: std.mem.Allocator,
     chunks: std.ArrayList([]const u8),
     total_size: usize,
+    max_message_size: usize = 50 * 1024 * 1024,
+    max_chunks: usize = 10_000,
     completed: bool,
 
     pub fn init(allocator: std.mem.Allocator) BDATSession {
@@ -173,9 +175,16 @@ pub const BDATSession = struct {
         if (self.completed) {
             return error.SessionAlreadyCompleted;
         }
+        if (self.chunks.items.len >= self.max_chunks) {
+            return error.TooManyChunks;
+        }
+        const next_size = std.math.add(usize, self.total_size, chunk_data.len) catch return error.MessageTooLarge;
+        if (next_size > self.max_message_size) {
+            return error.MessageTooLarge;
+        }
 
         try self.chunks.append(self.allocator, chunk_data);
-        self.total_size += chunk_data.len;
+        self.total_size = next_size;
 
         if (is_last) {
             self.completed = true;

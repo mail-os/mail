@@ -50,6 +50,10 @@ pub fn fitsSes(raw_len: usize) bool {
 /// original is byte-for-byte intact, including signatures and attachments.
 pub fn wrap(a: std.mem.Allocator, from: []const u8, to: []const u8, subject: []const u8, raw: []const u8) ![]const u8 {
     if (!addressing.validMailbox(from) or !addressing.validMailbox(to)) return error.InvalidAddress;
+    // Reject CR/LF/NUL in subject to prevent RFC 5322 header injection
+    for (subject) |byte| {
+        if (byte == '\r' or byte == '\n' or byte == 0) return error.InvalidSubject;
+    }
     // Hyphens in the boundary cannot occur in the Base64 attachment part.
     const boundary = "mail-forward-original";
     const date = try time.formatRfc5322Date(a, time.timestamp());

@@ -4,6 +4,7 @@
 const std = @import("std");
 const io_compat = @import("../core/io_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
+const submission_msg = @import("../message/submission.zig");
 
 /// Message Submission Agent - RFC 6409 compliant
 pub const MessageSubmissionAgent = struct {
@@ -55,30 +56,37 @@ pub const MessageSubmissionAgent = struct {
             return error.MessageTooLarge;
         }
 
-        // Parse message into headers and body
-        const separator_pos = std.mem.indexOf(u8, message_data, "\r\n\r\n") orelse
-            std.mem.indexOf(u8, message_data, "\n\n") orelse
+        // Parse message into headers and body (pick whichever separator occurs first)
+        const Sep = struct { pos: usize, len: usize };
+        const crlf_sep = std.mem.indexOf(u8, message_data, "\r\n\r\n");
+        const lf_sep = std.mem.indexOf(u8, message_data, "\n\n");
+        const sep: Sep = blk: {
+            if (crlf_sep) |c| {
+                if (lf_sep) |l| {
+                    break :blk if (l < c) Sep{ .pos = l, .len = 2 } else Sep{ .pos = c, .len = 4 };
+                }
+                break :blk Sep{ .pos = c, .len = 4 };
+            }
+            if (lf_sep) |l| break :blk Sep{ .pos = l, .len = 2 };
             return error.InvalidMessageFormat;
+        };
 
         // SECURITY: Reject oversized header sections
-        if (separator_pos > max_header_section_size) {
+        if (sep.pos > max_header_section_size) {
             return error.HeaderSectionTooLarge;
         }
 
-        const headers_section = message_data[0..separator_pos];
-        const body_section = if (separator_pos + 4 <= message_data.len)
-            message_data[separator_pos + 4 ..]
-        else
-            message_data[separator_pos + 2 ..];
+        const headers_section = message_data[0..sep.pos];
+        const body_section = message_data[sep.pos + sep.len ..];
 
         // Parse headers
-        var headers = std.ArrayList(Header).init(self.allocator);
+        var headers: std.ArrayList(Header) = .empty;
         defer {
             for (headers.items) |header| {
                 self.allocator.free(header.name);
                 self.allocator.free(header.value);
             }
-            headers.deinit();
+            headers.deinit(self.allocator);
         }
 
         try self.parseHeaders(headers_section, &headers);
@@ -108,12 +116,14 @@ pub const MessageSubmissionAgent = struct {
         // Add Date if missing
         if (!self.hasHeader(headers, "Date")) {
             const date = try self.generateRFC5322Date();
+            defer self.allocator.free(date);
             try self.addHeader(headers, "Date", date);
         }
 
         // Add Message-ID if missing
         if (!self.hasHeader(headers, "Message-ID")) {
             const msg_id = try self.generateMessageID();
+            defer self.allocator.free(msg_id);
             try self.addHeader(headers, "Message-ID", msg_id);
         }
 
@@ -134,11 +144,15 @@ pub const MessageSubmissionAgent = struct {
         const date = try self.formatTimestamp(timestamp);
         defer self.allocator.free(date);
 
+        const trace_id = try self.generateID();
+        defer self.allocator.free(trace_id);
+
         const received = try std.fmt.allocPrint(
             self.allocator,
             "from authenticated-user {s} ([{s}]) by {s} (SMTP Server) with ESMTPSA id {s}; {s}",
-            .{ auth_user, client_ip, self.hostname, try self.generateID(), date },
+            .{ auth_user, client_ip, self.hostname, trace_id, date },
         );
+        defer self.allocator.free(received);
 
         // Received headers should be prepended
         try self.prependHeader(headers, "Received", received);
@@ -152,12 +166,15 @@ pub const MessageSubmissionAgent = struct {
     ) !void {
         const from_header = self.getHeader(headers, "From") orelse return;
 
-        // Extract email address from From header
-        const from_addr = try self.extractEmailAddress(from_header);
+        // Extract email address from From header (prefer strict RFC 5322 parsing)
+        const from_addr = if (submission_msg.mailbox(from_header)) |strict|
+            try self.allocator.dupe(u8, strict)
+        else |_|
+            try self.extractEmailAddress(from_header);
         defer self.allocator.free(from_addr);
 
-        // If From doesn't match auth_user, add Sender header
-        if (!std.mem.eql(u8, from_addr, auth_user)) {
+        // If From doesn't match auth_user (case-insensitive), add Sender header
+        if (!std.ascii.eqlIgnoreCase(from_addr, auth_user)) {
             if (!self.hasHeader(headers, "Sender")) {
                 try self.addHeader(headers, "Sender", auth_user);
             }
@@ -173,8 +190,8 @@ pub const MessageSubmissionAgent = struct {
 
         return try std.fmt.allocPrint(
             self.allocator,
-            "<{d}.{x}@{s}>",
-            .{ timestamp, std.fmt.fmtSliceHexLower(&random_bytes), self.hostname },
+            "<{d}.{s}@{s}>",
+            .{ timestamp, std.fmt.bytesToHex(random_bytes, .lower), self.hostname },
         );
     }
 
@@ -245,8 +262,8 @@ pub const MessageSubmissionAgent = struct {
 
         return try std.fmt.allocPrint(
             self.allocator,
-            "{X}",
-            .{std.fmt.fmtSliceHexUpper(&random_bytes)},
+            "{s}",
+            .{std.fmt.bytesToHex(random_bytes, .upper)},
         );
     }
 
@@ -289,9 +306,11 @@ pub const MessageSubmissionAgent = struct {
 
     fn addHeader(self: *Self, headers: *std.ArrayList(Header), name: []const u8, value: []const u8) !void {
         const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
         const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
 
-        try headers.append(.{
+        try headers.append(self.allocator, .{
             .name = name_copy,
             .value = value_copy,
         });
@@ -299,17 +318,20 @@ pub const MessageSubmissionAgent = struct {
 
     fn prependHeader(self: *Self, headers: *std.ArrayList(Header), name: []const u8, value: []const u8) !void {
         const name_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_copy);
         const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
 
-        try headers.insert(0, .{
+        try headers.insert(self.allocator, 0, .{
             .name = name_copy,
             .value = value_copy,
         });
     }
 
     fn parseHeaders(self: *Self, headers_section: []const u8, headers: *std.ArrayList(Header)) !void {
-        var lines = std.mem.split(u8, headers_section, "\n");
+        var lines = std.mem.splitScalar(u8, headers_section, '\n');
         var current_name: ?[]u8 = null;
+        errdefer if (current_name) |n| self.allocator.free(n);
         // Use ArrayList to accumulate header value — avoids O(n²) from
         // repeated allocPrint on continuation lines
         var value_buf: std.ArrayList(u8) = .empty;
@@ -332,7 +354,8 @@ pub const MessageSubmissionAgent = struct {
             // Save previous header
             if (current_name) |name| {
                 const value = try self.allocator.dupe(u8, value_buf.items);
-                try headers.append(.{ .name = name, .value = value });
+                errdefer self.allocator.free(value);
+                try headers.append(self.allocator, .{ .name = name, .value = value });
                 current_name = null;
             }
 
@@ -352,7 +375,9 @@ pub const MessageSubmissionAgent = struct {
         // Save last header
         if (current_name) |name| {
             const value = try self.allocator.dupe(u8, value_buf.items);
-            try headers.append(.{ .name = name, .value = value });
+            errdefer self.allocator.free(value);
+            try headers.append(self.allocator, .{ .name = name, .value = value });
+            current_name = null;
         }
     }
 
@@ -360,25 +385,25 @@ pub const MessageSubmissionAgent = struct {
         self: *Self,
         headers: *std.ArrayList(Header),
         body: []const u8,
-    ) ![]const u8 {
-        var result = std.ArrayList(u8).init(self.allocator);
-        errdefer result.deinit();
+    ) ![]u8 {
+        var result: std.ArrayList(u8) = .empty;
+        errdefer result.deinit(self.allocator);
 
         // Write headers
         for (headers.items) |header| {
-            try result.appendSlice(header.name);
-            try result.appendSlice(": ");
-            try result.appendSlice(header.value);
-            try result.appendSlice("\r\n");
+            try result.appendSlice(self.allocator, header.name);
+            try result.appendSlice(self.allocator, ": ");
+            try result.appendSlice(self.allocator, header.value);
+            try result.appendSlice(self.allocator, "\r\n");
         }
 
         // Blank line separator
-        try result.appendSlice("\r\n");
+        try result.appendSlice(self.allocator, "\r\n");
 
         // Write body
-        try result.appendSlice(body);
+        try result.appendSlice(self.allocator, body);
 
-        return result.toOwnedSlice();
+        return result.toOwnedSlice(self.allocator);
     }
 };
 

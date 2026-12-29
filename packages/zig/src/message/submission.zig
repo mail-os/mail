@@ -183,7 +183,13 @@ pub fn withoutBcc(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
         const end = if (std.mem.indexOfScalarPos(u8, headers, pos, '\n')) |newline| newline + 1 else headers.len;
         const line = headers[pos..end];
         const continuation = line[0] == ' ' or line[0] == '\t';
-        if (!continuation) dropping = line.len >= 4 and std.ascii.eqlIgnoreCase(line[0..4], "Bcc:");
+        if (!continuation) {
+            // Strip both "Bcc:" and RFC 5322 obs-field "Bcc :" with whitespace before ':'
+            dropping = if (std.mem.indexOfScalar(u8, line, ':')) |colon|
+                std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..colon], " \t"), "Bcc")
+            else
+                false;
+        }
         if (!dropping) try buf.appendSlice(a, line);
         pos = end;
     }

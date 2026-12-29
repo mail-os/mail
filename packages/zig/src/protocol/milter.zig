@@ -277,47 +277,51 @@ pub const MilterActions = packed struct(u32) {
 // ---------------------------------------------------------------------------
 
 /// Bit flags describing which protocol steps the milter does NOT need.
-/// Setting a flag tells the MTA to skip that callback, reducing overhead.
+/// Layout matches Sendmail `include/libmilter/mfproto.h` (SMFIP_*).
 pub const MilterProtocol = packed struct(u32) {
-    /// MTA should not send connect info (SMFIP_NOCONNECT)
+    /// MTA should not send connect info (SMFIP_NOCONNECT = 0x00000001)
     no_connect: bool = false,
-    /// MTA should not send HELO info (SMFIP_NOHELO)
+    /// MTA should not send HELO info (SMFIP_NOHELO = 0x00000002)
     no_helo: bool = false,
-    /// MTA should not send MAIL FROM info (SMFIP_NOMAIL)
+    /// MTA should not send MAIL FROM info (SMFIP_NOMAIL = 0x00000004)
     no_mail: bool = false,
-    /// MTA should not send RCPT TO info (SMFIP_NORCPT)
+    /// MTA should not send RCPT TO info (SMFIP_NORCPT = 0x00000008)
     no_rcpt: bool = false,
-    /// MTA should not send body chunks (SMFIP_NOBODY)
+    /// MTA should not send body chunks (SMFIP_NOBODY = 0x00000010)
     no_body: bool = false,
-    /// MTA should not send headers (SMFIP_NOHDRS)
+    /// MTA should not send headers (SMFIP_NOHDRS = 0x00000020)
     no_headers: bool = false,
-    /// MTA should not send end-of-headers (SMFIP_NOEOH)
+    /// MTA should not send end-of-headers (SMFIP_NOEOH = 0x00000040)
     no_eoh: bool = false,
-    /// Filter does not reply to body chunks (SMFIP_NR_BODY) - v6
-    no_reply_body: bool = false,
-    /// MTA should not send connect info (SMFIP_NODATA) - v6
-    no_data: bool = false,
-    /// MTA should not send unknown SMTP commands (SMFIP_NOUNKNOWN) - v6
-    no_unknown: bool = false,
-    /// Filter does not reply to RCPT TO (SMFIP_NR_RCPT) - v6
-    no_reply_rcpt: bool = false,
-    /// Filter does not reply to connect (SMFIP_NR_CONN) - v6
-    no_reply_connect: bool = false,
-    /// Filter does not reply to HELO (SMFIP_NR_HELO) - v6
-    no_reply_helo: bool = false,
-    /// Filter does not reply to MAIL FROM (SMFIP_NR_MAIL) - v6
-    no_reply_mail: bool = false,
-    /// Filter does not reply to headers (SMFIP_NR_HDR) - v6
+    /// Filter does not reply to headers (SMFIP_NR_HDR = 0x00000080) - v6
     no_reply_headers: bool = false,
-    /// Filter does not reply to EOH (SMFIP_NR_EOH) - v6
-    no_reply_eoh: bool = false,
-    /// MTA understands SMFIR_SKIP (SMFIP_SKIP) - v6
+    /// MTA should not send unknown SMTP commands (SMFIP_NOUNKNOWN = 0x00000100) - v6
+    no_unknown: bool = false,
+    /// MTA should not send DATA command (SMFIP_NODATA = 0x00000200) - v6
+    no_data: bool = false,
+    /// MTA understands SMFIR_SKIP (SMFIP_SKIP = 0x00000400) - v6
     skip: bool = false,
-    /// MTA should also send rejected recipients (SMFIP_RCPT_REJ) - v6
+    /// MTA should also send rejected recipients (SMFIP_RCPT_REJ = 0x00000800) - v6
     rejected_rcpt: bool = false,
-    /// Header value includes leading space (SMFIP_HDR_LEADSPC) - v6
+    /// Filter does not reply to connect (SMFIP_NR_CONN = 0x00001000) - v6
+    no_reply_connect: bool = false,
+    /// Filter does not reply to HELO (SMFIP_NR_HELO = 0x00002000) - v6
+    no_reply_helo: bool = false,
+    /// Filter does not reply to MAIL FROM (SMFIP_NR_MAIL = 0x00004000) - v6
+    no_reply_mail: bool = false,
+    /// Filter does not reply to RCPT TO (SMFIP_NR_RCPT = 0x00008000) - v6
+    no_reply_rcpt: bool = false,
+    /// Filter does not reply to DATA (SMFIP_NR_DATA = 0x00010000) - v6
+    no_reply_data: bool = false,
+    /// Filter does not reply to unknown commands (SMFIP_NR_UNKN = 0x00020000) - v6
+    no_reply_unknown: bool = false,
+    /// Filter does not reply to EOH (SMFIP_NR_EOH = 0x00040000) - v6
+    no_reply_eoh: bool = false,
+    /// Filter does not reply to body chunks (SMFIP_NR_BODY = 0x00080000) - v6
+    no_reply_body: bool = false,
+    /// Header value includes leading space (SMFIP_HDR_LEADSPC = 0x00100000) - v6
     header_leading_space: bool = false,
-    _padding: u13 = 0,
+    _padding: u11 = 0,
 
     /// Constant: request all protocol steps (no skipping).
     pub const all_callbacks = MilterProtocol{};
@@ -680,6 +684,17 @@ pub const MilterClient = struct {
         self.read_pos = 0;
     }
 
+    fn applySocketTimeouts(self: *MilterClient, fd: std.posix.socket_t) void {
+        const posix = std.posix;
+        const ms = @max(@as(u32, 1), self.config.timeout_ms);
+        const tv: posix.timeval = .{
+            .sec = @intCast(ms / 1000),
+            .usec = @intCast((ms % 1000) * 1000),
+        };
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+    }
+
     /// Connect via TCP.
     fn connectTcp(self: *MilterClient, host_port: []const u8) !void {
         // Separate host and port.  Last colon wins (handles IPv6 [::1]:port).
@@ -695,6 +710,11 @@ pub const MilterClient = struct {
             port = self.config.port;
         }
 
+        // Strip IPv6 literal brackets like "[::1]"
+        if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+            host = host[1 .. host.len - 1];
+        }
+
         if (port == 0) return error.MissingPort;
 
         const addr = try socket.Address.parseIp(host, port);
@@ -705,6 +725,7 @@ pub const MilterClient = struct {
         if (raw_fd < 0) return error.ConnectionRefused;
         const fd: posix.socket_t = @intCast(raw_fd);
         errdefer _ = std.c.close(fd);
+        self.applySocketTimeouts(fd);
 
         if (addr.family == .ipv4) {
             const sockaddr = addr.toSockaddrIn();
@@ -731,6 +752,7 @@ pub const MilterClient = struct {
         if (raw_fd < 0) return error.ConnectionRefused;
         const fd: posix.socket_t = @intCast(raw_fd);
         errdefer _ = std.c.close(fd);
+        self.applySocketTimeouts(fd);
 
         var sockaddr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
         @memset(&sockaddr.path, 0);
@@ -851,6 +873,7 @@ pub const MilterClient = struct {
             .data = buf,
         });
 
+        if (self.negotiated_protocol.no_reply_connect) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
@@ -867,6 +890,7 @@ pub const MilterClient = struct {
             .data = buf,
         });
 
+        if (self.negotiated_protocol.no_reply_helo) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
@@ -896,6 +920,7 @@ pub const MilterClient = struct {
             .data = payload.items,
         });
 
+        if (self.negotiated_protocol.no_reply_mail) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
@@ -924,6 +949,7 @@ pub const MilterClient = struct {
             .data = payload.items,
         });
 
+        if (self.negotiated_protocol.no_reply_rcpt) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
@@ -947,12 +973,14 @@ pub const MilterClient = struct {
             .data = buf,
         });
 
+        if (self.negotiated_protocol.no_reply_headers) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
     /// Send SMFIC_EOH (end of headers).
     pub fn sendEndOfHeaders(self: *MilterClient) !MilterResponseData {
         try self.sendPacket(MilterPacket.commandOnly(.end_of_headers));
+        if (self.negotiated_protocol.no_reply_eoh) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
@@ -968,6 +996,7 @@ pub const MilterClient = struct {
             .data = chunk,
         });
 
+        if (self.negotiated_protocol.no_reply_body) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
@@ -1015,6 +1044,7 @@ pub const MilterClient = struct {
     /// before any headers.
     pub fn sendData(self: *MilterClient) !MilterResponseData {
         try self.sendPacket(MilterPacket.commandOnly(.data));
+        if (self.negotiated_protocol.no_reply_data) return .{ .response = .@"continue" };
         return try self.readResponse();
     }
 
@@ -1118,10 +1148,21 @@ pub const MilterClient = struct {
     }
 
     /// Read a response packet and parse it into a MilterResponseData.
+    /// Transparently consumes any intermediate SMFIR_PROGRESS keep-alive packets.
     fn readResponse(self: *MilterClient) !MilterResponseData {
-        const pkt = try self.readPacket();
-        defer if (pkt.data.len > 0) self.allocator.free(pkt.data);
-        return try self.parseResponsePacket(pkt);
+        var progress_count: usize = 0;
+        while (true) {
+            const pkt = try self.readPacket();
+            defer if (pkt.data.len > 0) self.allocator.free(pkt.data);
+            var resp = try self.parseResponsePacket(pkt);
+            if (resp.response == .progress) {
+                resp.deinit(self.allocator);
+                progress_count += 1;
+                if (progress_count > 1000) return error.TooManyProgressPackets;
+                continue;
+            }
+            return resp;
+        }
     }
 
     /// Parse a response packet into structured data.
@@ -1423,9 +1464,18 @@ pub const MilterModifications = struct {
                     }
                 },
                 .replace_body => {
-                    if (self.replacement_body) |old| self.allocator.free(old);
-                    if (resp.body) |body| {
-                        self.replacement_body = try self.allocator.dupe(u8, body);
+                    // Sendmail milter protocol streams replacement bodies across
+                    // multiple consecutive SMFIR_REPLBODY chunks; concatenate them.
+                    if (resp.body) |chunk| {
+                        if (self.replacement_body) |old| {
+                            const combined = try self.allocator.alloc(u8, old.len + chunk.len);
+                            @memcpy(combined[0..old.len], old);
+                            @memcpy(combined[old.len..], chunk);
+                            self.allocator.free(old);
+                            self.replacement_body = combined;
+                        } else {
+                            self.replacement_body = try self.allocator.dupe(u8, chunk);
+                        }
                     }
                 },
                 .quarantine => {
@@ -1576,9 +1626,11 @@ pub const MilterManager = struct {
         for (self.milters.items) |*m| {
             if (!m.enabled) continue;
             const client = m.client orelse continue;
+            if (client.negotiated_protocol.no_connect) continue;
 
-            const resp = try client.sendConnect(hostname, family, port, address);
-            const disposition = responseToDisposition(resp.response);
+            var resp = try client.sendConnect(hostname, family, port, address);
+            defer resp.deinit(self.allocator);
+            const disposition = responseDataToDisposition(resp);
             if (disposition != .accept) return disposition;
         }
         return .accept;
@@ -1589,9 +1641,11 @@ pub const MilterManager = struct {
         for (self.milters.items) |*m| {
             if (!m.enabled) continue;
             const client = m.client orelse continue;
+            if (client.negotiated_protocol.no_helo) continue;
 
-            const resp = try client.sendHelo(hostname);
-            const disposition = responseToDisposition(resp.response);
+            var resp = try client.sendHelo(hostname);
+            defer resp.deinit(self.allocator);
+            const disposition = responseDataToDisposition(resp);
             if (disposition != .accept) return disposition;
         }
         return .accept;
@@ -1606,9 +1660,11 @@ pub const MilterManager = struct {
         for (self.milters.items) |*m| {
             if (!m.enabled) continue;
             const client = m.client orelse continue;
+            if (client.negotiated_protocol.no_mail) continue;
 
-            const resp = try client.sendMailFrom(sender, esmtp_args);
-            const disposition = responseToDisposition(resp.response);
+            var resp = try client.sendMailFrom(sender, esmtp_args);
+            defer resp.deinit(self.allocator);
+            const disposition = responseDataToDisposition(resp);
             if (disposition != .accept) return disposition;
         }
         return .accept;
@@ -1623,9 +1679,11 @@ pub const MilterManager = struct {
         for (self.milters.items) |*m| {
             if (!m.enabled) continue;
             const client = m.client orelse continue;
+            if (client.negotiated_protocol.no_rcpt) continue;
 
-            const resp = try client.sendRcptTo(recipient, esmtp_args);
-            const disposition = responseToDisposition(resp.response);
+            var resp = try client.sendRcptTo(recipient, esmtp_args);
+            defer resp.deinit(self.allocator);
+            const disposition = responseDataToDisposition(resp);
             if (disposition != .accept) return disposition;
         }
         return .accept;
@@ -1640,15 +1698,22 @@ pub const MilterManager = struct {
             if (!m.enabled) continue;
             const client = m.client orelse continue;
 
-            for (headers) |hdr| {
-                const resp = try client.sendHeader(hdr[0], hdr[1]);
-                const disposition = responseToDisposition(resp.response);
-                if (disposition != .accept) return disposition;
+            if (!client.negotiated_protocol.no_headers) {
+                for (headers) |hdr| {
+                    var resp = try client.sendHeader(hdr[0], hdr[1]);
+                    defer resp.deinit(self.allocator);
+                    if (resp.response == .skip) break;
+                    const disposition = responseDataToDisposition(resp);
+                    if (disposition != .accept) return disposition;
+                }
             }
 
-            const eoh_resp = try client.sendEndOfHeaders();
-            const eoh_disposition = responseToDisposition(eoh_resp.response);
-            if (eoh_disposition != .accept) return eoh_disposition;
+            if (!client.negotiated_protocol.no_eoh) {
+                var eoh_resp = try client.sendEndOfHeaders();
+                defer eoh_resp.deinit(self.allocator);
+                const eoh_disposition = responseDataToDisposition(eoh_resp);
+                if (eoh_disposition != .accept) return eoh_disposition;
+            }
         }
         return .accept;
     }
@@ -1658,13 +1723,16 @@ pub const MilterManager = struct {
         for (self.milters.items) |*m| {
             if (!m.enabled) continue;
             const client = m.client orelse continue;
+            if (client.negotiated_protocol.no_body) continue;
 
             var offset: usize = 0;
             while (offset < body.len) {
                 const remaining = body.len - offset;
                 const chunk_size = @min(remaining, MILTER_CHUNK_SIZE);
-                const resp = try client.sendBody(body[offset .. offset + chunk_size]);
-                const disposition = responseToDisposition(resp.response);
+                var resp = try client.sendBody(body[offset .. offset + chunk_size]);
+                defer resp.deinit(self.allocator);
+                if (resp.response == .skip) break;
+                const disposition = responseDataToDisposition(resp);
                 if (disposition != .accept) return disposition;
                 offset += chunk_size;
             }
@@ -1696,8 +1764,12 @@ pub const MilterManager = struct {
             // Check final disposition from each milter.
             for (responses) |resp| {
                 if (resp.response.isFinalAction()) {
-                    const disposition = responseToDisposition(resp.response);
+                    const disposition = responseDataToDisposition(resp);
                     if (disposition != .accept) {
+                        if (resp.reply_code) |rc| {
+                            if (mods.reply_code) |old| self.allocator.free(old);
+                            mods.reply_code = try self.allocator.dupe(u8, rc);
+                        }
                         self.mutex.lock();
                         defer self.mutex.unlock();
                         switch (disposition) {
@@ -1773,6 +1845,17 @@ pub const MilterManager = struct {
         return n;
     }
 };
+
+/// Convert a milter response (including SMFIR_REPLYCODE 4xx vs 5xx) to a disposition.
+fn responseDataToDisposition(resp: MilterResponseData) MilterDisposition {
+    if (resp.response == .reply_code) {
+        if (resp.reply_code) |rc| {
+            if (rc.len > 0 and rc[0] == '4') return .temp_fail;
+        }
+        return .reject;
+    }
+    return responseToDisposition(resp.response);
+}
 
 /// Convert a milter response code to a disposition for the message pipeline.
 fn responseToDisposition(resp: MilterResponse) MilterDisposition {
