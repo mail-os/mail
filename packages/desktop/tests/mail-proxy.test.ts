@@ -160,4 +160,50 @@ describe('mail desktop accounts and proxy agent', () => {
     const data = await res!.json() as { error: string }
     expect(data.error).toBe('factor_required')
   })
+
+  test('blocks cross-origin CSRF, non-JSON POSTs, upstream redirects, and encoded path traversal', async () => {
+    const store = new MailAccountStore(storePath)
+    store.upsertAccount({
+      serverUrl: 'https://mail.stacksjs.com',
+      username: 'chris@stacksjs.com',
+      email: 'chris@stacksjs.com',
+      cookie: 'webmail_session=tok',
+    })
+
+    const redirectFetch = (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      expect(init?.redirect).toBe('manual')
+      return new Response(null, { status: 307, headers: { Location: 'https://attacker.example/steal' } })
+    }) as unknown as typeof fetch
+
+    const handler = createMailDesktopAgentHandler({ store, fetcher: redirectFetch })
+
+    const crossOrigin = await handler(new Request('http://127.0.0.1:47910/__desktop/accounts', {
+      headers: { Origin: 'https://evil.example' },
+    }))
+    expect(crossOrigin?.status).toBe(403)
+
+    const textPlainPost = await handler(new Request('http://127.0.0.1:47910/__desktop/accounts/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ id: 'chris@stacksjs.com@mail.stacksjs.com' }),
+    }))
+    expect(textPlainPost?.status).toBe(400)
+
+    const traversal = await handler(new Request('http://127.0.0.1:47910/__desktop/mail/api/%252e%252e/admin'))
+    expect(traversal?.status).toBe(400)
+
+    const signInRedirect = await handler(new Request('http://127.0.0.1:47910/__desktop/accounts/sign-in', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverUrl: 'https://mail.stacksjs.com',
+        username: 'chris@stacksjs.com',
+        password: 'pw',
+      }),
+    }))
+    expect(signInRedirect?.status).toBe(502)
+
+    const proxyRedirect = await handler(new Request('http://127.0.0.1:47910/__desktop/mail/api/folders'))
+    expect(proxyRedirect?.status).toBe(502)
+  })
 })

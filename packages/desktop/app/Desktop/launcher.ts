@@ -15,7 +15,6 @@ export interface DesktopAgentManifest {
 }
 
 const COOKIE_NAME = 'mailos_desktop_session'
-const STARTUP_HANDSHAKE_WINDOW_MS = 15_000
 
 function constantTimeEquals(a: string, b: string): boolean {
   const left = Buffer.from(a)
@@ -84,8 +83,6 @@ export async function runMailDesktopApp(options: {
   const sessionToken = randomBytes(24).toString('hex')
   const launchToken = randomBytes(24).toString('hex')
   let launchTokenConsumed = false
-  let initialSessionIssued = false
-  const startedAt = Date.now()
   let port = manifest.port || 47910
 
   const forbidden = (): Response => new Response(JSON.stringify({
@@ -106,21 +103,21 @@ export async function runMailDesktopApp(options: {
       if (!isLoopbackHost(host, port))
         return forbidden()
 
-      // Craft AppKit native session bootstrap handshake
+      // Craft AppKit native session bootstrap handshake: strictly require either
+      // the single-use launch token passed to the Craft child process or an
+      // already-established HttpOnly session cookie (never an unauthenticated window).
       if (url.pathname === '/native/session') {
         if (req.method !== 'GET')
           return new Response(JSON.stringify({ error: 'Method Not Allowed' }), { status: 405 })
         const offered = req.headers.get('x-stacks-launch-token') ?? url.searchParams.get('launch')
         const hasCookie = hasSessionCookie(req, sessionToken)
         const tokenValid = Boolean(offered && !launchTokenConsumed && constantTimeEquals(offered, launchToken))
-        const startupWindowValid = !initialSessionIssued && (Date.now() - startedAt) <= STARTUP_HANDSHAKE_WINDOW_MS
 
-        if (!hasCookie && !tokenValid && !startupWindowValid)
+        if (!hasCookie && !tokenValid)
           return forbidden()
 
         if (tokenValid)
           launchTokenConsumed = true
-        initialSessionIssued = true
 
         return new Response(JSON.stringify({
           name: manifest.appName,

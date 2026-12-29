@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
+
+const MAX_MESSAGE_BYTES = 52_428_800 // 50 MiB (matches advertised SIZE)
 
 export interface ParsedEmail {
   id: string
@@ -37,150 +40,221 @@ const defaultChaos: ChaosConfig = {
 export function createSmtpServer(opts: {
   port?: number
   hostname?: string
-  onMessage: (msg: ParsedEmail) => void
+  onMessage: (msg: ParsedEmail) => void | Promise<void>
   getChaos?: () => ChaosConfig
 }) {
   const port = opts.port || 1025
-  const hostname = opts.hostname || '0.0.0.0'
+  const hostname = opts.hostname || '127.0.0.1'
   const getChaos = opts.getChaos || (() => defaultChaos)
+
+  interface SmtpSession {
+    state: string
+    from: string
+    to: string[]
+    data: string
+    dataBytes: number
+    lineBuf: string
+    collecting: boolean
+    closed: boolean
+    decoder: StringDecoder
+    writeQueue: Promise<void>
+  }
 
   const server = Bun.listen({
     hostname,
     port,
     socket: {
       open(socket) {
-        socket.data = { state: 'greeting', from: '', to: [] as string[], data: '', collecting: false }
+        socket.data = {
+          state: 'greeting',
+          from: '',
+          to: [],
+          data: '',
+          dataBytes: 0,
+          lineBuf: '',
+          collecting: false,
+          closed: false,
+          decoder: new StringDecoder('utf8'),
+          writeQueue: Promise.resolve(),
+        } as SmtpSession
         socket.write('220 mail-dev ESMTP Dev Mail Server\r\n')
       },
       data(socket, buffer) {
-        const input = Buffer.from(buffer).toString()
-        const session = socket.data as any
+        const session = socket.data as SmtpSession
+        if (session.closed) return
+        const input = session.decoder.write(Buffer.from(buffer))
         const chaos = getChaos()
 
         // Chaos: random disconnect
         if (chaos.enabled && Math.random() * 100 < chaos.disconnect_chance) {
+          session.closed = true
           socket.end()
           return
         }
 
-        // Chaos: slow response
-        const delay = chaos.enabled && Math.random() * 100 < chaos.slow_chance
-          ? 2000 + Math.random() * 3000
-          : 0
-
-        const respond = (response: string) => {
-          if (delay > 0) {
-            setTimeout(() => {
-              try { socket.write(response) } catch {}
-            }, delay)
-          } else {
-            socket.write(response)
-          }
+        const enqueueWrite = (response: string, closeAfter = false) => {
+          const delay = chaos.enabled && Math.random() * 100 < chaos.slow_chance
+            ? 2000 + Math.random() * 3000
+            : 0
+          session.writeQueue = session.writeQueue.then(async () => {
+            if (session.closed) return
+            if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
+            if (session.closed) return
+            try { socket.write(response) } catch {}
+            if (closeAfter) {
+              session.closed = true
+              try { socket.end() } catch {}
+            }
+          })
         }
 
-        // Helper to process collected data and deliver message
-        const tryDeliverData = () => {
-          // Handle both \r\n.\r\n and \n.\n line endings
-          if (session.data.includes('\r\n.\r\n') || session.data.includes('\n.\n')) {
-            // Strip terminator and dot-unstuff per RFC 5321 §4.5.2
-            const raw = session.data.replace(/\r?\n\.\r?\n[\s\S]*$/, '').replace(/^\.\./gm, '.')
+        const findDataEnd = (text: string): { contentEnd: number, nextPos: number } | null => {
+          if (text.startsWith('.\r\n')) return { contentEnd: 0, nextPos: 3 }
+          if (text.startsWith('.\n')) return { contentEnd: 0, nextPos: 2 }
+          const crlf = text.indexOf('\r\n.\r\n')
+          const lf = text.indexOf('\n.\n')
+          if (crlf >= 0 && (lf < 0 || crlf <= lf)) return { contentEnd: crlf, nextPos: crlf + 5 }
+          if (lf >= 0) return { contentEnd: lf, nextPos: lf + 3 }
+          return null
+        }
 
-            // Chaos: reject after DATA
-            if (chaos.enabled && Math.random() * 100 < chaos.reject_chance) {
-              respond(`${chaos.error_code} ${chaos.error_message}\r\n`)
+        const processBuffer = (chunk: string) => {
+          let pending = chunk
+          while (pending.length > 0 && !session.closed) {
+            if (session.collecting) {
+              session.data += pending
+              session.dataBytes += Buffer.byteLength(pending, 'utf8')
+              pending = ''
+
+              if (session.dataBytes > MAX_MESSAGE_BYTES) {
+                session.collecting = false
+                session.data = ''
+                session.dataBytes = 0
+                session.from = ''
+                session.to = []
+                enqueueWrite('552 5.3.4 Message size exceeds fixed maximum message size\r\n')
+                return
+              }
+
+              const term = findDataEnd(session.data)
+              if (!term) return
+
+              // Strip terminator, retain any pipelined commands after terminator,
+              // and dot-unstuff per RFC 5321 §4.5.2.
+              const raw = session.data.slice(0, term.contentEnd).replace(/^\.\./gm, '.')
+              const trailing = session.data.slice(term.nextPos)
+              const from = session.from
+              const to = [...session.to]
               session.collecting = false
               session.data = ''
-              return
-            }
+              session.dataBytes = 0
+              session.from = ''
+              session.to = []
 
-            const parsed = parseEmail(raw, session.from, session.to)
-            opts.onMessage(parsed)
+              if (chaos.enabled && Math.random() * 100 < chaos.reject_chance) {
+                enqueueWrite(`${chaos.error_code} ${chaos.error_message}\r\n`)
+              }
+              else {
+                const parsed = parseEmail(raw, from, to)
+                session.writeQueue = session.writeQueue.then(async () => {
+                  if (session.closed) return
+                  try {
+                    await opts.onMessage(parsed)
+                    if (!session.closed) socket.write('250 2.0.0 Ok: message queued\r\n')
+                  }
+                  catch {
+                    if (!session.closed) socket.write('451 4.3.0 Requested action aborted: local error\r\n')
+                  }
+                })
+              }
 
-            respond('250 2.0.0 Ok: message queued\r\n')
-            session.collecting = false
-            session.data = ''
-            session.from = ''
-            session.to = []
-          }
-        }
-
-        if (session.collecting) {
-          session.data += input
-          tryDeliverData()
-          return
-        }
-
-        const lines = input.split(/\r?\n/)
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i]
-          if (!line) continue // skip empty lines between commands
-          const cmd = line.toUpperCase()
-
-          if (cmd.startsWith('EHLO') || cmd.startsWith('HELO')) {
-            respond(
-              '250-mail-dev Hello\r\n' +
-              '250-SIZE 52428800\r\n' +
-              '250-8BITMIME\r\n' +
-              '250-PIPELINING\r\n' +
-              '250-SMTPUTF8\r\n' +
-              '250 HELP\r\n'
-            )
-          } else if (cmd.startsWith('MAIL FROM:')) {
-            // Chaos: reject at MAIL FROM
-            if (chaos.enabled && Math.random() * 100 < chaos.reject_chance) {
-              respond(`${chaos.error_code} ${chaos.error_message}\r\n`)
+              pending = trailing
               continue
             }
-            session.from = extractAddress(line.slice(10))
-            respond('250 2.1.0 Ok\r\n')
-          } else if (cmd.startsWith('RCPT TO:')) {
-            session.to.push(extractAddress(line.slice(8)))
-            respond('250 2.1.5 Ok\r\n')
-          } else if (cmd === 'DATA') {
-            session.collecting = true
-            // Capture everything after the DATA line from the raw input (preserving blank lines)
-            // Reconstruct the byte offset by joining the lines we've already processed
-            // Find the actual position in the original input accounting for \r\n vs \n
-            let pos = 0
-            let lineCount = 0
-            while (lineCount <= i && pos < input.length) {
-              const nextCr = input.indexOf('\r\n', pos)
-              const nextLf = input.indexOf('\n', pos)
-              if (nextCr >= 0 && nextCr <= nextLf) {
-                pos = nextCr + 2
-              } else if (nextLf >= 0) {
-                pos = nextLf + 1
-              } else {
-                pos = input.length
+
+            session.lineBuf += pending
+            pending = ''
+
+            while (!session.collecting && !session.closed) {
+              const nlIdx = session.lineBuf.indexOf('\n')
+              if (nlIdx < 0) {
+                if (session.lineBuf.length > 8192) {
+                  session.lineBuf = ''
+                  enqueueWrite('500 5.5.2 Line too long\r\n')
+                }
                 break
               }
-              lineCount++
+              const rawLine = session.lineBuf.slice(0, nlIdx)
+              session.lineBuf = session.lineBuf.slice(nlIdx + 1)
+              const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+              if (!line) continue
+              const cmd = line.toUpperCase()
+
+              if (cmd.startsWith('EHLO') || cmd.startsWith('HELO')) {
+                enqueueWrite(
+                  '250-mail-dev Hello\r\n'
+                  + '250-SIZE 52428800\r\n'
+                  + '250-8BITMIME\r\n'
+                  + '250-PIPELINING\r\n'
+                  + '250-SMTPUTF8\r\n'
+                  + '250 HELP\r\n',
+                )
+              }
+              else if (cmd.startsWith('MAIL FROM:')) {
+                if (chaos.enabled && Math.random() * 100 < chaos.reject_chance) {
+                  enqueueWrite(`${chaos.error_code} ${chaos.error_message}\r\n`)
+                  continue
+                }
+                session.from = extractAddress(line.slice(10))
+                enqueueWrite('250 2.1.0 Ok\r\n')
+              }
+              else if (cmd.startsWith('RCPT TO:')) {
+                session.to.push(extractAddress(line.slice(8)))
+                enqueueWrite('250 2.1.5 Ok\r\n')
+              }
+              else if (cmd === 'DATA') {
+                session.collecting = true
+                session.data = ''
+                session.dataBytes = 0
+                enqueueWrite('354 End data with <CR><LF>.<CR><LF>\r\n')
+                pending = session.lineBuf
+                session.lineBuf = ''
+                break
+              }
+              else if (cmd === 'RSET') {
+                session.from = ''
+                session.to = []
+                session.data = ''
+                session.dataBytes = 0
+                session.collecting = false
+                enqueueWrite('250 2.0.0 Ok\r\n')
+              }
+              else if (cmd === 'QUIT') {
+                enqueueWrite('221 2.0.0 Bye\r\n', true)
+                return
+              }
+              else if (cmd === 'NOOP') {
+                enqueueWrite('250 2.0.0 Ok\r\n')
+              }
+              else if (cmd === 'VRFY') {
+                enqueueWrite('252 2.1.5 Cannot VRFY user\r\n')
+              }
+              else {
+                enqueueWrite('500 5.5.1 Unrecognized command\r\n')
+              }
             }
-            session.data = input.slice(pos)
-            respond('354 End data with <CR><LF>.<CR><LF>\r\n')
-            tryDeliverData()
-            return // Stop processing - rest is data, not commands
-          } else if (cmd === 'RSET') {
-            session.from = ''
-            session.to = []
-            session.data = ''
-            session.collecting = false
-            respond('250 2.0.0 Ok\r\n')
-          } else if (cmd === 'QUIT') {
-            respond('221 2.0.0 Bye\r\n')
-            socket.end()
-            return
-          } else if (cmd === 'NOOP') {
-            respond('250 2.0.0 Ok\r\n')
-          } else if (cmd === 'VRFY') {
-            respond('252 2.1.5 Cannot VRFY user\r\n')
-          } else {
-            respond('500 5.5.1 Unrecognized command\r\n')
           }
         }
+
+        processBuffer(input)
       },
-      close() {},
+      close(socket) {
+        const session = socket.data as SmtpSession | undefined
+        if (session) session.closed = true
+      },
       error(socket, error) {
+        const session = socket.data as SmtpSession | undefined
+        if (session) session.closed = true
         console.error('[SMTP] Socket error:', error.message)
       },
     },
@@ -242,30 +316,31 @@ function parseEmail(raw: string, envelopeFrom: string, envelopeTo: string[]): Pa
       const parts = parseMimeParts(bodySection, boundaryMatch[1])
       for (const part of parts) {
         const partCt = (part.headers['content-type'] || 'text/plain').toLowerCase()
+        const mimeType = partCt.split(';')[0].trim()
         const disposition = (part.headers['content-disposition'] || '').toLowerCase()
 
-        if (disposition.includes('attachment') || (partCt !== 'text/plain' && partCt !== 'text/html' && !partCt.startsWith('multipart/'))) {
+        if (disposition.includes('attachment') || (mimeType !== 'text/plain' && mimeType !== 'text/html' && !mimeType.startsWith('multipart/'))) {
           const nameMatch = disposition.match(/filename="?([^";\n]+)"?/) || partCt.match(/name="?([^";\n]+)"?/)
           attachments.push({
             name: nameMatch?.[1] || 'attachment',
-            type: partCt.split(';')[0],
-            size: part.body.length,
+            type: mimeType,
+            size: Buffer.byteLength(part.body, 'utf8'),
             content: part.body,
           })
-        } else if (partCt.includes('text/html')) {
+        } else if (mimeType === 'text/html') {
           html_body = decodeBody(part.body, part.headers['content-transfer-encoding'])
-        } else if (partCt.includes('text/plain')) {
+        } else if (mimeType === 'text/plain') {
           text_body = decodeBody(part.body, part.headers['content-transfer-encoding'])
-        } else if (partCt.includes('multipart/')) {
+        } else if (mimeType.startsWith('multipart/')) {
           // Nested multipart
           const nestedBoundary = partCt.match(/boundary="?([^";\s]+)"?/)
           if (nestedBoundary) {
             const nestedParts = parseMimeParts(part.body, nestedBoundary[1])
             for (const np of nestedParts) {
-              const npCt = (np.headers['content-type'] || 'text/plain').toLowerCase()
-              if (npCt.includes('text/html')) {
+              const npMime = (np.headers['content-type'] || 'text/plain').toLowerCase().split(';')[0].trim()
+              if (npMime === 'text/html') {
                 html_body = decodeBody(np.body, np.headers['content-transfer-encoding'])
-              } else if (npCt.includes('text/plain')) {
+              } else if (npMime === 'text/plain') {
                 text_body = decodeBody(np.body, np.headers['content-transfer-encoding'])
               }
             }
@@ -290,7 +365,7 @@ function parseEmail(raw: string, envelopeFrom: string, envelopeTo: string[]): Pa
     text_body,
     html_body,
     raw,
-    size: raw.length,
+    size: Buffer.byteLength(raw, 'utf8'),
     attachments,
     headers,
   }
@@ -335,6 +410,21 @@ function parseMimeParts(body: string, boundary: string): { headers: Record<strin
   return parts
 }
 
+function decodeQuotedPrintableBytes(input: string): string {
+  const bytes: number[] = []
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] === '=' && i + 2 < input.length && /^[0-9A-Fa-f]{2}$/.test(input.slice(i + 1, i + 3))) {
+      bytes.push(Number.parseInt(input.slice(i + 1, i + 3), 16))
+      i += 2
+    }
+    else {
+      const encoded = Buffer.from(input[i], 'utf8')
+      for (const b of encoded) bytes.push(b)
+    }
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
 function decodeBody(body: string, encoding?: string): string {
   if (!encoding) return body
   const enc = encoding.toLowerCase().trim()
@@ -348,9 +438,7 @@ function decodeBody(body: string, encoding?: string): string {
   }
 
   if (enc === 'quoted-printable') {
-    return body
-      .replace(/=\r?\n/g, '')
-      .replace(/=([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    return decodeQuotedPrintableBytes(body.replace(/=\r?\n/g, ''))
   }
 
   return body
@@ -364,8 +452,7 @@ function decodeHeader(value: string): string {
       try { return Buffer.from(text, 'base64').toString('utf-8') } catch { return text }
     }
     if (encoding.toUpperCase() === 'Q') {
-      return text.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_: string, hex: string) =>
-        String.fromCharCode(parseInt(hex, 16)))
+      return decodeQuotedPrintableBytes(text.replace(/_/g, ' '))
     }
     return text
   })

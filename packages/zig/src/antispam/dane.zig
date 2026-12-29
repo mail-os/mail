@@ -208,7 +208,7 @@ pub const TLSARecord = struct {
         const trimmed = std.mem.trim(u8, record_text, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidTLSARecord;
 
-        var parts = std.mem.splitScalar(u8, trimmed, ' ');
+        var parts = std.mem.tokenizeAny(u8, trimmed, " \t\r\n");
 
         // Parse usage field
         const usage_str = parts.next() orelse return error.InvalidTLSARecord;
@@ -226,17 +226,15 @@ pub const TLSARecord = struct {
         const matching_type = TLSAMatchingType.fromInt(matching_int) orelse return error.InvalidTLSARecord;
 
         // Remaining content is the certificate association data (hex encoded)
-        // Collect all remaining parts (data may contain spaces)
+        // Collect all remaining parts (data may contain whitespace)
         var data_buf: std.ArrayList(u8) = .empty;
         defer data_buf.deinit(allocator);
 
         while (parts.next()) |part| {
-            const part_trimmed = std.mem.trim(u8, part, " \t");
-            if (part_trimmed.len == 0) continue;
-            try data_buf.appendSlice(allocator, part_trimmed);
+            try data_buf.appendSlice(allocator, part);
         }
 
-        if (data_buf.items.len == 0) return error.InvalidTLSARecord;
+        if (data_buf.items.len == 0 or (data_buf.items.len % 2) != 0) return error.InvalidTLSARecord;
 
         // Validate hex data
         for (data_buf.items) |c| {
@@ -305,12 +303,12 @@ pub const DANEResult = enum {
     }
 
     /// Whether the result indicates that mail delivery should proceed.
-    /// For DANE, even a failure might not block delivery depending on policy.
+    /// Per RFC 7672 §2.2.1, temporary DNS/DNSSEC errors MUST defer delivery
+    /// rather than failing open to unauthenticated TLS.
     pub fn shouldProceed(self: DANEResult) bool {
         return switch (self) {
             .pass, .no_tlsa => true,
-            .fail, .permerror => false,
-            .temperror => true, // Fail-open for temporary errors per RFC 7672
+            .fail, .permerror, .temperror => false,
         };
     }
 
@@ -460,10 +458,18 @@ pub const DANEPolicyCache = struct {
         return records;
     }
 
-    /// Store a policy in the cache. If the cache is full, evict the oldest entry.
+    /// Store a policy in the cache. If updating an existing domain, replace in
+    /// place without evicting unrelated entries. If the cache is full for a new
+    /// domain, evict expired entries first, then the oldest entry.
     pub fn put(self: *DANEPolicyCache, policy: DANEPolicy) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+
+        if (self.policies.getPtr(policy.domain)) |existing| {
+            existing.deinit();
+            existing.* = policy;
+            return;
+        }
 
         // Evict expired entries if we are at capacity
         if (self.policies.count() >= self.max_entries) {
@@ -477,13 +483,6 @@ pub const DANEPolicyCache = struct {
 
         const key = try self.allocator.dupe(u8, policy.domain);
         errdefer self.allocator.free(key);
-
-        // If a policy already exists for this domain, clean it up
-        if (self.policies.fetchRemove(key)) |removed| {
-            self.allocator.free(removed.key);
-            var old_policy = removed.value;
-            old_policy.deinit();
-        }
 
         try self.policies.put(key, policy);
     }
@@ -590,14 +589,17 @@ pub const DANEValidator = struct {
     /// This implementation provides a stubbed DNS layer consistent with
     /// the existing DKIM/SPF pattern in this codebase.
     pub fn lookupTLSA(self: *DANEValidator, domain: []const u8, port: u16) !?[]TLSARecord {
-        // Check cache first (clones while holding cache mutex)
+        // Construct the TLSA query name: _port._tcp.domain (port-qualified cache key)
+        const query_name = try TLSARecord.dnsName(self.allocator, domain, port);
+        defer self.allocator.free(query_name);
+
+        // Check port-qualified cache entry first, falling back to bare domain key
+        if (try self.cache.cloneRecords(self.allocator, query_name)) |records| {
+            return records;
+        }
         if (try self.cache.cloneRecords(self.allocator, domain)) |records| {
             return records;
         }
-
-        // Construct the TLSA query name: _port._tcp.domain
-        const query_name = try TLSARecord.dnsName(self.allocator, domain, port);
-        defer self.allocator.free(query_name);
 
         // In production, this would perform an actual DNSSEC-validated
         // DNS query for TLSA records at the constructed name.
@@ -659,46 +661,117 @@ pub const DANEValidator = struct {
         return .fail;
     }
 
+    /// Validate a certificate against DNSSEC-validated TLSA records (RFC 7672 §2.2).
+    /// Unvalidated records are ignored; if no DNSSEC-validated records exist,
+    /// returns `.no_tlsa` (opportunistic TLS).
+    pub fn validateCertificateDnssec(
+        self: *DANEValidator,
+        cert_data: []const u8,
+        tlsa_records: []const TLSARecord,
+    ) DANEResult {
+        if (tlsa_records.len == 0) return .no_tlsa;
+        if (cert_data.len == 0) return .permerror;
+
+        var had_validated = false;
+        for (tlsa_records) |record| {
+            if (!record.dnssec_validated) continue;
+            had_validated = true;
+            const selected_data = self.selectCertificateData(cert_data, record.selector);
+            if (self.matchData(selected_data, record.matching_type, record.certificate_data)) {
+                return .pass;
+            }
+        }
+        if (!had_validated) return .no_tlsa;
+        return .fail;
+    }
+
+    const DerElement = struct {
+        tag: u8,
+        full: []const u8,
+        content: []const u8,
+        next: usize,
+    };
+
+    fn parseDerElement(data: []const u8, pos: usize) ?DerElement {
+        if (pos + 2 > data.len) return null;
+        const tag = data[pos];
+        const len_byte = data[pos + 1];
+        var header_len: usize = 2;
+        var content_len: usize = 0;
+        if (len_byte < 0x80) {
+            content_len = len_byte;
+        } else {
+            const num_octets: usize = len_byte & 0x7f;
+            if (num_octets == 0 or num_octets > 4) return null;
+            if (pos + 2 + num_octets > data.len) return null;
+            for (0..num_octets) |i| {
+                content_len = (content_len << 8) | data[pos + 2 + i];
+            }
+            header_len = 2 + num_octets;
+        }
+        const total = std.math.add(usize, header_len, content_len) catch return null;
+        const end = std.math.add(usize, pos, total) catch return null;
+        if (end > data.len) return null;
+        return .{
+            .tag = tag,
+            .full = data[pos..end],
+            .content = data[pos + header_len .. end],
+            .next = end,
+        };
+    }
+
+    /// Extract the DER-encoded SubjectPublicKeyInfo SEQUENCE from an X.509 DER
+    /// certificate (RFC 5280 §4.1). Returns null if `cert_data` is not a valid
+    /// DER X.509 Certificate structure.
+    pub fn extractSpkiDer(cert_data: []const u8) ?[]const u8 {
+        const outer = parseDerElement(cert_data, 0) orelse return null;
+        if (outer.tag != 0x30) return null;
+        const tbs = parseDerElement(outer.content, 0) orelse return null;
+        if (tbs.tag != 0x30) return null;
+
+        var pos: usize = 0;
+        // 1. Optional [0] EXPLICIT version
+        const first = parseDerElement(tbs.content, pos) orelse return null;
+        if (first.tag == 0xA0) {
+            pos = first.next;
+        }
+        // 2. serialNumber (INTEGER)
+        const serial = parseDerElement(tbs.content, pos) orelse return null;
+        if (serial.tag != 0x02) return null;
+        pos = serial.next;
+        // 3. signature (AlgorithmIdentifier SEQUENCE)
+        const sig_alg = parseDerElement(tbs.content, pos) orelse return null;
+        if (sig_alg.tag != 0x30) return null;
+        pos = sig_alg.next;
+        // 4. issuer (Name SEQUENCE)
+        const issuer = parseDerElement(tbs.content, pos) orelse return null;
+        if (issuer.tag != 0x30) return null;
+        pos = issuer.next;
+        // 5. validity (Validity SEQUENCE)
+        const validity = parseDerElement(tbs.content, pos) orelse return null;
+        if (validity.tag != 0x30) return null;
+        pos = validity.next;
+        // 6. subject (Name SEQUENCE)
+        const subject = parseDerElement(tbs.content, pos) orelse return null;
+        if (subject.tag != 0x30) return null;
+        pos = subject.next;
+        // 7. subjectPublicKeyInfo (SEQUENCE)
+        const spki = parseDerElement(tbs.content, pos) orelse return null;
+        if (spki.tag != 0x30) return null;
+        return spki.full;
+    }
+
     /// Select the relevant portion of the certificate based on the TLSA selector.
     ///
     /// For FULL_CERT (0): return the entire DER-encoded certificate.
-    /// For SUBJECT_PUBLIC_KEY_INFO (1): extract and return the SubjectPublicKeyInfo
-    /// structure from the certificate.
-    ///
-    /// In a full implementation, SUBJECT_PUBLIC_KEY_INFO extraction would require
-    /// ASN.1/DER parsing of the X.509 certificate to locate the
-    /// SubjectPublicKeyInfo field within the TBSCertificate structure.
+    /// For SUBJECT_PUBLIC_KEY_INFO (1): extract the ASN.1 DER SubjectPublicKeyInfo
+    /// SEQUENCE from an X.509 certificate, falling back to `cert_data` when given
+    /// non-DER synthetic input.
     fn selectCertificateData(self: *DANEValidator, cert_data: []const u8, selector: TLSASelector) []const u8 {
         _ = self;
         return switch (selector) {
             .FULL_CERT => cert_data,
-            .SUBJECT_PUBLIC_KEY_INFO => {
-                // In production, this would parse the X.509 DER structure to
-                // extract the SubjectPublicKeyInfo. The SPKI is located at a
-                // specific offset within TBSCertificate:
-                //
-                //   Certificate ::= SEQUENCE {
-                //       tbsCertificate       TBSCertificate,
-                //       signatureAlgorithm   AlgorithmIdentifier,
-                //       signatureValue       BIT STRING
-                //   }
-                //
-                //   TBSCertificate ::= SEQUENCE {
-                //       version         [0]  EXPLICIT INTEGER DEFAULT v1,
-                //       serialNumber         CertificateSerialNumber,
-                //       signature            AlgorithmIdentifier,
-                //       issuer               Name,
-                //       validity             Validity,
-                //       subject              Name,
-                //       subjectPubKeyInfo    SubjectPublicKeyInfo,  <-- this
-                //       ...
-                //   }
-                //
-                // For now, return the full certificate data as a placeholder.
-                // A real implementation would use proper ASN.1 parsing or
-                // delegate to OpenSSL/BoringSSL via C interop.
-                return cert_data;
-            },
+            .SUBJECT_PUBLIC_KEY_INFO => extractSpkiDer(cert_data) orelse cert_data,
         };
     }
 
@@ -798,7 +871,7 @@ pub const DANEValidator = struct {
         }
 
         // Validate the certificate against the TLSA records
-        return self.validateCertificate(cert_data, records);
+        return self.validateCertificateDnssec(cert_data, records);
     }
 
     /// Generate a TLSA record for publishing in DNS.
@@ -1019,7 +1092,7 @@ test "DANEResult enum properties" {
     // shouldProceed
     try testing.expect(DANEResult.pass.shouldProceed());
     try testing.expect(!DANEResult.fail.shouldProceed());
-    try testing.expect(DANEResult.temperror.shouldProceed()); // fail-open
+    try testing.expect(!DANEResult.temperror.shouldProceed()); // defer per RFC 7672 §2.2.1
     try testing.expect(!DANEResult.permerror.shouldProceed());
     try testing.expect(DANEResult.no_tlsa.shouldProceed());
 
@@ -1583,4 +1656,46 @@ test "DANEValidator case-insensitive hex matching" {
     const records = [_]TLSARecord{record};
     const result = validator.validateCertificate(cert_data, &records);
     try testing.expectEqual(DANEResult.pass, result);
+}
+
+test "DANEValidator extracts real X.509 DER SPKI and enforces DNSSEC in validateCertificateDnssec" {
+    const testing = std.testing;
+
+    const spki = [_]u8{ 0x30, 0x04, 0x01, 0x02, 0x03, 0x04 };
+    const cert = [_]u8{
+        0x30, 0x1D, // Certificate SEQUENCE (29 bytes)
+        0x30, 0x16, // TBSCertificate SEQUENCE (22 bytes)
+        0xA0, 0x03, 0x02, 0x01, 0x02, // version v3 (5)
+        0x02, 0x01, 0x01, // serial (3)
+        0x30, 0x00, // sigAlg (2)
+        0x30, 0x00, // issuer (2)
+        0x30, 0x00, // validity (2)
+        0x30, 0x00, // subject (2)
+        0x30, 0x04, 0x01, 0x02, 0x03, 0x04, // SPKI (6)
+        0x30, 0x00, // outer sigAlg (2)
+        0x03, 0x01, 0x00, // outer sig (3)
+    };
+
+    const extracted = DANEValidator.extractSpkiDer(&cert);
+    try testing.expect(extracted != null);
+    try testing.expectEqualSlices(u8, &spki, extracted.?);
+
+    var validator = DANEValidator.init(testing.allocator);
+    defer validator.deinit();
+
+    var spki_record = try validator.generateTLSARecord(&cert, .DOMAIN_ISSUED_CERT, .SUBJECT_PUBLIC_KEY_INFO, .SHA256);
+    defer spki_record.deinit();
+
+    // Without dnssec_validated, validateCertificateDnssec falls back to .no_tlsa
+    try testing.expectEqual(DANEResult.no_tlsa, validator.validateCertificateDnssec(&cert, &[_]TLSARecord{spki_record}));
+
+    // With dnssec_validated = true, it passes against extracted SPKI
+    spki_record.dnssec_validated = true;
+    try testing.expectEqual(DANEResult.pass, validator.validateCertificateDnssec(&cert, &[_]TLSARecord{spki_record}));
+
+    // Reject odd-length hex and parse tabs/multiple spaces
+    try testing.expectError(error.InvalidTLSARecord, TLSARecord.parse(testing.allocator, "3 0 0 abc"));
+    var tab_rec = try TLSARecord.parse(testing.allocator, "3\t1\t0  aabb");
+    defer tab_rec.deinit();
+    try testing.expectEqualStrings("aabb", tab_rec.certificate_data);
 }

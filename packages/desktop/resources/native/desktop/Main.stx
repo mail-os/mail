@@ -404,19 +404,27 @@ async function loadAccountSnapshot(): Promise<void> {
   }
 }
 
+let refreshSeq = 0
+let detailSeq = 0
+
 async function refreshAll(): Promise<void> {
-  if (!activeAccount())
+  const accountId = activeAccount()?.id
+  if (!accountId)
     return
+  const seq = ++refreshSeq
+  const folder = activeFolder()
   loading.set(true)
   errorText.set('')
   try {
     const [folderList, msgPage, revStatus, outboxRes, calEvents] = await Promise.all([
       fetchFolders(),
-      fetchMessages({ folder: activeFolder(), q: searchQuery(), perPage: 60 }),
+      fetchMessages({ folder, q: searchQuery(), perPage: 60 }),
       fetchSenderReviewStatus().catch(() => null),
       fetchOutbox('upcoming').catch(() => null),
       fetchUpcomingCalendarEvents().catch(() => []),
     ])
+    if (seq !== refreshSeq || activeAccount()?.id !== accountId || activeFolder() !== folder)
+      return
     folders.set(Array.isArray(folderList) ? folderList : [])
     messages.set(Array.isArray(msgPage.items) ? msgPage.items : [])
     inboxTotal.set(msgPage.total || msgPage.items?.length || 0)
@@ -435,13 +443,16 @@ async function refreshAll(): Promise<void> {
     fetchedAt.set(syncTimeLabel())
   }
   catch (err) {
+    if (seq !== refreshSeq)
+      return
     if (err instanceof MailClientError && err.status === 401)
       errorText.set('Session expired. Open Settings to sign in again.')
     else
       errorText.set(err instanceof Error ? err.message : 'Failed to sync mailbox.')
   }
   finally {
-    loading.set(false)
+    if (seq === refreshSeq)
+      loading.set(false)
   }
 }
 
@@ -449,12 +460,15 @@ async function openFolder(folderName: string): Promise<void> {
   switcherOpen.set(false)
   activeFolder.set(folderName)
   activeSection.set('inbox')
+  detailSeq++
   selectedMessage.set(null)
   selectedDetail.set(null)
+  detailLoading.set(false)
   await refreshAll()
 }
 
 async function openMessage(msg: MailMessageSummary, switchToInbox = true): Promise<void> {
+  const seq = ++detailSeq
   if (switchToInbox)
     activeSection.set('inbox')
   composeOpen.set(false)
@@ -464,21 +478,30 @@ async function openMessage(msg: MailMessageSummary, switchToInbox = true): Promi
   detailLoading.set(true)
   try {
     const detail = await fetchMessageDetail(msg)
+    if (seq !== detailSeq)
+      return
     selectedDetail.set(detail)
     if (!msg.flags?.seen && desktopSettings().markReadOnOpen) {
       void performBulkAction('read', [msg]).then(() => {
+        if (seq !== detailSeq)
+          return
         messages.set(messages().map(item => item.uid === msg.uid && item.folder === msg.folder
           ? { ...item, flags: { ...item.flags, seen: true } }
           : item))
-        void fetchFolders().then(list => folders.set(list)).catch(() => {})
+        void fetchFolders().then((list) => {
+          if (seq === detailSeq)
+            folders.set(list)
+        }).catch(() => {})
       }).catch(() => {})
     }
   }
   catch (err) {
-    setFeedback(err instanceof Error ? err.message : 'Could not load message.')
+    if (seq === detailSeq)
+      setFeedback(err instanceof Error ? err.message : 'Could not load message.')
   }
   finally {
-    detailLoading.set(false)
+    if (seq === detailSeq)
+      detailLoading.set(false)
   }
 }
 
@@ -1016,8 +1039,10 @@ async function switchAccount(id: string): Promise<void> {
     const snap = await selectMailAccount(id)
     accounts.set(snap.accounts)
     activeAccountId.set(snap.activeAccountId)
+    detailSeq++
     selectedMessage.set(null)
     selectedDetail.set(null)
+    detailLoading.set(false)
     composeOpen.set(false)
     activeFolder.set('INBOX')
     notifyOtherWindows({ type: 'mailos:accounts-changed' })

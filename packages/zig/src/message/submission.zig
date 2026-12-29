@@ -166,22 +166,19 @@ pub fn appendMailboxes(a: std.mem.Allocator, list: []const u8, out: *std.ArrayLi
 /// Bcc lives only in the stored copy. Remove the field and any folded lines
 /// from a draft before submitting its MIME to recipients.
 pub fn withoutBcc(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    const crlf = std.mem.indexOf(u8, raw, "\r\n\r\n");
-    const lf = std.mem.indexOf(u8, raw, "\n\n");
-    const body_start = if (crlf) |c|
-        (if (lf) |l| (if (l < c) l + 2 else c + 4) else c + 4)
-    else if (lf) |l|
-        l + 2
-    else
-        raw.len;
-    const headers = raw[0..body_start];
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(a);
     var dropping = false;
     var pos: usize = 0;
-    while (pos < headers.len) {
-        const end = if (std.mem.indexOfScalarPos(u8, headers, pos, '\n')) |newline| newline + 1 else headers.len;
-        const line = headers[pos..end];
+    while (pos < raw.len) {
+        const end = if (std.mem.indexOfScalarPos(u8, raw, pos, '\n')) |newline| newline + 1 else raw.len;
+        const line = raw[pos..end];
+        if (std.mem.trimEnd(u8, line, "\r\n").len == 0) {
+            // Reached header/body boundary (handles CRLF/LF and mixed EOLs);
+            // copy the blank line and entire body untouched.
+            try buf.appendSlice(a, raw[pos..]);
+            return buf.toOwnedSlice(a);
+        }
         const continuation = line[0] == ' ' or line[0] == '\t';
         if (!continuation) {
             // Strip both "Bcc:" and RFC 5322 obs-field "Bcc :" with whitespace before ':'
@@ -193,7 +190,6 @@ pub fn withoutBcc(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
         if (!dropping) try buf.appendSlice(a, line);
         pos = end;
     }
-    try buf.appendSlice(a, raw[body_start..]);
     return buf.toOwnedSlice(a);
 }
 
@@ -214,4 +210,9 @@ test "withoutBcc preserves body when LF headers precede CRLF blank line in body"
     const stripped = try withoutBcc(a, raw);
     defer a.free(stripped);
     try std.testing.expectEqualStrings("From: u@example.com\n\nBcc: not-a-header\r\n\r\nrest", stripped);
+
+    const mixed = "From: u@example.com\r\nBcc: secret@example.com\r\n\nBcc: keep-in-body\r\n";
+    const stripped_mixed = try withoutBcc(a, mixed);
+    defer a.free(stripped_mixed);
+    try std.testing.expectEqualStrings("From: u@example.com\r\n\nBcc: keep-in-body\r\n", stripped_mixed);
 }

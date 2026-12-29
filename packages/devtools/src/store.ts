@@ -174,8 +174,12 @@ export class MessageStore {
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
     const total = (this.db.prepare(`SELECT COUNT(*) as c FROM messages ${where}`).get(...params) as any).c
 
-    const limit = opts.limit || 50
-    const offset = opts.offset || 0
+    const limit = typeof opts.limit === 'number' && Number.isFinite(opts.limit)
+      ? Math.min(10000, Math.max(1, Math.floor(opts.limit)))
+      : 50
+    const offset = typeof opts.offset === 'number' && Number.isFinite(opts.offset)
+      ? Math.max(0, Math.floor(opts.offset))
+      : 0
     const messages = this.db.prepare(
       `SELECT * FROM messages ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`
     ).all(...params, limit, offset) as Message[]

@@ -458,9 +458,11 @@ pub const FilterRule = struct {
         pattern: []const u8,
         case_sensitive: bool,
     ) !void {
+        const pattern_copy = try self.allocator.dupe(u8, pattern);
+        errdefer self.allocator.free(pattern_copy);
         const condition = FilterCondition{
             .condition_type = condition_type,
-            .pattern = try self.allocator.dupe(u8, pattern),
+            .pattern = pattern_copy,
             .case_sensitive = case_sensitive,
             .allocator = self.allocator,
         };
@@ -468,10 +470,11 @@ pub const FilterRule = struct {
     }
 
     pub fn setActionParameter(self: *FilterRule, param: []const u8) !void {
+        const new_param = try self.allocator.dupe(u8, param);
         if (self.action_parameter) |old| {
             self.allocator.free(old);
         }
-        self.action_parameter = try self.allocator.dupe(u8, param);
+        self.action_parameter = new_param;
     }
 
     /// Check if this rule matches a message (all conditions must match)
@@ -561,7 +564,52 @@ pub const FilterEngine = struct {
         return null;
     }
 
-    /// Get all rules
+    /// Thread-safe variant of `processMessage` that clones matched strings
+    /// while holding `self.mutex` so concurrent `removeRule` cannot UAF them.
+    pub fn processMessageOwned(self: *FilterEngine, allocator: std.mem.Allocator, message: *const Message) !?FilterResult {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        for (self.rules.items) |rule| {
+            if (rule.matches(message)) {
+                const rule_name = try allocator.dupe(u8, rule.name);
+                errdefer allocator.free(rule_name);
+                const param = if (rule.action_parameter) |p| try allocator.dupe(u8, p) else null;
+                return FilterResult{
+                    .action = rule.action,
+                    .action_parameter = param,
+                    .rule_name = rule_name,
+                };
+            }
+        }
+
+        return null;
+    }
+
+    /// Thread-safe snapshot of rule summaries (owned by caller) while holding `self.mutex`.
+    pub fn snapshotRules(self: *FilterEngine, allocator: std.mem.Allocator) ![]RuleSummary {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var out = try allocator.alloc(RuleSummary, self.rules.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |*item| item.deinit(allocator);
+            allocator.free(out);
+        }
+        for (self.rules.items, 0..) |rule, i| {
+            out[i] = .{
+                .name = try allocator.dupe(u8, rule.name),
+                .enabled = rule.enabled,
+                .action = rule.action,
+                .priority = rule.priority,
+            };
+            built = i + 1;
+        }
+        return out;
+    }
+
+    /// Get all rules (borrowed slice — prefer `snapshotRules` when rules may be mutated concurrently)
     pub fn getRules(self: *FilterEngine) []*FilterRule {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -587,10 +635,26 @@ pub const FilterEngine = struct {
     }
 };
 
+pub const RuleSummary = struct {
+    name: []const u8,
+    enabled: bool,
+    action: FilterAction,
+    priority: u32,
+
+    pub fn deinit(self: *RuleSummary, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+    }
+};
+
 pub const FilterResult = struct {
     action: FilterAction,
     action_parameter: ?[]const u8,
     rule_name: []const u8,
+
+    pub fn deinit(self: *FilterResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.rule_name);
+        if (self.action_parameter) |p| allocator.free(p);
+    }
 };
 
 test "filter condition matching" {

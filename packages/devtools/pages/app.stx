@@ -1242,13 +1242,17 @@
 
     function renderTags() {
       const section = document.getElementById('tagsSection')
+      const safeColor = color => /^#[0-9a-fA-F]{3,8}$/.test(String(color || '')) ? color : '#6366f1'
       const tagItems = (Array.isArray(tags) ? tags : []).map(t => `
-        <div class="sidebar-item" onclick="setFilter('tag:${esc(t.name)}')" data-filter="tag:${esc(t.name)}">
-          <span class="tag-dot" style="background:${esc(t.color)}"></span>
+        <div class="sidebar-item" data-filter="tag:${esc(t.name)}">
+          <span class="tag-dot" style="background:${safeColor(t.color)}"></span>
           <span>${esc(t.name)}</span>
         </div>
       `).join('')
       section.innerHTML = `<div class="sidebar-title">Tags</div>${tagItems}`
+      section.querySelectorAll('.sidebar-item').forEach(el => {
+        el.addEventListener('click', () => setFilter(el.dataset.filter))
+      })
     }
 
     // ── Actions ────────────────────────────────────────────────

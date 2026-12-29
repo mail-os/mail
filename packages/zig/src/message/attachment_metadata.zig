@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub fn validFilename(name: []const u8) bool {
     if (name.len == 0 or name.len > 255 or !std.unicode.utf8ValidateSlice(name)) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
     for (name) |byte| if (byte < 0x20 or byte == 0x7f or byte == '/' or byte == '\\') return false;
     return true;
 }

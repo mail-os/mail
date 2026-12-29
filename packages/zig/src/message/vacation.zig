@@ -183,6 +183,32 @@ fn parseRecipientHeader(a: std.mem.Allocator, raw: []const u8, out: *std.ArrayLi
             }
         }
         if (colon_idx != null and semi_idx != null and colon_idx.? < semi_idx.?) {
+            // Preserve any standalone recipients preceding the group name, e.g.
+            // "alice@example.com, Team: bob@example.com;".
+            var last_comma: ?usize = null;
+            var pq = false;
+            var pesc = false;
+            var j = pos;
+            while (j < colon_idx.?) : (j += 1) {
+                const c = text[j];
+                if (pesc) {
+                    pesc = false;
+                    continue;
+                }
+                if (pq and c == '\\') {
+                    pesc = true;
+                    continue;
+                }
+                if (c == '"') {
+                    pq = !pq;
+                    continue;
+                }
+                if (!pq and c == ',') last_comma = j;
+            }
+            if (last_comma) |comma| {
+                const before_group = std.mem.trim(u8, text[pos..comma], " \t");
+                if (before_group.len > 0) try addresses.appendMailboxes(a, before_group, out);
+            }
             const members = std.mem.trim(u8, text[colon_idx.? + 1 .. semi_idx.?], " \t");
             if (members.len > 0) try addresses.appendMailboxes(a, members, out);
             pos = semi_idx.? + 1;
