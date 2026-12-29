@@ -417,10 +417,9 @@ export class MimeParser implements MimeNodeHost {
               if (method)
                 attachment.method = method.toString().toUpperCase().trim()
 
-              // Enforce into unicode and return an ArrayBuffer consistent with all other attachments
+              // Enforce into unicode and return a Uint8Array like postal-mime
               const decodedText = node.getTextContent().replace(/\r?\n/g, '\n').replace(/\n*$/, '\n')
-              const encoded = textEncoder.encode(decodedText)
-              attachment.content = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)
+              attachment.content = textEncoder.encode(decodedText)
               break
             }
           }
