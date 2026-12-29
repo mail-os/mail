@@ -124,8 +124,9 @@ pub const HttpMethod = enum {
     copy,
 
     pub fn fromString(method: []const u8) ?HttpMethod {
-        const upper = std.ascii.allocUpperString(std.heap.page_allocator, method) catch return null;
-        defer std.heap.page_allocator.free(upper);
+        var upper_buf: [16]u8 = undefined;
+        if (method.len == 0 or method.len > upper_buf.len) return null;
+        const upper = std.ascii.upperString(upper_buf[0..method.len], method);
 
         const methods = std.StaticStringMap(HttpMethod).initComptime(.{
             .{ "GET", .get },
@@ -365,16 +366,20 @@ pub fn parsePath(path: []const u8) ParsedPath {
         return .{ .path_type = .unknown };
     }
 
+    // Strip any query string before matching path segments so URLs like
+    // `/calendars/alice/default/?expand=1` still resolve to the collection.
+    const path_only = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
+
     // Handle well-known paths
-    if (std.mem.startsWith(u8, path, "/.well-known/caldav")) {
+    if (std.mem.startsWith(u8, path_only, "/.well-known/caldav")) {
         return .{ .path_type = .well_known_caldav };
     }
-    if (std.mem.startsWith(u8, path, "/.well-known/carddav")) {
+    if (std.mem.startsWith(u8, path_only, "/.well-known/carddav")) {
         return .{ .path_type = .well_known_carddav };
     }
 
     // Trim trailing slash for uniform processing
-    const trimmed = if (path.len > 1 and path[path.len - 1] == '/') path[0 .. path.len - 1] else path;
+    const trimmed = if (path_only.len > 1 and path_only[path_only.len - 1] == '/') path_only[0 .. path_only.len - 1] else path_only;
 
     // Split path segments
     var segments: [8][]const u8 = undefined;
@@ -1158,20 +1163,20 @@ pub const CalDavSession = struct {
             .calendars_home, .addressbooks_home, .calendar_collection, .addressbook_collection => {
                 return self.handleCollectionPropfind(parsed, user_id, depth);
             },
-            else => {
-                // Fallback: generic PROPFIND response for the path
-                try buf.appendSlice(self.allocator, "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n");
-                try buf.appendSlice(self.allocator, "<D:multistatus xmlns:D=\"DAV:\">\n");
-                try buf.appendSlice(self.allocator, "  <D:response>\n");
-                try appendHrefEscaped(&buf, self.allocator, path);
-                try buf.appendSlice(self.allocator, "    <D:propstat>\n");
-                try buf.appendSlice(self.allocator, "      <D:prop>\n");
-                try buf.appendSlice(self.allocator, "        <D:resourcetype><D:collection/></D:resourcetype>\n");
-                try buf.appendSlice(self.allocator, "      </D:prop>\n");
-                try buf.appendSlice(self.allocator, "      <D:status>HTTP/1.1 200 OK</D:status>\n");
-                try buf.appendSlice(self.allocator, "    </D:propstat>\n");
-                try buf.appendSlice(self.allocator, "  </D:response>\n");
+            .calendar_resource, .addressbook_resource => {
+                const kind: caldav_store.SyncChange.ResourceType = if (parsed.path_type == .calendar_resource) .event else .contact;
+                const collection = parsed.collection orelse return self.sendError(404, "Not Found");
+                const uid = parsed.resource_uid orelse return self.sendError(404, "Not Found");
+                const owner = parsed.user orelse (self.username orelse return error.NotAuthenticated);
+                const resource = (try self.store.getResource(user_id, collection, uid, kind)) orelse return self.sendError(404, "Not Found");
+                defer self.store.allocator.free(resource.body);
+                defer self.store.allocator.free(resource.etag);
+                try buf.appendSlice(self.allocator, dav_multistatus_start);
+                try appendDavSyncMember(&buf, self.allocator, owner, collection, kind, .{ .uid = uid, .etag = resource.etag });
                 try buf.appendSlice(self.allocator, "</D:multistatus>");
+            },
+            else => {
+                return self.sendError(404, "Not Found");
             },
         }
 
@@ -1468,22 +1473,15 @@ pub const CalDavSession = struct {
                     return;
                 };
                 const user_id = try self.getUserId();
-                const calendars = self.store.getUserCalendars(user_id) catch {
+                const deleted = self.store.deleteCalendarByName(user_id, collection_name) catch {
                     try self.sendError(500, "Internal Server Error");
                     return;
                 };
-                defer self.store.allocator.free(calendars);
-                for (calendars) |cal| {
-                    if (std.mem.eql(u8, cal.name, collection_name)) {
-                        self.store.deleteCalendar(cal.id) catch {
-                            try self.sendError(500, "Internal Server Error");
-                            return;
-                        };
-                        try self.sendSuccess(204, "No Content");
-                        return;
-                    }
+                if (deleted) {
+                    try self.sendSuccess(204, "No Content");
+                } else {
+                    try self.sendError(404, "Not Found");
                 }
-                try self.sendError(404, "Not Found");
             },
             .addressbook_collection => {
                 // Delete entire addressbook
@@ -1492,22 +1490,15 @@ pub const CalDavSession = struct {
                     return;
                 };
                 const user_id = try self.getUserId();
-                const addressbooks = self.store.getUserAddressBooks(user_id) catch {
+                const deleted = self.store.deleteAddressBookByName(user_id, collection_name) catch {
                     try self.sendError(500, "Internal Server Error");
                     return;
                 };
-                defer self.store.allocator.free(addressbooks);
-                for (addressbooks) |ab| {
-                    if (std.mem.eql(u8, ab.name, collection_name)) {
-                        self.store.deleteAddressBook(ab.id) catch {
-                            try self.sendError(500, "Internal Server Error");
-                            return;
-                        };
-                        try self.sendSuccess(204, "No Content");
-                        return;
-                    }
+                if (deleted) {
+                    try self.sendSuccess(204, "No Content");
+                } else {
+                    try self.sendError(404, "Not Found");
                 }
-                try self.sendError(404, "Not Found");
             },
             else => {
                 try self.sendError(404, "Not Found");
@@ -1796,42 +1787,36 @@ pub const CalDavSession = struct {
         const parsed = parsePath(path);
         const user_id = try self.getUserId();
 
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.allocator);
-
-        try buf.appendSlice(self.allocator, "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n");
-        try buf.appendSlice(self.allocator, "<D:multistatus xmlns:D=\"DAV:\" xmlns:CARD=\"urn:ietf:params:xml:ns:carddav\">\n");
-
         const collection_name = parsed.collection orelse "default";
         const username = parsed.user orelse "user";
 
-        const addressbooks = self.store.getUserAddressBooks(user_id) catch null;
-        defer if (addressbooks) |abs| self.store.allocator.free(abs);
-        for (addressbooks orelse &[_]caldav_store.AddressBook{}) |ab| {
-            if (std.mem.eql(u8, ab.name, collection_name)) {
-                const contacts = self.store.getAddressBookContacts(ab.id) catch null;
-                defer if (contacts) |cts| self.store.allocator.free(cts);
-                for (contacts orelse &[_]caldav_store.Contact{}) |contact| {
-                    try buf.appendSlice(self.allocator, "  <D:response>\n");
-                    try appendResourceHref(&buf, self.allocator, "/addressbooks/", username, collection_name, contact.uid, ".vcf");
-                    try buf.appendSlice(self.allocator, "    <D:propstat>\n");
-                    try buf.appendSlice(self.allocator, "      <D:prop>\n");
-                    try appendXmlEscaped(&buf, self.allocator, "        <D:getetag>", contact.etag, "</D:getetag>\n");
-                    const gen_vcf: ?[]u8 = if (contact.vcf_data.len == 0) (self.store.generateVcf(contact) catch null) else null;
-                    defer if (gen_vcf) |g| self.allocator.free(g);
-                    const vcf: []const u8 = gen_vcf orelse contact.vcf_data;
-                    if (vcf.len > 0) {
-                        try appendXmlEscaped(&buf, self.allocator, "        <CARD:address-data>", vcf, "</CARD:address-data>\n");
-                    }
-                    try buf.appendSlice(self.allocator, "      </D:prop>\n");
-                    try buf.appendSlice(self.allocator, "      <D:status>HTTP/1.1 200 OK</D:status>\n");
-                    try buf.appendSlice(self.allocator, "    </D:propstat>\n");
-                    try buf.appendSlice(self.allocator, "  </D:response>\n");
-                }
-                break;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const contacts = (try self.store.snapshotAddressBookContacts(a, user_id, collection_name)) orelse {
+            return self.sendError(404, "Not Found");
+        };
+
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(a, "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n");
+        try buf.appendSlice(a, "<D:multistatus xmlns:D=\"DAV:\" xmlns:CARD=\"urn:ietf:params:xml:ns:carddav\">\n");
+
+        for (contacts) |contact| {
+            try buf.appendSlice(a, "  <D:response>\n");
+            try appendResourceHref(&buf, a, "/addressbooks/", username, collection_name, contact.uid, ".vcf");
+            try buf.appendSlice(a, "    <D:propstat>\n");
+            try buf.appendSlice(a, "      <D:prop>\n");
+            try appendXmlEscaped(&buf, a, "        <D:getetag>", contact.etag, "</D:getetag>\n");
+            if (contact.vcf.len > 0) {
+                try appendXmlEscaped(&buf, a, "        <CARD:address-data>", contact.vcf, "</CARD:address-data>\n");
             }
+            try buf.appendSlice(a, "      </D:prop>\n");
+            try buf.appendSlice(a, "      <D:status>HTTP/1.1 200 OK</D:status>\n");
+            try buf.appendSlice(a, "    </D:propstat>\n");
+            try buf.appendSlice(a, "  </D:response>\n");
         }
-        try buf.appendSlice(self.allocator, "</D:multistatus>");
+        try buf.appendSlice(a, "</D:multistatus>");
         try self.sendMultistatusResponse(buf.items);
     }
 
@@ -1840,13 +1825,16 @@ pub const CalDavSession = struct {
     fn readSyncOptions(request: []const u8, body: []const u8) !SyncOptions {
         const depth = requestHeader(request, "Depth") orelse "0";
         if (!std.mem.eql(u8, depth, "0")) return error.InvalidDepth;
-        var rest = body;
-        const token = nextXmlText(&rest, "sync-token") orelse return error.MissingSyncToken;
-        const level = nextXmlText(&rest, "sync-level") orelse return error.MissingSyncLevel;
+        // RFC 6578 child elements may arrive in any order.
+        var token_scan = body;
+        const token = nextXmlText(&token_scan, "sync-token") orelse return error.MissingSyncToken;
+        var level_scan = body;
+        const level = nextXmlText(&level_scan, "sync-level") orelse return error.MissingSyncLevel;
         if (!std.mem.eql(u8, level, "1") and !std.mem.eql(u8, level, "infinite")) return error.InvalidSyncLevel;
+        var limit_scan = body;
         return .{
             .query = if (token.len == 0) .initial else .{ .after = token },
-            .limit = if (nextXmlText(&rest, "nresults")) |count|
+            .limit = if (nextXmlText(&limit_scan, "nresults")) |count|
                 std.fmt.parseInt(usize, count, 10) catch return error.InvalidSyncLimit
             else
                 std.math.maxInt(usize),
@@ -2017,12 +2005,39 @@ pub const CalDavSession = struct {
     }
 
     /// Send an Exchange or mobile-profile response on the current transport.
+    fn httpReasonPhrase(status: u16) []const u8 {
+        return switch (status) {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            207 => "Multi-Status",
+            301 => "Moved Permanently",
+            302 => "Found",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            412 => "Precondition Failed",
+            413 => "Content Too Large",
+            422 => "Unprocessable Content",
+            449 => "Retry With",
+            500 => "Internal Server Error",
+            501 => "Not Implemented",
+            503 => "Service Unavailable",
+            507 => "Insufficient Storage",
+            else => "Error",
+        };
+    }
+
     fn sendWeb(self: *CalDavSession, wr: WebResponse) !void {
         var hdr: [384]u8 = undefined;
+        const reason = httpReasonPhrase(wr.status);
         const header = if (wr.disposition) |d|
-            try std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} OK\r\nContent-Type: {s}\r\nContent-Disposition: {s}\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n", .{ wr.status, wr.content_type, d, wr.body.len })
+            try std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Disposition: {s}\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n", .{ wr.status, reason, wr.content_type, d, wr.body.len })
         else
-            try std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n", .{ wr.status, wr.content_type, wr.body.len });
+            try std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n", .{ wr.status, reason, wr.content_type, wr.body.len });
         try self.writeAll(header);
         if (wr.body.len > 0) try self.writeAll(wr.body);
     }
@@ -2301,11 +2316,6 @@ const ACTIVESYNC_OPTIONS_RESPONSE =
 // CalDAV/CardDAV Server
 // ============================================================================
 
-// Process-wide cap on concurrent CalDAV/CardDAV connections so a burst (or a
-// client holding many keep-alive sockets) cannot spawn unbounded threads.
-var caldav_active_conns = std.atomic.Value(u32).init(0);
-const max_caldav_conns: u32 = 128;
-
 /// Per-connection thread context + entry point. Each accepted connection is
 /// handled on its own detached thread so one slow/keep-alive client can never
 /// block others (the old code handled connections serially in the accept loop).
@@ -2316,9 +2326,13 @@ const CalDavConnContext = struct {
 };
 
 fn calDavConnectionThread(ctx: CalDavConnContext) void {
-    defer _ = caldav_active_conns.fetchSub(1, .monotonic);
+    defer _ = ctx.server.active_connections.fetchSub(1, .monotonic);
     ctx.server.handleConnection(ctx.connection, ctx.is_ssl) catch |err| {
-        logger.err("CalDAV connection error: {}", .{err});
+        if (err == error.ConnectionClosed) {
+            logger.debug("CalDAV peer {s} closed before TLS handshake", .{ctx.connection.peerIp()});
+        } else {
+            logger.err("CalDAV connection error: {}", .{err});
+        }
     };
 }
 
@@ -2329,9 +2343,24 @@ pub const CalDavServer = struct {
     ssl_listener: ?socket.Server = null,
     ssl_thread: ?std.Thread = null,
     running: std.atomic.Value(bool),
+    active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     auth_backend: *auth.AuthBackend,
     store: *caldav_store.CalDavStore,
     cert_key_pair: ?tls.config.CertKeyPair = null,
+
+    /// Atomically reserve a connection slot against `self.config.max_connections`.
+    fn tryReserveConnection(self: *CalDavServer) bool {
+        const limit = @max(self.config.max_connections, 1);
+        var current = self.active_connections.load(.monotonic);
+        while (current < limit) {
+            if (self.active_connections.cmpxchgWeak(current, current + 1, .acq_rel, .monotonic)) |actual| {
+                current = actual;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
 
     pub fn init(allocator: std.mem.Allocator, config: CalDavConfig, auth_backend: *auth.AuthBackend, store: *caldav_store.CalDavStore) CalDavServer {
         var server = CalDavServer{
@@ -2400,16 +2429,15 @@ pub const CalDavServer = struct {
 
             // Dispatch on a detached thread so connections are handled
             // concurrently (defer in handleConnection closes the connection).
-            if (caldav_active_conns.fetchAdd(1, .monotonic) >= max_caldav_conns) {
-                _ = caldav_active_conns.fetchSub(1, .monotonic);
-                logger.warn("CalDAV: connection cap reached, rejecting", .{});
+            if (!self.tryReserveConnection()) {
+                logger.warn("CalDAV: connection cap ({d}) reached, rejecting", .{self.config.max_connections});
                 connection.close();
                 continue;
             }
             const ctx = CalDavConnContext{ .server = self, .connection = connection, .is_ssl = false };
             const t = std.Thread.spawn(.{}, calDavConnectionThread, .{ctx}) catch |err| {
                 logger.err("CalDAV: failed to spawn handler: {}", .{err});
-                _ = caldav_active_conns.fetchSub(1, .monotonic);
+                _ = self.active_connections.fetchSub(1, .monotonic);
                 connection.close();
                 continue;
             };
@@ -2430,6 +2458,12 @@ pub const CalDavServer = struct {
             logger.err("Failed to start CalDAV SSL listener: {}", .{err});
             return;
         };
+        defer {
+            if (self.ssl_listener) |*l| {
+                l.close();
+                self.ssl_listener = null;
+            }
+        }
         self.ssl_listener.?.setNonBlocking(true) catch |err| {
             logger.err("Failed to set CalDAV SSL listener nonblocking: {}", .{err});
             return;
@@ -2450,16 +2484,15 @@ pub const CalDavServer = struct {
             };
 
             // Dispatch on a detached thread (defer in handleConnection closes it).
-            if (caldav_active_conns.fetchAdd(1, .monotonic) >= max_caldav_conns) {
-                _ = caldav_active_conns.fetchSub(1, .monotonic);
-                logger.warn("CalDAV SSL: connection cap reached, rejecting", .{});
+            if (!self.tryReserveConnection()) {
+                logger.warn("CalDAV SSL: connection cap ({d}) reached, rejecting", .{self.config.max_connections});
                 connection.close();
                 continue;
             }
             const ctx = CalDavConnContext{ .server = self, .connection = connection, .is_ssl = true };
             const t = std.Thread.spawn(.{}, calDavConnectionThread, .{ctx}) catch |err| {
                 logger.debug("CalDAV SSL: failed to spawn handler: {}", .{err});
-                _ = caldav_active_conns.fetchSub(1, .monotonic);
+                _ = self.active_connections.fetchSub(1, .monotonic);
                 connection.close();
                 continue;
             };
@@ -2471,27 +2504,32 @@ pub const CalDavServer = struct {
     pub fn stop(self: *CalDavServer) void {
         self.running.store(false, .monotonic);
         if (self.listener) |*listener| {
+            _ = std.c.shutdown(listener.fd, std.c.SHUT.RDWR);
             listener.close();
             self.listener = null;
         }
         if (self.ssl_listener) |*ssl_listener| {
-            ssl_listener.close();
+            // Wake the SSL accept loop without closing its fd out from under it;
+            // `startSslListener`'s defer closes the fd cleanly before join returns.
+            _ = std.c.shutdown(ssl_listener.fd, std.c.SHUT.RDWR);
         }
         if (self.ssl_thread) |thread| {
             thread.join();
             self.ssl_thread = null;
         }
-        self.ssl_listener = null;
     }
 
     /// Handle client connection
     fn handleConnection(self: *CalDavServer, connection: socket.Connection, is_ssl: bool) !void {
         connection.setBlocking();
-        // Bound how long a (TLS handshake or request) read can block, so an idle
-        // keep-alive or stuck client eventually releases this connection's thread
-        // instead of pinning it forever.
-        const rcv_tv: std.posix.timeval = .{ .sec = 120, .usec = 0 };
+        // Bound how long a (TLS handshake or request) read or write can block,
+        // respecting `connection_timeout_seconds` so an idle or slow peer never
+        // pins a worker thread indefinitely.
+        const rcv_secs: i64 = @intCast(@max(self.config.connection_timeout_seconds, 1));
+        const rcv_tv: std.posix.timeval = .{ .sec = @intCast(rcv_secs), .usec = 0 };
+        const snd_tv: std.posix.timeval = .{ .sec = 60, .usec = 0 };
         std.posix.setsockopt(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+        std.posix.setsockopt(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
 
         var session = CalDavSession.init(self.allocator, connection, self.auth_backend, self.store);
         defer {
@@ -2508,7 +2546,7 @@ pub const CalDavServer = struct {
                 return error.TlsNotConfigured;
             }
 
-            logger.info("Starting TLS handshake for CalDAV connection", .{});
+            logger.debug("Starting TLS handshake for CalDAV connection", .{});
 
             var tls_server = tls.nonblock.Server.init(.{
                 .auth = &self.cert_key_pair.?,
@@ -2562,7 +2600,12 @@ pub const CalDavServer = struct {
                         logger.debug("CalDAV TLS handshake read error: {}", .{err});
                         return error.TlsHandshakeFailed;
                     };
-                    if (n == 0) return error.TlsHandshakeFailed;
+                    if (n == 0) {
+                        // A peer disconnecting cleanly before sending ClientHello
+                        // is typically a TCP health check / port probe.
+                        if (recv_len == 0) return error.ConnectionClosed;
+                        return error.TlsHandshakeFailed;
+                    }
                     recv_len += n;
                 }
             }
@@ -2675,9 +2718,71 @@ test "HTTP method parsing" {
     const testing = std.testing;
 
     try testing.expectEqual(HttpMethod.propfind, HttpMethod.fromString("PROPFIND").?);
+    try testing.expectEqual(HttpMethod.propfind, HttpMethod.fromString("propfind").?);
     try testing.expectEqual(HttpMethod.mkcalendar, HttpMethod.fromString("MKCALENDAR").?);
     try testing.expectEqual(HttpMethod.report, HttpMethod.fromString("REPORT").?);
     try testing.expect(HttpMethod.fromString("INVALID") == null);
+    try testing.expect(HttpMethod.fromString("") == null);
+    try testing.expect(HttpMethod.fromString("VERY_LONG_METHOD_NAME_EXCEEDING_BUFFER") == null);
+}
+
+test "parsePath strips query strings and readSyncOptions accepts any element order" {
+    const testing = std.testing;
+
+    const p = parsePath("/calendars/alice/default/?expand=1");
+    try testing.expectEqual(ParsedPath.PathType.calendar_collection, p.path_type);
+    try testing.expectEqualStrings("alice", p.user.?);
+    try testing.expectEqualStrings("default", p.collection.?);
+
+    const res = parsePath("/addressbooks/alice/contacts/uid-1.vcf?rev=2");
+    try testing.expectEqual(ParsedPath.PathType.addressbook_resource, res.path_type);
+    try testing.expectEqualStrings("uid-1", res.resource_uid.?);
+
+    const reordered =
+        "<D:sync-collection xmlns:D=\"DAV:\">" ++
+        "<D:limit><D:nresults>25</D:nresults></D:limit>" ++
+        "<D:sync-level>1</D:sync-level>" ++
+        "<D:sync-token>https://example/sync/42</D:sync-token>" ++
+        "</D:sync-collection>";
+    const opts = try CalDavSession.readSyncOptions("REPORT / HTTP/1.1\r\nDepth: 0\r\n\r\n", reordered);
+    try testing.expectEqual(@as(usize, 25), opts.limit);
+    switch (opts.query) {
+        .after => |tok| try testing.expectEqualStrings("https://example/sync/42", tok),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "CalDavServer enforces max_connections and snapshotAddressBookContacts deep-copies safely" {
+    const testing = std.testing;
+    var db = try database.Database.init(testing.allocator, ":memory:");
+    defer db.deinit();
+    var backend = auth.AuthBackend.init(testing.allocator, &db);
+    defer backend.deinit();
+    var store = try caldav_store.CalDavStore.init(testing.allocator, .{});
+    defer store.deinit();
+
+    var srv = CalDavServer.init(testing.allocator, .{ .enable_ssl = false, .max_connections = 2 }, &backend, &store);
+    defer srv.deinit();
+    try testing.expect(srv.tryReserveConnection());
+    try testing.expect(srv.tryReserveConnection());
+    try testing.expect(!srv.tryReserveConnection());
+    _ = srv.active_connections.fetchSub(2, .monotonic);
+
+    const uid = try store.getOrCreateUserId("alice@example.test");
+    const ab_id = try store.createAddressBook(uid, "work", "Work");
+    _ = try store.createContact(ab_id, .{ .full_name = "Bob", .vcf_data = "" });
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect((try store.snapshotAddressBookContacts(arena.allocator(), uid, "missing")) == null);
+    const contacts = (try store.snapshotAddressBookContacts(arena.allocator(), uid, "work")).?;
+    try testing.expectEqual(@as(usize, 1), contacts.len);
+    try testing.expect(std.mem.indexOf(u8, contacts[0].vcf, "FN:Bob") != null);
+
+    // Delete the address book while snapshot is still live — must remain valid!
+    try testing.expect(try store.deleteAddressBookByName(uid, "work"));
+    try testing.expect(!(try store.deleteAddressBookByName(uid, "work")));
+    try testing.expect(std.mem.indexOf(u8, contacts[0].vcf, "FN:Bob") != null);
 }
 
 test "security: DAV authenticates each request on a reused connection" {

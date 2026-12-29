@@ -456,8 +456,8 @@ pub const CalDavStore = struct {
     pub fn putEventResource(self: *Self, user_id: u64, collection: []const u8, uid: []const u8, conditions: ResourceConditions, data: EventData) !PutResource {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.getAddressBookByName(user_id, collection) != null) return error.WrongCollectionType;
-        const calendar_id = if (self.getCalendarByName(user_id, collection)) |item| item.id else blk: {
+        if (self.getAddressBookByNameLocked(user_id, collection) != null) return error.WrongCollectionType;
+        const calendar_id = if (self.getCalendarByNameLocked(user_id, collection)) |item| item.id else blk: {
             if (!conditions.allows(null)) return error.PreconditionFailed;
             break :blk try self.createCalendarLocked(user_id, collection, null);
         };
@@ -478,7 +478,7 @@ pub const CalDavStore = struct {
     pub fn putContactResource(self: *Self, user_id: u64, collection: []const u8, uid: []const u8, conditions: ResourceConditions, data: ContactData) !PutResource {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const book_id = if (self.getAddressBookByName(user_id, collection)) |item| item.id else blk: {
+        const book_id = if (self.getAddressBookByNameLocked(user_id, collection)) |item| item.id else blk: {
             if (!conditions.allows(null)) return error.PreconditionFailed;
             break :blk try self.createAddressBookLocked(user_id, collection, null);
         };
@@ -500,12 +500,12 @@ pub const CalDavStore = struct {
         const a = self.allocator;
         switch (kind) {
             .event => {
-                const calendar = self.getCalendarByName(user_id, collection) orelse return null;
+                const calendar = self.getCalendarByNameLocked(user_id, collection) orelse return null;
                 const event = self.getEventByUid(calendar.id, uid) orelse return null;
                 return try copyEventResource(a, event);
             },
             .contact => {
-                const book = self.getAddressBookByName(user_id, collection) orelse return null;
+                const book = self.getAddressBookByNameLocked(user_id, collection) orelse return null;
                 const contact = self.getContactByUid(book.id, uid) orelse return null;
                 const etag = try a.dupe(u8, contact.etag);
                 errdefer a.free(etag);
@@ -527,13 +527,13 @@ pub const CalDavStore = struct {
         const missing = if (conditions.allows(null)) error.NotFound else error.PreconditionFailed;
         switch (kind) {
             .event => {
-                const calendar = self.getCalendarByName(user_id, collection) orelse return missing;
+                const calendar = self.getCalendarByNameLocked(user_id, collection) orelse return missing;
                 const event = self.getEventByUid(calendar.id, uid) orelse return missing;
                 if (!conditions.allows(event.etag)) return error.PreconditionFailed;
                 try self.deleteEventLocked(event.id);
             },
             .contact => {
-                const book = self.getAddressBookByName(user_id, collection) orelse return missing;
+                const book = self.getAddressBookByNameLocked(user_id, collection) orelse return missing;
                 const contact = self.getContactByUid(book.id, uid) orelse return missing;
                 if (!conditions.allows(contact.etag)) return error.PreconditionFailed;
                 try self.deleteContactLocked(contact.id);
@@ -1121,6 +1121,12 @@ pub const CalDavStore = struct {
     }
 
     pub fn getCalendarByName(self: *Self, user_id: u64, name: []const u8) ?Calendar {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.getCalendarByNameLocked(user_id, name);
+    }
+
+    fn getCalendarByNameLocked(self: *Self, user_id: u64, name: []const u8) ?Calendar {
         var iter = self.calendars.valueIterator();
         while (iter.next()) |cal| {
             if (cal.user_id == user_id and std.mem.eql(u8, cal.name, name)) {
@@ -1182,7 +1188,7 @@ pub const CalDavStore = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const owner = try self.getOrCreateUserIdLocked(username, mailbox_id);
-        if (self.getCalendarByName(owner, name) != null or self.getAddressBookByName(owner, name) != null) return error.CalendarNameConflict;
+        if (self.getCalendarByNameLocked(owner, name) != null or self.getAddressBookByNameLocked(owner, name) != null) return error.CalendarNameConflict;
         return self.createCalendarLocked(owner, name, null);
     }
 
@@ -1639,8 +1645,8 @@ pub const CalDavStore = struct {
                 break :blk id;
             },
             .name => |name| if (owner_id) |id| blk: {
-                if (self.getAddressBookByName(id, name) != null) return error.CalendarNameConflict;
-                break :blk if (self.getCalendarByName(id, name)) |calendar| calendar.id else null;
+                if (self.getAddressBookByNameLocked(id, name) != null) return error.CalendarNameConflict;
+                break :blk if (self.getCalendarByNameLocked(id, name)) |calendar| calendar.id else null;
             } else null,
         };
 
@@ -1910,7 +1916,7 @@ pub const CalDavStore = struct {
         else
             null;
         const owner_id = self.findUserIdLocked(named.owner, mailbox_id) orelse return error.CalendarNotFound;
-        return self.getCalendarByName(owner_id, named.collection) orelse error.CalendarNotFound;
+        return self.getCalendarByNameLocked(owner_id, named.collection) orelse error.CalendarNotFound;
     }
 
     const SharedDavCalendar = struct { calendar: Calendar, permission: CalendarPermission };
@@ -2037,7 +2043,7 @@ pub const CalDavStore = struct {
     pub fn snapshotOwnedDavQuery(self: *Self, arena: Allocator, user_id: u64, collection: []const u8) !DavCalendarSnapshot {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const calendar = self.getCalendarByName(user_id, collection) orelse return .{};
+        const calendar = self.getCalendarByNameLocked(user_id, collection) orelse return .{};
         return self.snapshotDavCalendarLocked(arena, calendar, .events, .owner);
     }
 
@@ -2284,7 +2290,29 @@ pub const CalDavStore = struct {
     pub fn deleteCalendar(self: *Self, id: u64) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        try self.deleteCalendarLocked(id);
+    }
 
+    /// Atomically look up and delete an owned calendar by name under one lock,
+    /// avoiding shallow-copy UAF from `getUserCalendars`.
+    pub fn deleteCalendarByName(self: *Self, user_id: u64, name: []const u8) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var target_id: ?u64 = null;
+        var iter = self.calendars.valueIterator();
+        while (iter.next()) |cal| {
+            if (cal.user_id == user_id and std.mem.eql(u8, cal.name, name)) {
+                target_id = cal.id;
+                break;
+            }
+        }
+        const id = target_id orelse return false;
+        try self.deleteCalendarLocked(id);
+        return true;
+    }
+
+    fn deleteCalendarLocked(self: *Self, id: u64) !void {
         // Delete all events in this calendar first
         var events_to_delete: std.ArrayList(u64) = .empty;
         defer events_to_delete.deinit(self.allocator);
@@ -2665,10 +2693,19 @@ pub const CalDavStore = struct {
     }
 
     pub fn getAddressBook(self: *Self, id: u64) ?AddressBook {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
         return self.addressbooks.get(id);
     }
 
     pub fn getAddressBookByName(self: *Self, user_id: u64, name: []const u8) ?AddressBook {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.getAddressBookByNameLocked(user_id, name);
+    }
+
+    fn getAddressBookByNameLocked(self: *Self, user_id: u64, name: []const u8) ?AddressBook {
         var iter = self.addressbooks.valueIterator();
         while (iter.next()) |ab| {
             if (ab.user_id == user_id and std.mem.eql(u8, ab.name, name)) {
@@ -2676,6 +2713,48 @@ pub const CalDavStore = struct {
             }
         }
         return null;
+    }
+
+    pub const AddressBookContactSnapshot = struct {
+        uid: []const u8,
+        etag: []const u8,
+        vcf: []const u8,
+    };
+
+    /// Deep-copy all contacts in an address book into `arena` under the store
+    /// mutex, returning `null` if the address book does not exist.
+    pub fn snapshotAddressBookContacts(self: *Self, arena: Allocator, user_id: u64, name: []const u8) !?[]AddressBookContactSnapshot {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var book_id: ?u64 = null;
+        var ab_iter = self.addressbooks.valueIterator();
+        while (ab_iter.next()) |ab| {
+            if (ab.user_id == user_id and std.mem.eql(u8, ab.name, name)) {
+                book_id = ab.id;
+                break;
+            }
+        }
+        const ab_id = book_id orelse return null;
+
+        var result: std.ArrayList(AddressBookContactSnapshot) = .empty;
+        var c_iter = self.contacts.valueIterator();
+        while (c_iter.next()) |contact| {
+            if (contact.addressbook_id != ab_id) continue;
+            const vcf_copy: []const u8 = if (contact.vcf_data.len > 0)
+                try arena.dupe(u8, contact.vcf_data)
+            else blk: {
+                const generated = self.generateVcfLocked(contact.*) catch break :blk "";
+                defer self.allocator.free(generated);
+                break :blk try arena.dupe(u8, generated);
+            };
+            try result.append(arena, .{
+                .uid = try arena.dupe(u8, contact.uid),
+                .etag = try arena.dupe(u8, contact.etag),
+                .vcf = vcf_copy,
+            });
+        }
+        return try result.toOwnedSlice(arena);
     }
 
     pub fn getUserAddressBooks(self: *Self, user_id: u64) ![]AddressBook {
@@ -2698,7 +2777,29 @@ pub const CalDavStore = struct {
     pub fn deleteAddressBook(self: *Self, id: u64) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        try self.deleteAddressBookLocked(id);
+    }
 
+    /// Atomically look up and delete an owned address book by name under one
+    /// lock, avoiding shallow-copy UAF from `getUserAddressBooks`.
+    pub fn deleteAddressBookByName(self: *Self, user_id: u64, name: []const u8) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var target_id: ?u64 = null;
+        var iter = self.addressbooks.valueIterator();
+        while (iter.next()) |ab| {
+            if (ab.user_id == user_id and std.mem.eql(u8, ab.name, name)) {
+                target_id = ab.id;
+                break;
+            }
+        }
+        const id = target_id orelse return false;
+        try self.deleteAddressBookLocked(id);
+        return true;
+    }
+
+    fn deleteAddressBookLocked(self: *Self, id: u64) !void {
         // Delete all contacts in this addressbook first
         var contacts_to_delete: std.ArrayList(u64) = .empty;
         defer contacts_to_delete.deinit(self.allocator);
@@ -2750,7 +2851,7 @@ pub const CalDavStore = struct {
             }
         }.less);
         const chosen = requested orelse names.items[0];
-        const book = if (user_id) |id| self.getAddressBookByName(id, chosen) else null;
+        const book = if (user_id) |id| self.getAddressBookByNameLocked(id, chosen) else null;
         if (book == null and !std.mem.eql(u8, chosen, default_address_book)) return error.AddressBookNotFound;
         return .{
             .books = try names.toOwnedSlice(a),
@@ -2809,7 +2910,7 @@ pub const CalDavStore = struct {
 
         if (resource != null and self.findUserIdLocked(username, mailbox_id) == null) return error.ContactNotFound;
         const owner = try self.getOrCreateUserIdLocked(username, mailbox_id);
-        const existing_book = self.getAddressBookByName(owner, collection);
+        const existing_book = self.getAddressBookByNameLocked(owner, collection);
         if (existing_book == null and (resource != null or !std.mem.eql(u8, collection, default_address_book)))
             return error.ContactNotFound;
         const old = if (resource) |uid| self.getContactByUid(existing_book.?.id, uid) orelse return error.ContactNotFound else null;
@@ -2893,7 +2994,7 @@ pub const CalDavStore = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const user = self.findUserIdLocked(username, mailbox_id) orelse return error.ContactNotFound;
-        const book = self.getAddressBookByName(user, collection) orelse return error.ContactNotFound;
+        const book = self.getAddressBookByNameLocked(user, collection) orelse return error.ContactNotFound;
         const contact = self.getContactByUid(book.id, uid) orelse return error.ContactNotFound;
         if (!std.mem.eql(u8, contact.etag, expected)) return error.PreconditionFailed;
         try self.deleteContactLocked(contact.id);
@@ -3416,8 +3517,8 @@ pub const CalDavStore = struct {
 
     fn findDavCollectionLocked(self: *Self, user_id: u64, name: []const u8, kind: SyncChange.ResourceType) !DavCollectionRef {
         return switch (kind) {
-            .event => .{ .event = self.calendars.getPtr((self.getCalendarByName(user_id, name) orelse return error.NotFound).id).? },
-            .contact => .{ .contact = self.addressbooks.getPtr((self.getAddressBookByName(user_id, name) orelse return error.NotFound).id).? },
+            .event => .{ .event = self.calendars.getPtr((self.getCalendarByNameLocked(user_id, name) orelse return error.NotFound).id).? },
+            .contact => .{ .contact = self.addressbooks.getPtr((self.getAddressBookByNameLocked(user_id, name) orelse return error.NotFound).id).? },
         };
     }
 
