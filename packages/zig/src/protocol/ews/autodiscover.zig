@@ -38,11 +38,33 @@ pub fn urlForProtocol(allocator: std.mem.Allocator, host: []const u8, protocol: 
     return std.fmt.allocPrint(allocator, "https://{s}/EWS/Exchange.asmx", .{host});
 }
 
+fn xmlEscape(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (s) |c| {
+        switch (c) {
+            '&' => try buf.appendSlice(allocator, "&amp;"),
+            '<' => try buf.appendSlice(allocator, "&lt;"),
+            '>' => try buf.appendSlice(allocator, "&gt;"),
+            '"' => try buf.appendSlice(allocator, "&quot;"),
+            '\'' => try buf.appendSlice(allocator, "&apos;"),
+            0...8, 11, 12, 14...31 => {},
+            else => try buf.append(allocator, c),
+        }
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
 /// Build the Autodiscover **v1 XML** response in the Outlook (EXCH) schema —
 /// what macOS's desktop "Microsoft Exchange" setup expects. It carries the
 /// EwsUrl, which the MobileSync (ActiveSync) schema lacks. Both EXCH and EXPR
 /// protocol blocks point at the same EWS endpoint.
 pub fn buildOutlookExchXml(allocator: std.mem.Allocator, email: []const u8, host: []const u8) ![]u8 {
+    const safe_email = try xmlEscape(allocator, email);
+    defer allocator.free(safe_email);
+    const safe_host = try xmlEscape(allocator, host);
+    defer allocator.free(safe_host);
+
     return std.fmt.allocPrint(allocator,
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
@@ -66,12 +88,17 @@ pub fn buildOutlookExchXml(allocator: std.mem.Allocator, email: []const u8, host
         \\    </Account>
         \\  </Response>
         \\</Autodiscover>
-    , .{ email, email, host, host, host, host, host, host });
+    , .{ safe_email, safe_email, safe_host, safe_host, safe_host, safe_host, safe_host, safe_host });
 }
 
 /// Build the Autodiscover v1 XML response in the MobileSync (ActiveSync) schema
 /// — what iOS's "Microsoft Exchange" setup expects. Points at the EAS endpoint.
 pub fn buildMobileSyncXml(allocator: std.mem.Allocator, email: []const u8, host: []const u8) ![]u8 {
+    const safe_email = try xmlEscape(allocator, email);
+    defer allocator.free(safe_email);
+    const safe_host = try xmlEscape(allocator, host);
+    defer allocator.free(safe_host);
+
     return std.fmt.allocPrint(allocator,
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
@@ -85,7 +112,7 @@ pub fn buildMobileSyncXml(allocator: std.mem.Allocator, email: []const u8, host:
         \\    </Server></Settings></Action>
         \\  </Response>
         \\</Autodiscover>
-    , .{ email, email, host, host });
+    , .{ safe_email, safe_email, safe_host, safe_host });
 }
 
 test "protocol param + json" {

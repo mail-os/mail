@@ -101,6 +101,7 @@ pub const Service = struct {
     }
 
     pub fn inspect(self: *const Service, a: Allocator, client: *std.http.Client, name: []const u8, mailbox: []const u8) !?Collection {
+        try validateMailbox(mailbox);
         const stamp = (try self.collectionStamp(a, client, name)) orelse return null;
         const filter = try std.fmt.allocPrint(a, "username:=\x60{s}\x60", .{mailbox});
         var path: std.ArrayList(u8) = .empty;
@@ -117,8 +118,10 @@ pub const Service = struct {
         var result: Collection = .{ .created_at = stamp };
         var frames = std.heap.ArenaAllocator.init(a);
         defer frames.deinit();
-        while (try reader.takeDelimiter('\n')) |line| {
+        while (try reader.takeDelimiter('\n')) |raw_line| {
             defer _ = frames.reset(.retain_capacity);
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
             const document = try std.json.parseFromSliceLeaky(std.json.Value, frames.allocator(), line, .{});
             const username = field(document, "username") orelse return error.ErasureTypesenseIncompleteResponse;
             // Typesense normalizes punctuation and case in its string filters.

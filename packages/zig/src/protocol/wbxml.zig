@@ -477,10 +477,13 @@ pub const Node = struct {
     }
 };
 
+const MAX_NODES: usize = 16_384;
+
 const Cursor = struct {
     data: []const u8,
     pos: usize = 0,
     page: u8 = 0,
+    node_count: usize = 0,
 
     fn byte(self: *Cursor) DecodeError!u8 {
         if (self.pos >= self.data.len) return DecodeError.Truncated;
@@ -557,6 +560,8 @@ fn parseChildren(allocator: std.mem.Allocator, cur: *Cursor, parent: *Node, dept
             },
             else => {
                 if (b & 0x80 != 0 or b & TOKEN_MASK < 5) return DecodeError.InvalidToken;
+                if (cur.node_count >= MAX_NODES) return DecodeError.LimitExceeded;
+                cur.node_count += 1;
                 cur.pos += 1;
                 const has_content = (b & HAS_CONTENT) != 0;
                 var node = Node{ .page = cur.page, .token = b & TOKEN_MASK };

@@ -23,6 +23,7 @@ const snapshots = @import("../../api/webmail_snapshots.zig");
 const durable_maildir = @import("../../core/durable_maildir.zig");
 const ews_drafts = @import("../../delivery/ews_drafts.zig");
 const maildir_path = @import("../../core/maildir_path.zig");
+const maildir_index = @import("../../search/maildir_index.zig");
 const config = @import("../../core/config.zig");
 
 pub const autodiscover = @import("autodiscover.zig");
@@ -810,18 +811,23 @@ fn parseRfc2822Date(s_in: []const u8) i64 {
     var it = std.mem.tokenizeScalar(u8, s, ' ');
     const day = std.fmt.parseInt(i64, it.next() orelse return 0, 10) catch return 0;
     const month = monthFromName(it.next() orelse return 0) orelse return 0;
-    const year = std.fmt.parseInt(i64, it.next() orelse return 0, 10) catch return 0;
+    var year = std.fmt.parseInt(i64, it.next() orelse return 0, 10) catch return 0;
+    if (year >= 0 and year < 50) year += 2000 else if (year >= 50 and year < 100) year += 1900;
+    if (year < 1970 or year > 9999 or day < 1 or day > 31) return 0;
     const time = it.next() orelse return 0;
     var tp = std.mem.splitScalar(u8, time, ':');
     const hh = std.fmt.parseInt(i64, tp.next() orelse "0", 10) catch 0;
     const mm = std.fmt.parseInt(i64, tp.next() orelse "0", 10) catch 0;
     const ss = std.fmt.parseInt(i64, tp.next() orelse "0", 10) catch 0;
+    if (hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 60) return 0;
     var tz_off: i64 = 0;
     if (it.next()) |tz| {
         if (tz.len >= 5 and (tz[0] == '+' or tz[0] == '-')) {
             const h = std.fmt.parseInt(i64, tz[1..3], 10) catch 0;
             const m2 = std.fmt.parseInt(i64, tz[3..5], 10) catch 0;
-            tz_off = (h * 3600 + m2 * 60) * (if (tz[0] == '-') @as(i64, -1) else 1);
+            if (h >= 0 and h <= 23 and m2 >= 0 and m2 <= 59) {
+                tz_off = (h * 3600 + m2 * 60) * (if (tz[0] == '-') @as(i64, -1) else 1);
+            }
         }
     }
     return daysFromCivil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss - tz_off;
@@ -1573,13 +1579,17 @@ fn parseEwsDate(s_in: []const u8) i64 {
     const hh = std.fmt.parseInt(i64, s[11..13], 10) catch return 0;
     const mm = std.fmt.parseInt(i64, s[14..16], 10) catch return 0;
     const ss = std.fmt.parseInt(i64, s[17..19], 10) catch return 0;
+    if (year < 1970 or year > 9999 or month < 1 or month > 12 or day < 1 or day > 31) return 0;
+    if (hh < 0 or hh > 23 or mm < 0 or mm > 59 or ss < 0 or ss > 60) return 0;
     var epoch = daysFromCivil(year, month, day) * 86400 + hh * 3600 + mm * 60 + ss;
     if (s.len >= 25 and (s[19] == '+' or s[19] == '-')) {
         const tz = s[19..];
         const oh = std.fmt.parseInt(i64, tz[1..3], 10) catch 0;
         const om = std.fmt.parseInt(i64, tz[4..6], 10) catch 0;
-        const off = oh * 3600 + om * 60;
-        epoch += if (tz[0] == '-') off else -off;
+        if (oh >= 0 and oh <= 23 and om >= 0 and om <= 59) {
+            const off = oh * 3600 + om * 60;
+            epoch += if (tz[0] == '-') off else -off;
+        }
     }
     return epoch;
 }
@@ -1755,15 +1765,25 @@ fn createContactItem(ctx: *Context, el: []const u8) !Response {
     return createItemOk(ctx, "Contact", full_id);
 }
 
-/// Delete a Maildir message file (hard delete). Returns true on success.
+/// Delete a Maildir message file (hard delete) under the mailbox lock and
+/// reconcile the Typesense index + message_refs table. Returns true on success.
 fn deleteMailFile(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, basename: []const u8) bool {
+    maildir_path.validate(basename) catch return false;
+    ctx.db.lockMailboxes();
+    defer ctx.db.unlockMailboxes();
+    requireReplyMailbox(a, ctx) catch return false;
+
     const dirs = mailboxDirs(a, ctx, mailbox) catch return false;
     for (dirs) |dir| {
         const files = fs_compat.listEmlFiles(a, dir) catch continue;
         for (files) |fname| {
             if (std.mem.eql(u8, maildirBaseName(fname), basename)) {
+                const loc = message_refs.location(mailbox, basename);
+                const short_root = !std.mem.eql(u8, ctx.local_part, ctx.username);
+                maildir_index.markLocked(ctx.db, ctx.username, short_root, &.{loc}) catch {};
                 const path = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, fname }) catch return false;
                 fs_compat.cwd().deleteFile(path) catch return false;
+                message_refs.forget(ctx.db, ctx.username, loc) catch {};
                 return true;
             }
         }
@@ -1802,18 +1822,19 @@ fn deleteItem(ctx: *Context, soap: []const u8) !Response {
     const aa = arena.allocator();
     const a = ctx.allocator;
 
+    const request = xml.operation(soap, "DeleteItem") catch |err| return mailResult(ctx, a, "DeleteItem", err);
+    const items_el = (request.child("ItemIds") catch |err| return mailResult(ctx, a, "DeleteItem", err)) orelse
+        return mailResult(ctx, a, "DeleteItem", error.InvalidXml);
+
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(a);
     try buf.appendSlice(a, "<m:DeleteItemResponse><m:ResponseMessages>");
 
-    const needle = "ItemId Id=\"";
-    var i: usize = 0;
     var n: usize = 0;
-    while (std.mem.indexOfPos(u8, soap, i, needle)) |p| {
-        const vs = p + needle.len;
-        const ve = std.mem.indexOfScalarPos(u8, soap, vs, '"') orelse break;
-        const id = soap[vs..ve];
-        i = ve + 1;
+    var children = items_el.children();
+    while (children.next() catch |err| return mailResult(ctx, a, "DeleteItem", err)) |item| {
+        const raw_id = item.attribute("Id") orelse continue;
+        const id = xmlUnescape(aa, raw_id) catch continue;
         n += 1;
         if (deleteOne(ctx, aa, id)) {
             try buf.appendSlice(a, "<m:DeleteItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode></m:DeleteItemResponseMessage>");

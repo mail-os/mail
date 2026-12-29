@@ -1515,9 +1515,10 @@ fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Wri
 
     const key = try sync_state.newKey(a);
     try beginSyncCollection(w, folder.id, key, "1");
-    try w.startTag(page, A.Perform);
     const window = @min(SYNC_WINDOW, pending.len);
-    var emitted: usize = 0;
+    // MS-ASCMD §2.2.3.109: <MoreAvailable/> precedes <Commands> inside <Collection>.
+    if (window < pending.len) try w.emptyTag(page, A.MoreAvailable);
+    try w.startTag(page, A.Perform);
     for (pending[0..window]) |change| {
         const length = w.buf.items.len;
         const code_page = w.current_page;
@@ -1536,10 +1537,8 @@ fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Wri
         } else {
             _ = items.remove(change.id);
         }
-        emitted += 1;
     }
     try w.end(); // Perform
-    if (emitted < pending.len) try w.emptyTag(page, A.MoreAvailable);
     try w.end(); // Collection
     try account.advance(a, folder.id, requested_key, key, items);
 }
@@ -1817,7 +1816,8 @@ fn writeMailAppData(a: std.mem.Allocator, w: *wbxml.Writer, it: MailItem) !void 
 
     try w.startTag(wbxml.Page.air_sync_base, B.Body);
     try w.element(wbxml.Page.air_sync_base, B.Type, "1"); // plain text
-    try w.elementInt(wbxml.Page.air_sync_base, B.EstimatedDataSize, @intCast(body.len));
+    // MS-ASAIRS §2.2.2.23: EstimatedDataSize reports full pre-truncation size.
+    try w.elementInt(wbxml.Page.air_sync_base, B.EstimatedDataSize, @intCast(body_raw.len));
     try w.element(wbxml.Page.air_sync_base, B.Truncated, if (body_raw.len > MAX_BODY) "1" else "0");
     if (body.len > 0) {
         try w.startTag(wbxml.Page.air_sync_base, B.Data);

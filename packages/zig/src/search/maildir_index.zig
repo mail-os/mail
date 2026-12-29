@@ -76,7 +76,9 @@ pub fn queueReindex(allocator: Allocator, db: *Database) !usize {
     }
     var queued: usize = 0;
     for (users) |user| {
-        try path_rules.validate(user.username);
+        path_rules.validate(user.username) catch continue;
+        db.lockMailboxes();
+        defer db.unlockMailboxes();
         const root = (try folders.open(io, mail, user.username)) orelse continue;
         defer root.close(io);
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -139,7 +141,7 @@ const Pending = struct {
 fn next(a: Allocator, db: *Database, now: i64) !?Pending {
     const stmt = try db.prepare(
         \\SELECT p.id,u.username,p.folder,p.basename,p.short_root FROM mail_search_pending p
-        \\JOIN users u ON u.id=p.user_id WHERE p.retry_at<=?1 ORDER BY p.id LIMIT 1
+        \\JOIN users u ON u.id=p.user_id WHERE p.retry_at<=?1 ORDER BY p.retry_at ASC, p.id ASC LIMIT 1
     );
     defer stmt.finalize();
     try stmt.bind(1, now);
@@ -159,10 +161,23 @@ fn next(a: Allocator, db: *Database, now: i64) !?Pending {
 pub fn reconcileOne(a: Allocator, db: *Database, now: i64) !bool {
     const row = (try next(a, db, now)) orelse return false;
     reconcile(a, db, row) catch |err| {
+        // Dead-letter permanently invalid path/folder rows so a single poison
+        // entry cannot keep search bypassed indefinitely for the mailbox.
+        const is_permanent = switch (err) {
+            error.InvalidMaildirPath, error.InvalidFolderName, error.InvalidPath => true,
+            else => false,
+        };
+        if (is_permanent) {
+            const drop = try db.prepare("DELETE FROM mail_search_pending WHERE id=?1");
+            defer drop.finalize();
+            try drop.bind(1, row.id);
+            _ = try drop.step();
+            return true;
+        }
         const retry = try db.prepare("UPDATE mail_search_pending SET retry_at=?2 WHERE id=?1");
         defer retry.finalize();
         try retry.bind(1, row.id);
-        try retry.bind(2, now + 5);
+        try retry.bind(2, now + 15);
         _ = try retry.step();
         return err;
     };

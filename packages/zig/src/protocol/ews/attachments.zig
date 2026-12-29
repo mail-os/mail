@@ -21,16 +21,28 @@ pub fn id() [32]u8 {
 
 pub fn decode(a: std.mem.Allocator, raw: []const u8, limit: usize) ![]const u8 {
     const space = " \t\r\n";
+    // Bound encoded length before allocating compact buffer: 4 Base64 chars -> 3 bytes.
+    const max_encoded = std.math.mul(usize, (limit / 3) + 2, 4) catch std.math.maxInt(usize);
+    var compact: std.ArrayList(u8) = .empty;
+    defer compact.deinit(a);
+
     var encoded = raw;
     if (std.mem.indexOfAny(u8, raw, space) != null) {
-        var compact: std.ArrayList(u8) = .empty;
-        for (raw) |byte| if (std.mem.indexOfScalar(u8, space, byte) == null) try compact.append(a, byte);
+        for (raw) |byte| {
+            if (std.mem.indexOfScalar(u8, space, byte) == null) {
+                if (compact.items.len >= max_encoded) return error.MessageTooLarge;
+                try compact.append(a, byte);
+            }
+        }
         encoded = compact.items;
+    } else if (encoded.len > max_encoded) {
+        return error.MessageTooLarge;
     }
     const decoder = std.base64.standard.Decoder;
     const size = decoder.calcSizeForSlice(encoded) catch return error.InvalidBase64;
     if (size > limit) return error.MessageTooLarge;
     const bytes = try a.alloc(u8, size);
+    errdefer a.free(bytes);
     decoder.decode(bytes, encoded) catch return error.InvalidBase64;
     return bytes;
 }

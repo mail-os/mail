@@ -185,7 +185,9 @@ pub fn indexRawMessage(allocator: std.mem.Allocator, username: []const u8, mailb
     try putHeader(&doc, "sender", unfolded.get("From") orelse "", .addresses);
     try putHeader(&doc, "recipients", unfolded.get("To") orelse "", .addresses);
     try putHeader(&doc, "subject", unfolded.get("Subject") orelse "", .text);
-    try doc.putString("body", body[0..@min(body.len, max_indexed_body)]);
+    const clean_body = try sanitizeUtf8Truncated(allocator, body, max_indexed_body);
+    defer allocator.free(clean_body);
+    try doc.putString("body", clean_body);
     try doc.putInt("date", filenameTimestampSecs(base));
     const json = try doc.toOwned();
     defer allocator.free(json);
@@ -410,15 +412,59 @@ fn appendEscapedFilterValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8
     }
 }
 
+/// Sanitize arbitrary MIME bytes into valid UTF-8 truncated cleanly at a
+/// codepoint boundary <= max_bytes so Typesense JSON ingestion never rejects
+/// malformed or mid-sequence-truncated messages with HTTP 400.
+fn sanitizeUtf8Truncated(allocator: std.mem.Allocator, input: []const u8, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        const b = input[i];
+        if (b == 0) {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            if (out.items.len + 1 > max_bytes) break;
+            try out.append(allocator, b);
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+        if (seq_len != 0 and i + seq_len <= input.len) {
+            const slice = input[i .. i + seq_len];
+            if (std.unicode.utf8Decode(slice)) |_| {
+                if (out.items.len + seq_len > max_bytes) break;
+                try out.appendSlice(allocator, slice);
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        // Invalid UTF-8 byte: replace with U+FFFD if it fits, else stop
+        const repl = "\xEF\xBF\xBD";
+        if (out.items.len + repl.len > max_bytes) break;
+        try out.appendSlice(allocator, repl);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn putHeader(doc: *se.DocBuilder, name: []const u8, unfolded_value: []const u8, kind: enum { text, addresses }) !void {
-    if (std.mem.indexOf(u8, unfolded_value, "=?") == null) return doc.putString(name, unfolded_value);
+    if (std.mem.indexOf(u8, unfolded_value, "=?") == null) {
+        const clean = try sanitizeUtf8Truncated(doc.allocator, unfolded_value, 8192);
+        defer doc.allocator.free(clean);
+        return doc.putString(name, clean);
+    }
     const decoded = try doc.allocator.alloc(u8, unfolded_value.len * 3);
     defer doc.allocator.free(decoded);
     const value = switch (kind) {
         .text => mime.decodeWords(unfolded_value, decoded).text,
         .addresses => decodeAddressNames(unfolded_value, decoded),
     };
-    try doc.putString(name, value);
+    const clean = try sanitizeUtf8Truncated(doc.allocator, value, 8192);
+    defer doc.allocator.free(clean);
+    try doc.putString(name, clean);
 }
 
 fn decodeAddressNames(value: []const u8, out: []u8) []const u8 {
@@ -474,8 +520,9 @@ fn decodeDisplayPhrase(value: []const u8, out: []u8) usize {
 fn filenameTimestampSecs(base: []const u8) i64 {
     var end: usize = 0;
     while (end < base.len and base[end] >= '0' and base[end] <= '9') end += 1;
-    const ms = std.fmt.parseInt(i64, base[0..end], 10) catch return 0;
-    return @divTrunc(ms, 1000);
+    const stamp = std.fmt.parseInt(i64, base[0..end], 10) catch return 0;
+    // Maildir filenames may lead with Unix seconds (10 digits) or milliseconds (13 digits).
+    return if (stamp > 9_999_999_999) @divTrunc(stamp, 1000) else stamp;
 }
 
 // =============================================================================
@@ -534,7 +581,8 @@ test "search documents decode display names without losing addresses" {
     const json = try doc.toOwned();
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings("{\"sender\":\"Café <=?UTF-8?Q?literal?=@example.test>\",\"recipients\":\"Team: Café <two@example.test>, =?UTF-8?Q?literal?=@example.test;\",\"subject\":\"Plain subject\"}", json);
-    try std.testing.expectEqual(@as(i64, 1781094), filenameTimestampSecs("1781094896.eml"));
+    try std.testing.expectEqual(@as(i64, 1781094896), filenameTimestampSecs("1781094896.eml"));
+    try std.testing.expectEqual(@as(i64, 1781094896), filenameTimestampSecs("1781094896123_abc.eml"));
 }
 
 test "encoded-looking text in quoted address phrases stays literal" {
