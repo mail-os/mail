@@ -211,7 +211,10 @@ def run(binary, previous):
             for entry in result["entries"]:
                 change(owner, vendor, "remove", entry=entry["id"], revision=entry["revision"])
             assert get_tools(owner, follow)["entries"] == []
-            call(owner, COLLECTIONS, {"action": "delete", "id": collection["id"], "revision": renamed["revision"]}, method="POST")
+            # Membership changes advance the collection, so an older copy cannot delete it.
+            call(owner, COLLECTIONS, {"action": "delete", "id": collection["id"], "revision": renamed["revision"]}, method="POST", status=409)
+            current, = [row for row in call(owner, COLLECTIONS)["items"] if row["id"] == collection["id"]]
+            call(owner, COLLECTIONS, {"action": "delete", "id": collection["id"], "revision": current["revision"]}, method="POST")
             call(owner, "messages?" + urlencode({"collection": collection["id"]}), status=404)
             assert listing(owner, folder="*")["total"] == 3
             print("Verified private organization survives restart, move and partial deletion, then supports clean removal.")
