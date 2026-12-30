@@ -2,15 +2,28 @@ import { describe, expect, test } from 'bun:test'
 import {
   buildReplyDraft,
   computeInboxHealthScore,
+  createAddressBookContact,
+  createEmptyDraft,
+  decideSenderReview,
+  draftChanged,
   extractReadableBody,
+  fetchMessages,
+  fetchUpcomingCalendarEvents,
   filterAndSortMessages,
   formatBytes,
   formatCount,
+  formatEventStart,
   formatRelativeDate,
   htmlToReadableText,
+  MailClientError,
+  openMailDraft,
   parseRecipientList,
   parseSenderDisplay,
   readEventText,
+  saveMailDraft,
+  sendMailMessage,
+  sendWasRefused,
+  updateMessageAttention,
 } from '../resources/native/mail-client'
 import type { MailMessageDetail, MailMessageSummary } from '../resources/native/mail-types'
 
@@ -143,5 +156,74 @@ describe('mail desktop client utilities', () => {
     expect(filterAndSortMessages(items, { query: 'invoice' }).map(m => m.uid)).toEqual([1])
     expect(filterAndSortMessages(items, { sort: 'oldest' }).map(m => m.uid)).toEqual([1, 2])
     expect(filterAndSortMessages(items, { sort: 'unreadFirst' }).map(m => m.uid)).toEqual([2, 1])
+  })
+})
+
+describe('mail desktop requests', () => {
+  function recorder(reply: (path: string) => Response | Promise<Response> = () => Response.json({ ok: true })) {
+    const calls: Array<{ path: string, method: string, match: string | null, body: any }> = []
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input).replace(/^https?:\/\/[^/]+/, '')
+      calls.push({ path, method: init?.method || 'GET', match: new Headers(init?.headers).get('if-match'), body: init?.body ? JSON.parse(String(init.body)) : null })
+      return reply(path)
+    }) as typeof fetch
+    return { calls, fetcher }
+  }
+  const message = { uid: 9, folder: 'INBOX', reference: 'ref-9', revision: '"rev-9"' }
+
+  test('sends without leftover recipient text and keeps one id across retries', async () => {
+    const { calls, fetcher } = recorder()
+    const draft = { ...createEmptyDraft(), to: '"Doe, Jane" <jane@example.test>, bob@example.test', subject: 'Hi', body: 'Hello' }
+    await sendMailMessage(draft, { sendId: 'one-id', delaySeconds: 5 }, fetcher)
+    await sendMailMessage(draft, { sendId: 'one-id' }, fetcher)
+    expect(calls.map(call => call.body.sendId)).toEqual(['one-id', 'one-id'])
+    expect(calls[0]!.body.to).toEqual(['jane@example.test', 'bob@example.test'])
+    expect(calls[0]!.body.recipientInputs).toEqual({ to: '', cc: '', bcc: '' })
+    expect(sendMailMessage({ ...draft, cc: 'unfinished' }, { sendId: 'x' }, fetcher)).rejects.toThrow('Check this email address: unfinished')
+    expect(sendWasRefused(new MailClientError('no', 400, 'bad'))).toBe(true)
+    expect(sendWasRefused(new MailClientError('down', 502, 'upstream_unreachable'))).toBe(false)
+    expect(sendWasRefused(new TypeError('network'))).toBe(false)
+  })
+
+  test('resuming a saved draft keeps its identity, attachments and formatting', async () => {
+    const saved = { to: ['jane@example.test'], cc: [], bcc: [], subject: 'Report', text: 'Body', html: '<b>Body</b>', inReplyTo: '<a@x>', references: '<a@x>', recipientInputs: { to: 'half', cc: '', bcc: '' }, attachments: [{ filename: 'q4.pdf', contentType: 'application/pdf', uploadId: 'up-1' }], replyContext: null, senderId: '12' }
+    const { calls, fetcher } = recorder(path => path.includes('/drafts?') ? Response.json({ draftId: 'draft-1', revision: 3, uid: 9, state: 'saved', message: saved }) : Response.json({ ok: true, uid: 9, draftId: 'draft-1', revision: 4 }))
+    const draft = await openMailDraft(message as MailMessageDetail, fetcher)
+    expect(draft.to).toBe('jane@example.test, half')
+    await saveMailDraft(draft, fetcher)
+    await saveMailDraft({ ...draft, body: 'Changed' }, fetcher)
+    expect(calls[1]!.body).toMatchObject({ draftId: 'draft-1', draftRevision: 3, draftUid: 9, to: ['jane@example.test'], recipientInputs: { to: 'half' }, html: '<b>Body</b>', senderId: '12', attachments: saved.attachments })
+    expect(calls[2]!.body).toMatchObject({ text: 'Changed', html: '', attachments: saved.attachments })
+    expect(draftChanged(draft, draft)).toBe(false)
+    expect(draftChanged({ ...draft, body: 'Changed' }, draft)).toBe(true)
+  })
+
+  test('a draft from another app opens as text, but not when that would drop its attachments', async () => {
+    const { fetcher } = recorder(() => Response.json({ message: 'Not found' }, { status: 404 }))
+    const detail = { ...message, to: 'a@example.test', subject: 'S', text: 'T', html: '', attachments: [] } as unknown as MailMessageDetail
+    expect(await openMailDraft(detail, fetcher)).toMatchObject({ to: 'a@example.test', body: 'T', draftUid: 9, draftId: null })
+    expect(openMailDraft({ ...detail, attachments: [{ filename: 'f', content_type: 'x/y', size: 1 }] }, fetcher)).rejects.toThrow('attachments from another mail app')
+  })
+
+  test('attention, sender review, contacts, filters and calendar follow the server contract', async () => {
+    const { calls, fetcher } = recorder()
+    await updateMessageAttention(message, { kind: 'snoozed', enabled: true, deadline: 1_800_000_000 }, fetcher)
+    expect(calls.at(-1)).toMatchObject({ method: 'PUT', match: '"rev-9"', body: { reference: 'ref-9', kind: 'snoozed', enabled: true, deadline: 1_800_000_000 } })
+    await decideSenderReview({ reference: 'ref-9', revision: '"rev-9"', verified: false, rule_revision: 2 }, 'allow', fetcher)
+    expect(calls.at(-1)).toMatchObject({ match: '"rev-9"', body: { action: 'allow', reference: 'ref-9', apply_to_sender: false, rule_revision: 2 } })
+    await createAddressBookContact({ name: 'Ada', email: 'ada@example.test' }, fetcher)
+    expect(calls.at(-1)).toMatchObject({ path: '/__desktop/mail/api/address-book', body: { kind: 'contact', name: 'Ada', emails: ['ada@example.test'], note: '' } })
+    expect(Object.keys(calls.at(-1)!.body)).not.toContain('book')
+    await fetchMessages({ flagged: true, unread: true, attachments: true }, fetcher)
+    expect(calls.at(-1)!.path).toContain('unread=true&flagged=true&attachments=true')
+    await fetchUpcomingCalendarEvents(fetcher)
+    expect(calls.at(-1)!.path).toMatch(/start=\d{10}&end=\d{10}$/)
+  })
+
+  test('shows when a coming event starts', () => {
+    const now = new Date(2026, 11, 29, 9).getTime()
+    expect(formatEventStart({ start: new Date(2026, 11, 29, 15).getTime() / 1000, all_day: false }, now)).toMatch(/^Today 3:00\sPM$/)
+    expect(formatEventStart({ start: new Date(2026, 11, 30, 8, 30).getTime() / 1000, all_day: false }, now)).toMatch(/^Tomorrow 8:30\sAM$/)
+    expect(formatEventStart({ start: Date.UTC(2027, 0, 1) / 1000, all_day: true }, now)).toBe('Fri, Jan 1')
   })
 })

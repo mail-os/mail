@@ -11,6 +11,7 @@ import type {
   MailComposeDraft,
   MailContact,
   MailDesktopSettings,
+  MailDraftDocument,
   MailFolder,
   MailInboxRule,
   MailInboxRulesResponse,
@@ -19,6 +20,7 @@ import type {
   MailMessageRef,
   MailMessageSummary,
   MailOutboxPage,
+  MailSenderReviewItem,
   MailSenderReviewPage,
   MailSenderReviewStatus,
   ParsedSender,
@@ -184,15 +186,15 @@ export async function fetchMessages(
   if (options.q?.trim())
     params.set('q', options.q.trim())
   if (options.unread)
-    params.set('unread', '1')
+    params.set('unread', 'true')
   if (options.flagged)
-    params.set('flagged', '1')
+    params.set('flagged', 'true')
   if (options.attachments)
-    params.set('attachments', '1')
+    params.set('attachments', 'true')
   if (options.attention)
     params.set('attention', options.attention)
-  if (options.conversations !== false)
-    params.set('conversations', '1')
+  if (options.conversations)
+    params.set('conversations', 'true')
   return requestJson<MailMessagePage>(`/__desktop/mail/api/messages?${params.toString()}`, { method: 'GET' }, fetcher)
 }
 
@@ -231,31 +233,122 @@ export async function undoBulkAction(undoId: string, fetcher?: typeof fetch): Pr
   }, fetcher)
 }
 
+export type MailAttentionKind = 'follow_up' | 'saved' | 'muted' | 'snoozed' | 'reminders'
+
+/** Turn one attention mark on or off. Snoozing needs a deadline in Unix seconds. */
 export async function updateMessageAttention(
   ref: MailMessageRef,
-  patch: Partial<{ follow_up: boolean, saved: boolean, muted: boolean, snooze_until: number | null, remind_at: number | null }>,
+  change: { kind: MailAttentionKind, enabled: boolean, deadline?: number },
   fetcher?: typeof fetch,
 ): Promise<MailAttentionStatus> {
+  if (!ref.reference || !ref.revision)
+    throw new MailClientError('Refresh the message list and try again.', 409, 'message_changed')
   return requestJson<MailAttentionStatus>('/__desktop/mail/api/attention', {
     method: 'PUT',
-    body: JSON.stringify({
-      uid: ref.uid,
-      folder: ref.folder,
-      ...(ref.reference ? { reference: ref.reference } : {}),
-      ...patch,
-    }),
+    headers: { 'If-Match': ref.revision },
+    body: JSON.stringify({ reference: ref.reference, kind: change.kind, enabled: change.enabled, deadline: change.deadline ?? 0 }),
   }, fetcher)
+}
+
+function draftRequest(draft: MailComposeDraft, text = draft.body): Record<string, unknown> {
+  // Keep what a saved draft holds beyond the fields shown here: attachments,
+  // sender, shared reply. Its formatted copy only matches unedited text.
+  return {
+    ...draft.saved,
+    to: parseRecipientList(draft.to),
+    cc: parseRecipientList(draft.cc),
+    bcc: parseRecipientList(draft.bcc),
+    recipientLabels: undefined,
+    text,
+    html: draft.saved && draft.saved.text === text ? draft.saved.html : '',
+    inReplyTo: draft.inReplyTo,
+    references: draft.references,
+    draftUid: draft.draftUid,
+    draftId: draft.draftId,
+    draftRevision: draft.draftRevision,
+    attachments: draft.saved?.attachments ?? [],
+    replyContext: draft.replyContext,
+  }
+}
+
+/** Split a recipient field, leaving commas inside quoted names alone. */
+function recipientEntries(input: string): string[] {
+  return (input.match(/(?:"[^"]*"|[^,;\n])+/g) ?? []).map(part => part.trim())
+}
+
+function unfinishedRecipients(input: string): string {
+  return recipientEntries(input).filter(part => part && !part.includes('@')).join(', ')
+}
+
+/** Whether closing the composer would lose something typed since `before`. */
+export function draftChanged(draft: MailComposeDraft, before: MailComposeDraft): boolean {
+  return (['to', 'cc', 'bcc', 'subject', 'body'] as const).some(field => draft[field] !== before[field])
+}
+
+export async function openMailDraft(message: MailMessageDetail, fetcher?: typeof fetch): Promise<MailComposeDraft> {
+  const empty = createEmptyDraft()
+  let document: MailDraftDocument
+  try {
+    document = await requestJson<MailDraftDocument>(`/__desktop/mail/api/drafts?uid=${message.uid}`, { method: 'GET' }, fetcher)
+  }
+  catch (err) {
+    if (!(err instanceof MailClientError) || err.status !== 404)
+      throw err
+    // Written by another mail app, so the server only has the message itself.
+    if (message.attachments?.length)
+      throw new MailClientError('This draft has attachments from another mail app. Open it in webmail to keep them.', 409, 'draft_attachments')
+    return {
+      ...empty,
+      to: message.to || '',
+      cc: message.cc || '',
+      bcc: message.bcc || '',
+      subject: message.subject || '',
+      body: message.text || message.html ? extractReadableBody(message) : '',
+      inReplyTo: message.in_reply_to || '',
+      references: message.references || '',
+      draftUid: message.uid,
+    }
+  }
+  if (document.state !== 'saved')
+    throw new MailClientError('This draft is already queued for sending. Cancel it in the Outbox before editing.', 409, 'draft_queued')
+  const saved = document.message
+  const field = (name: 'to' | 'cc' | 'bcc') => [...saved[name], saved.recipientInputs?.[name] ?? ''].filter(Boolean).join(', ')
+  return {
+    ...empty,
+    to: field('to'),
+    cc: field('cc'),
+    bcc: field('bcc'),
+    subject: saved.subject,
+    body: saved.text,
+    inReplyTo: saved.inReplyTo,
+    references: saved.references,
+    draftUid: document.uid,
+    draftId: document.draftId,
+    draftRevision: document.revision,
+    replyContext: saved.replyContext,
+    saved,
+  }
+}
+
+/** One per message. Repeating a send with the same id cannot send it twice. */
+export function newSendId(): string {
+  return crypto.randomUUID()
+}
+
+/** Only a definite refusal ends a send; after anything else it may be queued. */
+export function sendWasRefused(err: unknown): boolean {
+  return err instanceof MailClientError && err.status < 500
 }
 
 export async function sendMailMessage(
   draft: MailComposeDraft,
-  options: { delaySeconds?: number, signature?: string } = {},
+  options: { sendId: string, delaySeconds?: number, signature?: string },
   fetcher?: typeof fetch,
 ): Promise<{ id?: string, state?: string, message_id?: string }> {
-  const to = parseRecipientList(draft.to)
-  const cc = parseRecipientList(draft.cc)
-  const bcc = parseRecipientList(draft.bcc)
-  if (to.length === 0 && cc.length === 0 && bcc.length === 0)
+  const unfinished = [draft.to, draft.cc, draft.bcc].map(unfinishedRecipients).filter(Boolean).join(', ')
+  if (unfinished)
+    throw new MailClientError(`Check this email address: ${unfinished}`, 400, 'invalid_recipient')
+  if (![draft.to, draft.cc, draft.bcc].some(field => parseRecipientList(field).length > 0))
     throw new MailClientError('Add at least one recipient before sending.', 400, 'missing_recipients')
 
   const sig = options.signature?.trim()
@@ -266,22 +359,12 @@ export async function sendMailMessage(
   return requestJson('/__desktop/mail/api/compose', {
     method: 'POST',
     body: JSON.stringify({
-      to,
-      cc,
-      bcc,
+      ...draftRequest(draft, fullText),
       subject: draft.subject.trim() || '(no subject)',
-      text: fullText,
-      html: '',
-      inReplyTo: draft.inReplyTo,
-      references: draft.references,
-      draftUid: draft.draftUid,
-      draftId: draft.draftId,
-      draftRevision: draft.draftRevision,
-      saveToken: `desktop-${Date.now()}`,
-      recipientInputs: { to: draft.to, cc: draft.cc, bcc: draft.bcc },
-      attachments: [],
-      replyContext: draft.replyContext,
-      sendId: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      saveToken: '',
+      recipientInputs: { to: '', cc: '', bcc: '' },
+      sendId: options.sendId,
+      scheduleAt: undefined,
       delaySeconds: options.delaySeconds ?? 0,
     }),
   }, fetcher)
@@ -294,21 +377,10 @@ export async function saveMailDraft(
   return requestJson('/__desktop/mail/api/drafts', {
     method: 'POST',
     body: JSON.stringify({
-      to: parseRecipientList(draft.to),
-      cc: parseRecipientList(draft.cc),
-      bcc: parseRecipientList(draft.bcc),
+      ...draftRequest(draft),
       subject: draft.subject,
-      text: draft.body,
-      html: '',
-      inReplyTo: draft.inReplyTo,
-      references: draft.references,
-      draftUid: draft.draftUid,
-      draftId: draft.draftId,
-      draftRevision: draft.draftRevision,
       saveToken: `draft-${Date.now()}`,
-      recipientInputs: { to: draft.to, cc: draft.cc, bcc: draft.bcc },
-      attachments: [],
-      replyContext: draft.replyContext,
+      recipientInputs: { to: unfinishedRecipients(draft.to), cc: unfinishedRecipients(draft.cc), bcc: unfinishedRecipients(draft.bcc) },
     }),
   }, fetcher)
 }
@@ -330,16 +402,19 @@ export async function fetchSenderReview(view: 'pending' | 'declined' | 'decision
 }
 
 export async function decideSenderReview(
-  input: { author: string, verified: boolean, action: 'allow' | 'decline' | 'recover' | 'reset', ruleRevision?: number },
+  item: Pick<MailSenderReviewItem, 'reference' | 'revision' | 'verified' | 'rule_revision'>,
+  action: 'allow' | 'decline' | 'recover',
   fetcher?: typeof fetch,
-): Promise<{ ok: boolean }> {
+): Promise<MailSenderReviewStatus> {
   return requestJson('/__desktop/mail/api/sender-review/decision', {
     method: 'POST',
+    headers: { 'If-Match': item.revision },
     body: JSON.stringify({
-      author: input.author,
-      verified: input.verified,
-      action: input.action,
-      ...(typeof input.ruleRevision === 'number' ? { rule_revision: input.ruleRevision } : {}),
+      action,
+      reference: item.reference,
+      // An unverified address could be anyone, so that only covers the message.
+      apply_to_sender: item.verified && action !== 'recover',
+      rule_revision: item.rule_revision,
     }),
   }, fetcher)
 }
@@ -372,10 +447,10 @@ export async function createAddressBookContact(
   input: { name: string, email: string, note?: string, book?: string },
   fetcher?: typeof fetch,
 ): Promise<unknown> {
-  return requestJson('/__desktop/mail/api/address-book', {
+  const book = input.book ? `?book=${encodeURIComponent(input.book)}` : ''
+  return requestJson(`/__desktop/mail/api/address-book${book}`, {
     method: 'POST',
     body: JSON.stringify({
-      book: input.book || 'default',
       kind: 'contact',
       name: input.name.trim(),
       emails: [input.email.trim()],
@@ -386,11 +461,10 @@ export async function createAddressBookContact(
 
 export async function fetchUpcomingCalendarEvents(fetcher?: typeof fetch): Promise<MailCalendarEvent[]> {
   try {
-    const now = new Date()
-    const start = now.toISOString()
-    const end = new Date(now.getTime() + 7 * 86_400_000).toISOString()
+    const start = Math.floor(Date.now() / 1000)
+    const end = start + 7 * 86_400
     const data = await requestJson<{ events?: MailCalendarEvent[] }>(
-      `/__desktop/mail/api/calendar-events?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`,
+      `/__desktop/mail/api/calendar-events?start=${start}&end=${end}`,
       { method: 'GET' },
       fetcher,
     )
@@ -412,10 +486,7 @@ export async function openMailAttachment(
 }
 
 export function parseRecipientList(input: string): string[] {
-  const raw = String(input || '')
-    .split(/[,;\n]+/)
-    .map(part => part.trim())
-    .filter(Boolean)
+  const raw = recipientEntries(String(input || '')).filter(Boolean)
   const seen = new Set<string>()
   const out: string[] = []
   for (const entry of raw) {
@@ -618,6 +689,20 @@ export function formatRelativeDate(input: string | number | null | undefined, no
   return date.toLocaleDateString('en-US', sameYear
     ? { month: 'short', day: 'numeric' }
     : { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
+/** When a coming event starts, such as "Today 3:00 PM" or "Fri, Jan 1". */
+export function formatEventStart(event: Pick<MailCalendarEvent, 'start' | 'all_day'>, nowMs = Date.now()): string {
+  const start = new Date(event.start * 1000)
+  // All-day events are stored as midnight UTC of their date.
+  const zone = event.all_day ? { timeZone: 'UTC' } : {}
+  const key = (date: Date, options = {}) => date.toLocaleDateString('en-US', options)
+  const day = key(start, zone) === key(new Date(nowMs))
+    ? 'Today'
+    : key(start, zone) === key(new Date(nowMs + 86_400_000))
+      ? 'Tomorrow'
+      : start.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', ...zone })
+  return event.all_day ? day : `${day} ${start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`
 }
 
 export function formatBytes(bytes: number): string {

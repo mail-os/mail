@@ -204,7 +204,14 @@ export class MailAccountStore {
       }
       return { activeAccountId, accounts, settings }
     }
-    catch {
+    catch (err) {
+      // Set a damaged file aside: the next save would replace it for good.
+      if (err instanceof SyntaxError) {
+        try {
+          renameSync(this.filePath, `${this.filePath}.damaged`)
+        }
+        catch {}
+      }
       return emptyState()
     }
   }

@@ -474,6 +474,9 @@ export function createMailDesktopAgentHandler(options: MailDesktopAgentOptions =
       const contentType = req.headers.get('content-type')
       if (contentType)
         forwardHeaders.set('Content-Type', contentType)
+      const revision = req.headers.get('if-match')
+      if (revision)
+        forwardHeaders.set('If-Match', revision)
 
       let bodyBytes: ArrayBuffer | undefined
       if (req.method !== 'GET' && req.method !== 'HEAD') {

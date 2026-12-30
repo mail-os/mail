@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -41,7 +41,7 @@ describe('mail desktop accounts and proxy agent', () => {
   })
 
   test('signs in, persists cookies securely, and proxies authenticated /webmail/* calls', async () => {
-    const upstreamCalls: Array<{ url: string, method: string, cookie: string | null, account: string | null }> = []
+    const upstreamCalls: Array<{ url: string, method: string, cookie: string | null, account: string | null, match: string | null }> = []
 
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const targetUrl = String(input)
@@ -51,6 +51,7 @@ describe('mail desktop accounts and proxy agent', () => {
         method: init?.method || 'GET',
         cookie: headers.get('cookie'),
         account: headers.get('x-webmail-account'),
+        match: headers.get('if-match'),
       })
 
       if (targetUrl === 'https://mail.stacksjs.com/webmail/auth/login') {
@@ -112,6 +113,14 @@ describe('mail desktop accounts and proxy agent', () => {
     const folderCall = upstreamCalls.find(c => c.url.endsWith('/webmail/api/folders'))
     expect(folderCall?.cookie).toBe('webmail_session=sess_tok_42')
     expect(folderCall?.account).toBe(encodeURIComponent('chris@stacksjs.com'))
+
+    // The server refuses a change without the revision it applies to.
+    await handler(new Request('http://127.0.0.1:47910/__desktop/mail/api/attention', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'If-Match': '"rev-1"' },
+      body: '{}',
+    }))
+    expect(upstreamCalls.at(-1)?.match).toBe('"rev-1"')
 
     // 3. Update desktop settings
     const settingsRes = await handler(new Request('http://127.0.0.1:47910/__desktop/settings', {
@@ -205,5 +214,15 @@ describe('mail desktop accounts and proxy agent', () => {
 
     const proxyRedirect = await handler(new Request('http://127.0.0.1:47910/__desktop/mail/api/folders'))
     expect(proxyRedirect?.status).toBe(502)
+  })
+
+  test('sets a damaged accounts file aside instead of overwriting it', () => {
+    writeFileSync(storePath, '{"accounts": [')
+    const store = new MailAccountStore(storePath)
+    const state = store.load()
+    expect(state.accounts).toEqual([])
+    store.save(state)
+    expect(readFileSync(`${storePath}.damaged`, 'utf8')).toBe('{"accounts": [')
+    expect(store.load().accounts).toEqual([])
   })
 })

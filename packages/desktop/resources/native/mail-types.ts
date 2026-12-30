@@ -215,12 +215,12 @@ export interface MailAddressBookResponse {
 
 export interface MailCalendarEvent {
   uid: string
-  calendar: string
   summary: string
-  start: string
-  end: string
-  location?: string
-  allDay?: boolean
+  /** Unix seconds. */
+  start: number
+  end: number | null
+  location?: string | null
+  all_day: boolean
 }
 
 export interface MailComposeDraft {
@@ -236,7 +236,26 @@ export interface MailComposeDraft {
   draftId: string | null
   draftRevision: number
   replyContext: MailMessageRef | null
+  /** The saved draft this continues, including the parts this app cannot edit. */
+  saved?: MailSavedDraft | null
 }
+
+export interface MailSavedDraft {
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  text: string
+  html: string
+  inReplyTo: string
+  references: string
+  recipientInputs?: { to?: string, cc?: string, bcc?: string }
+  attachments: Array<{ filename: string, contentType: string, uploadId?: string, size?: number }>
+  replyContext: MailMessageRef | null
+  [field: string]: unknown
+}
+
+export interface MailDraftDocument { draftId: string, revision: number, uid: number, state: string, message: MailSavedDraft }
 
 export interface ParsedSender {
   name: string

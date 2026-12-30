@@ -38,7 +38,12 @@ import {
   filterAndSortMessages,
   formatBytes,
   formatCount,
+  draftChanged,
+  formatEventStart,
   formatRelativeDate,
+  newSendId,
+  openMailDraft,
+  sendWasRefused,
   MailClientError,
   openMailAttachment,
   parseSenderDisplay,
@@ -600,13 +605,15 @@ async function markAllVisibleRead(): Promise<void> {
 
 async function setAttentionFlag(
   msg: MailMessageSummary | null,
-  patch: { follow_up?: boolean, saved?: boolean, snooze_until?: number | null },
+  change: { kind: 'follow_up' | 'saved' | 'snoozed', enabled: boolean, deadline?: number },
   label: string,
 ): Promise<void> {
   if (!msg)
     return
   try {
-    await updateMessageAttention(msg, patch)
+    // Opening a message marks it read, which changes the revision the server
+    // checks, so ask for the current one.
+    await updateMessageAttention(await fetchMessageDetail(msg), change)
     setFeedback(label)
     if (activeSection() === 'attention')
       await loadAttentionTab(attentionTab())
@@ -637,11 +644,43 @@ async function handleOpenAttachment(index: number, filename: string): Promise<vo
 }
 
 // Composer helpers
-function openNewCompose(prefillTo = '', prefillSubject = ''): void {
+let composeBaseline = createEmptyDraft()
+let composeSendId = newSendId()
+let quickReplySend = { key: '', id: '' }
+
+function installDraft(draft: MailComposeDraft): void {
+  composeBaseline = draft
+  composeSendId = newSendId()
+  composeDraft.set(draft)
+}
+
+// Closing the composer keeps what was typed. Before something else replaces
+// it, it goes to Drafts; if that fails the composer comes back.
+async function settleCompose(): Promise<boolean> {
+  if (composeBusy())
+    return false
+  if (!draftChanged(composeDraft(), composeBaseline))
+    return true
+  await handleSaveDraft()
+  if (!composeError())
+    return true
+  composeOpen.set(true)
+  activeSection.set('inbox')
+  return false
+}
+
+async function openNewCompose(prefillTo = '', prefillSubject = ''): Promise<void> {
+  if (!prefillTo && !prefillSubject && draftChanged(composeDraft(), composeBaseline)) {
+    composeOpen.set(true)
+    activeSection.set('inbox')
+    return
+  }
+  if (!(await settleCompose()))
+    return
   const draft = createEmptyDraft()
   draft.to = prefillTo
   draft.subject = prefillSubject
-  composeDraft.set(draft)
+  installDraft(draft)
   composeError.set('')
   showCcBcc.set(false)
   contactSuggestions.set([])
@@ -649,12 +688,12 @@ function openNewCompose(prefillTo = '', prefillSubject = ''): void {
   activeSection.set('inbox')
 }
 
-function openReplyCompose(mode: 'reply' | 'replyAll' | 'forward'): void {
+async function openReplyCompose(mode: 'reply' | 'replyAll' | 'forward'): Promise<void> {
   const detail = selectedDetail()
-  if (!detail)
+  if (!detail || !(await settleCompose()))
     return
   const draft = buildReplyDraft(detail, mode, activeAccount()?.email || '')
-  composeDraft.set(draft)
+  installDraft(draft)
   showCcBcc.set(Boolean(draft.cc || draft.bcc))
   composeError.set('')
   composeOpen.set(true)
@@ -690,13 +729,11 @@ async function handleSaveDraft(): Promise<void> {
   composeBusy.set(true)
   composeError.set('')
   try {
-    const ack = await saveMailDraft(composeDraft())
-    composeDraft.set({
-      ...composeDraft(),
-      draftUid: ack.uid,
-      draftId: ack.draftId,
-      draftRevision: ack.revision,
-    })
+    const submitted = composeDraft()
+    const ack = await saveMailDraft(submitted)
+    const identity = { draftUid: ack.uid, draftId: ack.draftId, draftRevision: ack.revision }
+    composeBaseline = { ...submitted, ...identity }
+    composeDraft.set({ ...composeDraft(), ...identity })
     setFeedback('Saved to Drafts.')
     void fetchFolders().then(list => folders.set(list)).catch(() => {})
   }
@@ -716,15 +753,18 @@ async function handleSendCompose(): Promise<void> {
   try {
     const sig = activeAccount()?.signature || desktopSettings().defaultSignature || ''
     await sendMailMessage(composeDraft(), {
+      sendId: composeSendId,
       delaySeconds: desktopSettings().undoSendSeconds,
       signature: sig,
     })
     composeOpen.set(false)
-    composeDraft.set(createEmptyDraft())
+    installDraft(createEmptyDraft())
     setFeedback('Message sent.')
     await refreshAll()
   }
   catch (err) {
+    if (sendWasRefused(err))
+      composeSendId = newSendId()
     composeError.set(err instanceof Error ? err.message : 'Failed to send message.')
   }
   finally {
@@ -742,15 +782,22 @@ async function handleQuickReplySend(): Promise<void> {
     const draft = buildReplyDraft(detail, 'reply', activeAccount()?.email || '')
     draft.body = `${body}${draft.body}`
     const sig = activeAccount()?.signature || desktopSettings().defaultSignature || ''
+    const key = `${detail.folder}/${detail.uid}/${body}`
+    if (quickReplySend.key !== key)
+      quickReplySend = { key, id: newSendId() }
     await sendMailMessage(draft, {
+      sendId: quickReplySend.id,
       delaySeconds: desktopSettings().undoSendSeconds,
       signature: sig,
     })
+    quickReplySend = { key: '', id: '' }
     quickReplyText.set('')
     setFeedback('Reply sent.')
     await refreshAll()
   }
   catch (err) {
+    if (sendWasRefused(err))
+      quickReplySend = { key: '', id: '' }
     setFeedback(err instanceof Error ? err.message : 'Could not send reply.')
   }
   finally {
@@ -811,22 +858,12 @@ async function loadSentSection(tab: SentTab): Promise<void> {
 
 async function resumeDraft(msg: MailMessageSummary): Promise<void> {
   try {
-    const detail = await fetchMessageDetail(msg)
-    composeDraft.set({
-      mode: 'new',
-      to: detail.to || '',
-      cc: detail.cc || '',
-      bcc: detail.bcc || '',
-      subject: detail.subject || '',
-      body: extractReadableBody(detail),
-      inReplyTo: detail.in_reply_to || '',
-      references: detail.references || '',
-      draftUid: detail.uid,
-      draftId: null,
-      draftRevision: 0,
-      replyContext: null,
-    })
-    showCcBcc.set(Boolean(detail.cc || detail.bcc))
+    if (!(await settleCompose()))
+      return
+    const draft = await openMailDraft(await fetchMessageDetail(msg))
+    installDraft(draft)
+    composeError.set('')
+    showCcBcc.set(Boolean(draft.cc || draft.bcc))
     composeOpen.set(true)
     activeSection.set('inbox')
   }
@@ -871,12 +908,7 @@ async function loadScreenerAndRules(): Promise<void> {
 
 async function handleSenderDecision(item: MailSenderReviewItem, decision: 'allow' | 'decline'): Promise<void> {
   try {
-    await decideSenderReview({
-      author: item.author || item.envelope_from,
-      verified: item.verified,
-      action: decision,
-      ruleRevision: item.rule_revision,
-    })
+    await decideSenderReview(item, decision)
     setFeedback(decision === 'allow' ? `Allowed ${item.author || item.from}` : `Declined ${item.author || item.from}`)
     await loadScreenerAndRules()
   }
@@ -1035,8 +1067,12 @@ async function handleInlineSignIn(): Promise<void> {
 async function switchAccount(id: string): Promise<void> {
   switcherOpen.set(false)
   accountSearch.set('')
+  // A draft belongs to the account it was written in.
+  if (!(await settleCompose()))
+    return
   try {
     const snap = await selectMailAccount(id)
+    installDraft(createEmptyDraft())
     accounts.set(snap.accounts)
     activeAccountId.set(snap.activeAccountId)
     detailSeq++
@@ -1732,7 +1768,7 @@ onMount(() => {
             </View>
             <View :for="ev in upcomingEvents().slice(0, 4)" :key="ev.uid" class="flex-row items-center justify-between px-[12px] py-[8px] rounded-[10px]" style="background-color: #ffffff0e">
               <Text class="flex-1 font-medium text-[12px]" style="color: #ffffff" :numberOfLines="1" :text="ev.summary" />
-              <Text class="text-[11px]" style="color: #ffffffb8" :text="formatRelativeDate(ev.start)" />
+              <Text class="text-[11px]" style="color: #ffffffb8" :text="formatEventStart(ev)" />
             </View>
           </View>
         </View>
@@ -1998,10 +2034,10 @@ onMount(() => {
                 <Icon :if="selectedMessage()?.flags?.flagged" symbol="star.fill" class="h-[11px] w-[11px]" style="color: #f59e0b" />
                 <Icon :if="!selectedMessage()?.flags?.flagged" symbol="star" class="h-[11px] w-[11px]" style="color: label" />
               </Pressable>
-              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage(), { follow_up: true }, 'Added to Follow Up.')">
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedDetail(), { kind: 'follow_up', enabled: true }, 'Added to Follow Up.')">
                 <Icon symbol="bell.badge" class="h-[11px] w-[11px]" style="color: #fb923c" />
               </Pressable>
-              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedMessage(), { snooze_until: Math.floor(Date.now() / 1000) + 86400 }, 'Snoozed for 24 hours.')">
+              <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="setAttentionFlag(selectedDetail(), { kind: 'snoozed', enabled: true, deadline: Math.floor(Date.now() / 1000) + 86400 }, 'Snoozed for 24 hours.')">
                 <Icon symbol="moon.zzz" class="h-[11px] w-[11px]" style="color: #a78bfa" />
               </Pressable>
               <Pressable class="items-center justify-center px-[8px] h-[26px] border rounded-[6px]" style="border-color: separator" @click="runMessageAction(selectedMessage()?.flags?.seen ? 'unread' : 'read', selectedMessage())">
@@ -2174,10 +2210,10 @@ onMount(() => {
               <Pressable :if="attentionTab() === 'flagged'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="runMessageAction('unflag', msg)">
                 <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Clear'" />
               </Pressable>
-              <Pressable :if="attentionTab() === 'follow_up'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { follow_up: false }, 'Cleared follow-up.')">
+              <Pressable :if="attentionTab() === 'follow_up'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { kind: 'follow_up', enabled: false }, 'Cleared follow-up.')">
                 <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Done'" />
               </Pressable>
-              <Pressable :if="attentionTab() === 'snoozed'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { snooze_until: null }, 'Unsnoozed.')">
+              <Pressable :if="attentionTab() === 'snoozed'" class="items-center justify-center px-[9px] h-[24px] rounded-full" style="background-color: #ffffff20" @click="setAttentionFlag(msg, { kind: 'snoozed', enabled: false }, 'Unsnoozed.')">
                 <Text class="h-[13px] font-semibold text-[10px] text-center" style="color: #ffffff" :text="'Unsnooze'" />
               </Pressable>
               <Text class="text-[11px]" style="color: #ffffffb0" :text="formatRelativeDate(msg.timestamp || msg.date)" />
