@@ -273,7 +273,18 @@ function draftRequest(draft: MailComposeDraft, text = draft.body): Record<string
 
 /** Split a recipient field, leaving commas inside quoted names alone. */
 function recipientEntries(input: string): string[] {
-  return (input.match(/(?:"[^"]*"|[^,;\n])+/g) ?? []).map(part => part.trim())
+  const entries: string[] = []
+  let start = 0
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] === '"')
+      i = Math.max(i, input.indexOf('"', i + 1))
+    else if (',;\n'.includes(input[i]!)) {
+      entries.push(input.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  entries.push(input.slice(start).trim())
+  return entries
 }
 
 function unfinishedRecipients(input: string): string {
