@@ -57,7 +57,11 @@ fn stripQuotes(s: []const u8) []const u8 {
 /// clients is "/", but this server stores folders as flat single-level names,
 /// so a legitimate mailbox name never contains a path separator.
 fn isSafeMailboxName(raw: []const u8) bool {
-    maildir_folders.validateName(stripQuotes(raw)) catch return false;
+    const name = stripQuotes(raw);
+    maildir_folders.validateName(name) catch return false;
+    for ([_][]const u8{ "new", "cur", "tmp" }) |slot| {
+        if (std.ascii.eqlIgnoreCase(name, slot)) return false;
+    }
     return true;
 }
 
@@ -2716,7 +2720,14 @@ pub const ImapSession = struct {
 
     /// Send response
     pub fn sendResponse(self: *ImapSession, tag: []const u8, status: []const u8, message: []const u8) !void {
+        self.replied = true;
         var buf: [4096]u8 = undefined;
+        if (tag.len + status.len + message.len + "  \r\n".len > buf.len) {
+            // COPYUID names every message copied, so a reply can be long.
+            const frame = try std.fmt.allocPrint(self.allocator, "{s} {s} {s}\r\n", .{ tag, status, message });
+            defer self.allocator.free(frame);
+            return self.writeData(frame);
+        }
         var fbs = io_compat.fixedBufferStream(&buf);
         const writer = fbs.writer();
         try writer.print("{s} {s} {s}\r\n", .{ tag, status, message });
@@ -2771,7 +2782,9 @@ pub const ImapSession = struct {
 
     /// Handle LIST command - returns Gmail-style folder listing plus user-created folders.
     /// Supports `*` (all levels) and `%` (current level only) wildcard patterns.
-    fn handleList(self: *ImapSession, tag: []const u8, reference: []const u8, pattern: []const u8) !void {
+    /// `reply` is LIST, or LSUB when that was the command: a client reads only
+    /// the lines named after what it asked.
+    fn handleList(self: *ImapSession, tag: []const u8, reply: []const u8, reference: []const u8, pattern: []const u8) !void {
         _ = reference; // Reference name (usually empty)
 
         if (self.state == .not_authenticated) {
@@ -2782,8 +2795,9 @@ pub const ImapSession = struct {
         // If pattern is empty, return hierarchy delimiter
         const clean_pattern = stripQuotes(pattern);
         if (clean_pattern.len == 0) {
-            try self.sendUntagged("LIST (\\Noselect) \"/\" \"\"");
-            try self.sendResponse(tag, "OK", "LIST completed");
+            var delimiter: [64]u8 = undefined;
+            try self.sendUntagged(try std.fmt.bufPrint(&delimiter, "{s} (\\Noselect) \"/\" \"\"", .{reply}));
+            try self.sendListCompleted(tag, reply);
             return;
         }
 
@@ -2801,13 +2815,13 @@ pub const ImapSession = struct {
             var buf: [512]u8 = undefined;
             var fbs = io_compat.fixedBufferStream(&buf);
             const writer = fbs.writer();
-            try writer.print("LIST ({s}) \"/\" \"{s}\"", .{ attrs, name });
+            try writer.print("{s} ({s}) \"/\" \"{s}\"", .{ reply, attrs, name });
             try self.sendUntagged(fbs.getWritten());
         }
 
         if (!std.mem.eql(u8, self.junk_folder, "Junk") and matchListPattern(clean_pattern, self.junk_folder)) {
             var response: [512]u8 = undefined;
-            try self.sendUntagged(try std.fmt.bufPrint(&response, "LIST (\\HasNoChildren \\Junk) \"/\" \"{s}\"", .{self.junk_folder}));
+            try self.sendUntagged(try std.fmt.bufPrint(&response, "{s} (\\HasNoChildren \\Junk) \"/\" \"{s}\"", .{ reply, self.junk_folder }));
         }
 
         // Scan user-created folders on disk
@@ -2816,15 +2830,20 @@ pub const ImapSession = struct {
             const mail_dir = std.fmt.allocPrint(self.allocator, "mail/{s}", .{local}) catch null;
             if (mail_dir) |md| {
                 defer self.allocator.free(md);
-                self.listUserFolders(md, clean_pattern) catch {};
+                self.listUserFolders(md, reply, clean_pattern) catch {};
             }
         }
 
-        try self.sendResponse(tag, "OK", "LIST completed");
+        try self.sendListCompleted(tag, reply);
+    }
+
+    fn sendListCompleted(self: *ImapSession, tag: []const u8, reply: []const u8) !void {
+        var text: [32]u8 = undefined;
+        try self.sendResponse(tag, "OK", try std.fmt.bufPrint(&text, "{s} completed", .{reply}));
     }
 
     /// Scan the user's mail directory for non-standard folders and list them.
-    fn listUserFolders(self: *ImapSession, mail_dir: []const u8, pattern: []const u8) !void {
+    fn listUserFolders(self: *ImapSession, mail_dir: []const u8, reply: []const u8, pattern: []const u8) !void {
         // Standard folder names that are already listed via GmailFolders
         const standard = [_][]const u8{
             "INBOX",      "Sent",    "Drafts",    "Trash",  "Junk",   "Archive",
@@ -2868,7 +2887,7 @@ pub const ImapSession = struct {
 
             var resp_buf: [512]u8 = undefined;
             var fbs = io_compat.fixedBufferStream(&resp_buf);
-            fbs.writer().print("LIST (\\HasNoChildren) \"/\" \"{s}\"", .{name}) catch continue;
+            fbs.writer().print("{s} (\\HasNoChildren) \"/\" \"{s}\"", .{ reply, name }) catch continue;
             self.sendUntagged(fbs.getWritten()) catch continue;
         }
     }
@@ -4684,7 +4703,7 @@ pub const ImapSession = struct {
                     if (parseImapArg(arg.rest)) |pattern_arg| pattern_arg.value else "*"
                 else
                     "*";
-                try self.handleList(tag, reference, pattern);
+                try self.handleList(tag, "LSUB", reference, pattern);
             },
             .status => {
                 const cmd_end = @intFromPtr(cmd_str.ptr) + cmd_str.len - @intFromPtr(line.ptr);
@@ -5487,8 +5506,14 @@ pub const ImapServer = struct {
 
                 if (session.append_literal_pos >= session.append_literal_size) {
                     // Literal complete - save message and send OK
+                    var tag_buf: [128]u8 = undefined;
+                    const pending = session.append_tag orelse "*";
+                    const tag = tag_buf[0..@min(pending.len, tag_buf.len)];
+                    @memcpy(tag, pending[0..tag.len]);
+                    session.replied = false;
                     session.finalizeAppend() catch |err| {
                         logger.err("IMAP APPEND finalize error: {}", .{err});
+                        session.replyFailed(tag);
                     };
                     if (session.state == .logout) break;
                     // Skip trailing \r\n after literal data
@@ -6829,6 +6854,22 @@ test "security: argumentless FETCH/UID/STORE/COPY/MOVE return BAD instead of cra
     defer a.free(idle_end);
     try ImapTestHarness.expectContains(idle_end, "i1 OK IDLE terminated");
 }
+
+const inbox_dir = "mail/" ++ ImapTestHarness.user ++ "/new/";
+
+test "security: the inbox's own directories are not folders" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    try h.writeFile(inbox_dir ++ "1789571792261.1.eml", test_message);
+    for ([_][]const u8{ "a DELETE new", "a DELETE \"Cur\"", "a CREATE tmp", "a SELECT new" }) |line| {
+        const refused = try h.run(line);
+        defer a.free(refused);
+        try ImapTestHarness.expectContains(refused, "a NO");
+    }
+    try std.testing.expect(h.exists(inbox_dir ++ "1789571792261.1.eml"));
+}
+
 test "arguments can be sent as literals" {
     const a = std.testing.allocator;
     const h = try ImapTestHarness.create(a);
@@ -6875,6 +6916,38 @@ test "a literal password is passed on exactly and not kept" {
     try std.testing.expectEqualStrings("a\"b\\c ", parseUnescapedImapString(line.items["a LOGIN me ".len..], &buf).?.value);
     h.session.takeLine("");
     try std.testing.expectEqual(@as(usize, 0), h.session.command_buffer.items.len);
+}
+
+test "LSUB answers with LSUB lines" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    _ = try h.db.createUser(ImapTestHarness.user, "unused", ImapTestHarness.user);
+    a.free(try h.run("a CREATE Plans"));
+    const subscribed = try h.run("b LSUB \"\" \"*\"");
+    defer a.free(subscribed);
+    try ImapTestHarness.expectContains(subscribed, "\"INBOX\"");
+    try ImapTestHarness.expectContains(subscribed, "* LSUB (\\HasNoChildren) \"/\" \"Plans\"");
+    try ImapTestHarness.expectContains(subscribed, "b OK LSUB completed");
+    try std.testing.expect(std.mem.indexOf(u8, subscribed, "* LIST") == null);
+}
+
+test "a command that fails, or has a very long reply, is still answered" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    const long: [6000]u8 = @splat('1');
+    try h.session.sendResponse("a", "OK", &long);
+    const reply = try h.run("");
+    defer a.free(reply);
+    try std.testing.expectEqual("a OK \r\n".len + long.len, reply.len);
+
+    h.session.replied = false;
+    h.session.replyFailed("b");
+    h.session.replyFailed("b");
+    const failed = try h.run("");
+    defer a.free(failed);
+    try std.testing.expectEqualStrings("b NO [SERVERBUG] Internal error\r\n", failed);
 }
 
 test "security: a client that does not sign in is disconnected" {
