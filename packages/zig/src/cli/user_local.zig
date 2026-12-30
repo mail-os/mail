@@ -29,11 +29,23 @@ const config = @import("../core/config.zig");
 
 const password_input = @import("password_input.zig");
 
-fn withDb(comptime action: fn (*cli.BaseCommand.ParseContext, *database.Database, *auth.AuthBackend) anyerror!void) cli.BaseCommand.CommandAction {
+const Action = fn (*cli.BaseCommand.ParseContext, *database.Database, *auth.AuthBackend) anyerror!void;
+
+fn withDb(comptime action: Action) cli.BaseCommand.CommandAction {
+    return openDb(action, false);
+}
+
+/// Only `create` may start a new database. For any other command a missing
+/// file means the wrong directory, where the change would go nowhere.
+fn openDb(comptime action: Action, comptime may_create: bool) cli.BaseCommand.CommandAction {
     return struct {
         fn wrapper(ctx: *cli.BaseCommand.ParseContext) anyerror!void {
             const allocator = ctx.allocator;
             const db_path = env.get("SMTP_DB_PATH") orelse "./smtp.db";
+            if (!may_create) std.Io.Dir.cwd().access(io_compat.getIo(), db_path, .{}) catch |err| {
+                std.debug.print("Error: no mail database at {s}. Set SMTP_DB_PATH or run this in the Mail directory.\n", .{db_path});
+                return err;
+            };
             var db = try database.Database.init(allocator, db_path);
             defer db.deinit();
             var auth_backend = auth.AuthBackend.init(allocator, &db);
@@ -43,7 +55,31 @@ fn withDb(comptime action: fn (*cli.BaseCommand.ParseContext, *database.Database
     }.wrapper;
 }
 
-fn createAction(ctx: *cli.BaseCommand.ParseContext, _: *database.Database, auth_backend: *auth.AuthBackend) !void {
+/// Deleting an account leaves its mail on disk. A new account with the same
+/// name would open that mail, which may belong to someone else.
+fn refuseLeftoverMail(allocator: std.mem.Allocator, db: *database.Database, username: []const u8) !void {
+    if (db.getUserByUsername(username)) |found| {
+        // Reported as an existing account by the command itself.
+        var user = found;
+        user.deinit(allocator);
+        return;
+    } else |err| if (err != database.DatabaseError.NotFound) return err;
+
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ env.get("MAIL_ROOT") orelse "mail", username });
+    defer allocator.free(path);
+    const io = io_compat.getIo();
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var entries = dir.iterate();
+    if (try entries.next(io) == null) return;
+    std.debug.print("Error: {s} already holds mail from an earlier account. Move it away, or pass --keep-existing-mail to give it to the new account.\n", .{path});
+    return error.MailboxDirectoryNotEmpty;
+}
+
+fn createAction(ctx: *cli.BaseCommand.ParseContext, db: *database.Database, auth_backend: *auth.AuthBackend) !void {
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user:local create <username> [<password> [<email>]] [--password <pw> | --password-stdin] [--email <email>] [--require-password-change]\n", .{});
         return error.MissingArgument;
@@ -59,6 +95,7 @@ fn createAction(ctx: *cli.BaseCommand.ParseContext, _: *database.Database, auth_
     else
         null;
     defer if (derived) |address| ctx.allocator.free(address);
+    if (!ctx.hasOption("keep-existing-mail")) try refuseLeftoverMail(ctx.allocator, db, username);
     const created = try user_cli.createUser(auth_backend, username, password, email orelse derived orelse username, ctx.hasOption("require-password-change"));
     if (!created and ctx.hasOption("remote-stdin")) return error.UserAlreadyExists;
 }
@@ -66,7 +103,7 @@ fn createAction(ctx: *cli.BaseCommand.ParseContext, _: *database.Database, auth_
 fn deleteAction(ctx: *cli.BaseCommand.ParseContext, db: *database.Database, _: *auth.AuthBackend) !void {
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user:local delete <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
     try user_cli.deleteUser(db, username);
 }
@@ -74,7 +111,7 @@ fn deleteAction(ctx: *cli.BaseCommand.ParseContext, db: *database.Database, _: *
 fn disableAction(ctx: *cli.BaseCommand.ParseContext, db: *database.Database, _: *auth.AuthBackend) !void {
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user:local disable <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
     try user_cli.setUserEnabled(db, username, false);
 }
@@ -82,7 +119,7 @@ fn disableAction(ctx: *cli.BaseCommand.ParseContext, db: *database.Database, _: 
 fn enableAction(ctx: *cli.BaseCommand.ParseContext, db: *database.Database, _: *auth.AuthBackend) !void {
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user:local enable <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
     try user_cli.setUserEnabled(db, username, true);
 }
@@ -91,7 +128,7 @@ fn infoAction(ctx: *cli.BaseCommand.ParseContext, db: *database.Database, _: *au
     const allocator = ctx.allocator;
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user:local info <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
     try user_cli.userInfo(db, allocator, username);
 }
@@ -594,6 +631,9 @@ pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
     _ = try create_cmd.addArgument(cli.Argument.init("password_pos", "Password (omit to read standard input)", .string).withRequired(false));
     _ = try create_cmd.addArgument(cli.Argument.init("email_pos", "Email address (positional)", .string).withRequired(false));
     _ = try create_cmd.addOption(
+        cli.Option.init("keep-existing-mail", "keep-existing-mail", "Give mail left by an earlier account of this name to the new one", .bool),
+    );
+    _ = try create_cmd.addOption(
         cli.Option.init("password", "password", "Password for the new user", .string)
             .withShort('p'),
     );
@@ -603,7 +643,7 @@ pub fn setup(allocator: std.mem.Allocator) !*cli.BaseCommand {
     );
     _ = try create_cmd.addOption(cli.Option.init("require-password-change", "require-password-change", "Require a new password in webmail before the mailbox can be used", .bool));
     try password_input.addRemoteOption(create_cmd);
-    _ = create_cmd.setAction(withDb(createAction));
+    _ = create_cmd.setAction(openDb(createAction, true));
     _ = try cmd.addCommand(create_cmd);
 
     // delete

@@ -106,6 +106,28 @@ def verify(binary, directory):
     assert b"Password changed successfully" in run(*change, "--force", "legacy-positional-password")
     assert b"Credentials valid" in run("user:local", "verify", mailbox, data=b"legacy-positional-password")
 
+    # A mistyped account, or the wrong directory, must not look like success.
+    for action in ("disable", "enable", "delete", "info"):
+        assert b"'typo@example.test' not found" in run("user:local", action, "typo@example.test", failure=True)
+        run("user:local", action, failure=True)
+    elsewhere = directory / "elsewhere"
+    elsewhere.mkdir()
+    lost = subprocess.run([binary, "user:local", "disable", mailbox], cwd=elsewhere, capture_output=True,
+                          env={"PATH": env["PATH"]}, timeout=15)
+    assert lost.returncode != 0 and b"no mail database" in lost.stderr, lost.stderr
+    assert not list(elsewhere.iterdir()), "Created a database in the wrong directory"
+
+    # Mail left by a deleted account is not handed to the next one.
+    old = directory / "mail" / mailbox / "new"
+    old.mkdir(parents=True)
+    (old / "1.eml").write_text("Subject: private\n\n")
+    assert b"deleted successfully" in run("user:local", "delete", mailbox)
+    create = ("user:local", "create", mailbox)
+    assert b"--keep-existing-mail" in run(*create, data=first + b"\n", failure=True)
+    assert b"User created successfully" in run(*create, "--keep-existing-mail", data=first + b"\n")
+    assert b"already exists" in run(*create, data=first + b"\n")
+    assert (old / "1.eml").exists()
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mail-user-cli-") as sandbox:

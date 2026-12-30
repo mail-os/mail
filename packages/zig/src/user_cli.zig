@@ -42,13 +42,17 @@ pub fn deleteUser(db: *database.Database, username: []const u8) !void {
         if (err == error.HostedMailboxRequiresManagedRemoval) {
             std.debug.print("Hosted mailbox removal requires the managed retirement workflow. See the deployment runbook.\n", .{});
         }
+        if (err == error.UserNotFound) std.debug.print("Error: user '{s}' not found\n", .{username});
         return err;
     };
     std.debug.print("User '{s}' deleted successfully\n", .{username});
 }
 
 pub fn setUserEnabled(db: *database.Database, username: []const u8, enabled: bool) !void {
-    try db.setUserEnabled(username, enabled);
+    db.setUserEnabled(username, enabled) catch |err| {
+        if (err == error.UserNotFound) std.debug.print("Error: user '{s}' not found\n", .{username});
+        return err;
+    };
     const status = if (enabled) "enabled" else "disabled";
     std.debug.print("User '{s}' {s} successfully\n", .{ username, status });
 }
@@ -56,8 +60,8 @@ pub fn setUserEnabled(db: *database.Database, username: []const u8, enabled: boo
 pub fn userInfo(db: *database.Database, allocator: std.mem.Allocator, username: []const u8) !void {
     var user = db.getUserByUsername(username) catch |err| {
         if (err == database.DatabaseError.NotFound) {
-            std.debug.print("User '{s}' not found\n", .{username});
-            return;
+            std.debug.print("Error: user '{s}' not found\n", .{username});
+            return error.UserNotFound;
         }
         return err;
     };

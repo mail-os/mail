@@ -4683,6 +4683,7 @@ pub const Database = struct {
         if (rc != sqlite.SQLITE_DONE) {
             return DatabaseError.StepFailed;
         }
+        if (sqlite.sqlite3_changes(self.db) == 0) return error.UserNotFound;
         try tx.commit();
     }
 
@@ -4978,6 +4979,7 @@ pub const Database = struct {
         if (rc != sqlite.SQLITE_DONE) {
             return DatabaseError.StepFailed;
         }
+        if (sqlite.sqlite3_changes(self.db) == 0) return error.UserNotFound;
     }
 
     /// Get all users from the database
