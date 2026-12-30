@@ -491,18 +491,46 @@ pub const DiscordHealthMonitor = struct {
             logger.err("Refusing to post Discord webhook: URL must be a valid https:// URL", .{});
             return;
         }
-        const res = std.process.run(allocator, io_compat.getIo(), .{
-            .argv = &.{
-                "curl",       "-s",     "-m", "10",        "-o", "/dev/null",
-                "--proto",    "=https", "-X", "POST",      "-H", "Content-Type: application/json",
-                "--data-raw", json,     "--", webhook_url,
-            },
-        }) catch |err| {
-            logger.err("Failed to post Discord webhook: {}", .{err});
-            return;
-        };
-        allocator.free(res.stdout);
-        allocator.free(res.stderr);
+        runWebhook(allocator, webhook_url, json) catch |err| logger.err("Failed to post Discord webhook: {}", .{err});
+    }
+
+    /// Whoever has the URL can post as this monitor, and any local user can
+    /// read a program's arguments. curl gets it on standard input instead.
+    const webhook_command = [_][]const u8{
+        "curl",     "-s",     "-m", "10",   "-o", "/dev/null",
+        "--proto",  "=https", "-X", "POST", "-H", "Content-Type: application/json",
+        "--config", "-",
+    };
+
+    fn webhookConfig(allocator: std.mem.Allocator, webhook_url: []const u8, json: []const u8) ![]u8 {
+        var config: std.ArrayList(u8) = .empty;
+        errdefer config.deinit(allocator);
+        for ([_][2][]const u8{ .{ "url", webhook_url }, .{ "data-raw", json } }) |option| {
+            try config.appendSlice(allocator, option[0]);
+            try config.appendSlice(allocator, " = \"");
+            for (option[1]) |byte| switch (byte) {
+                '"', '\\' => try config.appendSlice(allocator, &.{ '\\', byte }),
+                '\n' => try config.appendSlice(allocator, "\\n"),
+                '\r' => try config.appendSlice(allocator, "\\r"),
+                else => try config.append(allocator, byte),
+            };
+            try config.appendSlice(allocator, "\"\n");
+        }
+        return config.toOwnedSlice(allocator);
+    }
+
+    fn runWebhook(allocator: std.mem.Allocator, webhook_url: []const u8, json: []const u8) !void {
+        const config = try webhookConfig(allocator, webhook_url, json);
+        defer allocator.free(config);
+        const io = io_compat.getIo();
+        var child = try std.process.spawn(io, .{ .argv = &webhook_command, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer child.kill(io);
+        const stdin = child.stdin.?;
+        const sent = stdin.writeStreamingAll(io, config);
+        stdin.close(io);
+        child.stdin = null;
+        _ = try child.wait(io);
+        try sent;
     }
 
     /// Detached webhook post: a slow or hung Discord endpoint must not
@@ -729,4 +757,16 @@ test "parseCertExpiry parses openssl notAfter without subprocess" {
     try testing.expectEqual(@as(?i64, 1772236800), parseCertExpiry("notAfter=Feb 28 00:00:00 2026 GMT"));
     try testing.expectEqual(@as(?i64, null), parseCertExpiry("notBefore=May  5 12:00:00 2025 GMT\n"));
     try testing.expectEqual(@as(?i64, null), parseCertExpiry("notAfter=NotAMonth 5 12:00:00 2025 GMT\n"));
+}
+
+test "security: the webhook address is not a program argument" {
+    const a = std.testing.allocator;
+    const config = try DiscordHealthMonitor.webhookConfig(a, "https://discord.test/api/webhooks/1/secret", "{\"content\":\"a \\\\ b\"}");
+    defer a.free(config);
+    try std.testing.expectEqualStrings(
+        \\url = "https://discord.test/api/webhooks/1/secret"
+        \\data-raw = "{\"content\":\"a \\\\ b\"}"
+        \\
+    , config);
+    for (DiscordHealthMonitor.webhook_command) |argument| try std.testing.expect(std.mem.indexOf(u8, argument, "discord") == null);
 }
