@@ -678,11 +678,18 @@ pub const CalDavStore = struct {
         return try self.dupCol(stmt, idx);
     }
 
-    fn dbExecId(self: *Self, comptime sql_fmt: []const u8, id: u64) void {
+    /// Runs every statement for `id`, or none of them.
+    fn execAllForId(self: *Self, comptime statements: []const [:0]const u8, id: u64) !void {
         const conn = if (self.conn) |*c| c else return;
-        var buf: [160]u8 = undefined;
-        const sql = std.fmt.bufPrint(&buf, sql_fmt, .{id}) catch return;
-        conn.exec(sql) catch {};
+        try conn.beginTransaction();
+        errdefer conn.rollback() catch {};
+        inline for (statements) |sql| {
+            var stmt = try conn.prepare(sql);
+            defer stmt.finalize();
+            try stmt.bindInt(1, @intCast(id));
+            _ = try stmt.step();
+        }
+        try conn.commit();
     }
 
     fn persistCalendar(self: *Self, cal: Calendar) !void {
@@ -731,88 +738,78 @@ pub const CalDavStore = struct {
         _ = try stmt.step();
     }
 
-    fn persistAddressBook(self: *Self, ab: AddressBook) void {
+    fn persistAddressBook(self: *Self, ab: AddressBook) !void {
         const conn = if (self.conn) |*c| c else return;
-        var stmt = conn.prepare("INSERT OR REPLACE INTO dav_addressbooks (id,user_id,name,description,created_at,modified_at,sync_token,ctag,display_name) VALUES (?,?,?,?,?,?,?,?,?)") catch return;
+        var stmt = try conn.prepare("INSERT OR REPLACE INTO dav_addressbooks (id,user_id,name,description,created_at,modified_at,sync_token,ctag,display_name) VALUES (?,?,?,?,?,?,?,?,?)");
         defer stmt.finalize();
-        stmt.bindInt(1, @intCast(ab.id)) catch return;
-        stmt.bindInt(2, @intCast(ab.user_id)) catch return;
-        stmt.bindText(3, ab.name) catch return;
-        bindOptText(&stmt, 4, ab.description) catch return;
-        stmt.bindInt(5, ab.created_at) catch return;
-        stmt.bindInt(6, ab.modified_at) catch return;
-        stmt.bindInt(7, @intCast(ab.sync_token)) catch return;
-        stmt.bindText(8, ab.ctag) catch return;
-        bindOptText(&stmt, 9, ab.display_name) catch return;
-        _ = stmt.step() catch return;
+        try stmt.bindInt(1, @intCast(ab.id));
+        try stmt.bindInt(2, @intCast(ab.user_id));
+        try stmt.bindText(3, ab.name);
+        try bindOptText(&stmt, 4, ab.description);
+        try stmt.bindInt(5, ab.created_at);
+        try stmt.bindInt(6, ab.modified_at);
+        try stmt.bindInt(7, @intCast(ab.sync_token));
+        try stmt.bindText(8, ab.ctag);
+        try bindOptText(&stmt, 9, ab.display_name);
+        _ = try stmt.step();
     }
 
-    fn persistContact(self: *Self, ct: Contact) void {
+    fn persistContact(self: *Self, ct: Contact, relations: Relations) !void {
         const conn = if (self.conn) |*c| c else return;
-        var stmt = conn.prepare("INSERT OR REPLACE INTO dav_contacts (id,addressbook_id,uid,full_name,given_name,family_name,nickname,organization,title,birthday,note,photo_url,created_at,modified_at,etag,vcf_data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)") catch return;
+        var stmt = try conn.prepare("INSERT OR REPLACE INTO dav_contacts (id,addressbook_id,uid,full_name,given_name,family_name,nickname,organization,title,birthday,note,photo_url,created_at,modified_at,etag,vcf_data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         defer stmt.finalize();
-        stmt.bindInt(1, @intCast(ct.id)) catch return;
-        stmt.bindInt(2, @intCast(ct.addressbook_id)) catch return;
-        stmt.bindText(3, ct.uid) catch return;
-        stmt.bindText(4, ct.full_name) catch return;
-        bindOptText(&stmt, 5, ct.given_name) catch return;
-        bindOptText(&stmt, 6, ct.family_name) catch return;
-        bindOptText(&stmt, 7, ct.nickname) catch return;
-        bindOptText(&stmt, 8, ct.organization) catch return;
-        bindOptText(&stmt, 9, ct.title) catch return;
-        bindOptInt(&stmt, 10, ct.birthday) catch return;
-        bindOptText(&stmt, 11, ct.note) catch return;
-        bindOptText(&stmt, 12, ct.photo_url) catch return;
-        stmt.bindInt(13, ct.created_at) catch return;
-        stmt.bindInt(14, ct.modified_at) catch return;
-        stmt.bindText(15, ct.etag) catch return;
-        stmt.bindText(16, ct.vcf_data) catch return;
-        _ = stmt.step() catch return;
-        self.persistContactRelations(ct.id);
+        try stmt.bindInt(1, @intCast(ct.id));
+        try stmt.bindInt(2, @intCast(ct.addressbook_id));
+        try stmt.bindText(3, ct.uid);
+        try stmt.bindText(4, ct.full_name);
+        try bindOptText(&stmt, 5, ct.given_name);
+        try bindOptText(&stmt, 6, ct.family_name);
+        try bindOptText(&stmt, 7, ct.nickname);
+        try bindOptText(&stmt, 8, ct.organization);
+        try bindOptText(&stmt, 9, ct.title);
+        try bindOptInt(&stmt, 10, ct.birthday);
+        try bindOptText(&stmt, 11, ct.note);
+        try bindOptText(&stmt, 12, ct.photo_url);
+        try stmt.bindInt(13, ct.created_at);
+        try stmt.bindInt(14, ct.modified_at);
+        try stmt.bindText(15, ct.etag);
+        try stmt.bindText(16, ct.vcf_data);
+        _ = try stmt.step();
+        try self.persistContactRelations(ct.id, relations);
     }
 
-    fn persistContactRelations(self: *Self, contact_id: u64) void {
+    fn persistContactRelations(self: *Self, contact_id: u64, relations: Relations) !void {
         const conn = if (self.conn) |*c| c else return;
-        conn.exec("BEGIN IMMEDIATE") catch return;
-        var committed = false;
-        defer if (!committed) {
-            conn.exec("ROLLBACK") catch {};
-        };
-
         {
-            var del_e = conn.prepare("DELETE FROM dav_emails WHERE contact_id = ?") catch return;
+            var del_e = try conn.prepare("DELETE FROM dav_emails WHERE contact_id = ?");
             defer del_e.finalize();
-            del_e.bindInt(1, @intCast(contact_id)) catch return;
-            _ = del_e.step() catch return;
+            try del_e.bindInt(1, @intCast(contact_id));
+            _ = try del_e.step();
         }
         {
-            var del_p = conn.prepare("DELETE FROM dav_phones WHERE contact_id = ?") catch return;
+            var del_p = try conn.prepare("DELETE FROM dav_phones WHERE contact_id = ?");
             defer del_p.finalize();
-            del_p.bindInt(1, @intCast(contact_id)) catch return;
-            _ = del_p.step() catch return;
+            try del_p.bindInt(1, @intCast(contact_id));
+            _ = try del_p.step();
         }
-        for (self.emails.items) |e| {
-            if (e.contact_id != contact_id) continue;
-            var stmt = conn.prepare("INSERT INTO dav_emails (contact_id,email,email_type,is_primary) VALUES (?,?,?,?)") catch return;
+        for (relations.emails) |e| {
+            var stmt = try conn.prepare("INSERT INTO dav_emails (contact_id,email,email_type,is_primary) VALUES (?,?,?,?)");
             defer stmt.finalize();
-            stmt.bindInt(1, @intCast(contact_id)) catch return;
-            stmt.bindText(2, e.email) catch return;
-            stmt.bindInt(3, @backingInt(e.email_type)) catch return;
-            stmt.bindInt(4, if (e.is_primary) 1 else 0) catch return;
-            _ = stmt.step() catch return;
+            try stmt.bindInt(1, @intCast(contact_id));
+            try stmt.bindText(2, e.email);
+            try stmt.bindInt(3, @backingInt(e.email_type));
+            try stmt.bindInt(4, if (e.is_primary) 1 else 0);
+            _ = try stmt.step();
         }
-        for (self.phones.items) |p| {
-            if (p.contact_id != contact_id) continue;
-            var stmt = conn.prepare("INSERT INTO dav_phones (contact_id,number,phone_type,is_primary) VALUES (?,?,?,?)") catch return;
+        for (relations.phones) |p| {
+            var stmt = try conn.prepare("INSERT INTO dav_phones (contact_id,number,phone_type,is_primary) VALUES (?,?,?,?)");
             defer stmt.finalize();
-            stmt.bindInt(1, @intCast(contact_id)) catch return;
-            stmt.bindText(2, p.number) catch return;
-            stmt.bindInt(3, @backingInt(p.phone_type)) catch return;
-            stmt.bindInt(4, if (p.is_primary) 1 else 0) catch return;
-            _ = stmt.step() catch return;
+            try stmt.bindInt(1, @intCast(contact_id));
+            try stmt.bindText(2, p.number);
+            try stmt.bindInt(3, @backingInt(p.phone_type));
+            try stmt.bindInt(4, if (p.is_primary) 1 else 0);
+            _ = try stmt.step();
         }
-        conn.exec("COMMIT") catch return;
-        committed = true;
     }
 
     fn bumpIds(self: *Self, id: u64, sync_token: u64, which: enum { calendar, event, addressbook, contact }) void {
@@ -2341,13 +2338,12 @@ pub const CalDavStore = struct {
             }
         }
 
+        try self.execAllForId(&.{ "DELETE FROM dav_events WHERE calendar_id = ?", "DELETE FROM dav_calendars WHERE id = ?" }, id);
         for (events_to_delete.items) |event_id| {
             if (self.events.fetchRemove(event_id)) |entry| self.freeEvent(entry.value);
         }
 
         if (self.calendars.fetchRemove(id)) |entry| self.freeCalendar(entry.value);
-        self.dbExecId("DELETE FROM dav_events WHERE calendar_id = {d}", id);
-        self.dbExecId("DELETE FROM dav_calendars WHERE id = {d}", id);
     }
 
     // -------------------------------------------------------------------------
@@ -2715,7 +2711,7 @@ pub const CalDavStore = struct {
         const owned_description = try dupeOptional(self.allocator, description);
         errdefer if (owned_description) |text| self.allocator.free(text);
 
-        try self.addressbooks.put(id, .{
+        const book = AddressBook{
             .id = id,
             .user_id = user_id,
             .name = owned_name,
@@ -2724,9 +2720,10 @@ pub const CalDavStore = struct {
             .modified_at = now,
             .sync_token = self.current_sync_token,
             .ctag = ctag,
-        });
-
-        self.persistAddressBook(self.addressbooks.get(id).?);
+        };
+        try self.addressbooks.ensureUnusedCapacity(1);
+        try self.persistAddressBook(book);
+        self.addressbooks.putAssumeCapacity(id, book);
         return id;
     }
 
@@ -2856,16 +2853,18 @@ pub const CalDavStore = struct {
             }
         }
 
+        try self.execAllForId(&.{
+            "DELETE FROM dav_emails WHERE contact_id IN (SELECT id FROM dav_contacts WHERE addressbook_id = ?)",
+            "DELETE FROM dav_phones WHERE contact_id IN (SELECT id FROM dav_contacts WHERE addressbook_id = ?)",
+            "DELETE FROM dav_contacts WHERE addressbook_id = ?",
+            "DELETE FROM dav_addressbooks WHERE id = ?",
+        }, id);
         for (contacts_to_delete.items) |contact_id| {
             if (self.contacts.fetchRemove(contact_id)) |entry| self.freeContact(entry.value);
             self.removeContactRelations(contact_id);
         }
 
         if (self.addressbooks.fetchRemove(id)) |entry| self.freeAddressBook(entry.value);
-        self.dbExecId("DELETE FROM dav_emails WHERE contact_id IN (SELECT id FROM dav_contacts WHERE addressbook_id = {d})", id);
-        self.dbExecId("DELETE FROM dav_phones WHERE contact_id IN (SELECT id FROM dav_contacts WHERE addressbook_id = {d})", id);
-        self.dbExecId("DELETE FROM dav_contacts WHERE addressbook_id = {d}", id);
-        self.dbExecId("DELETE FROM dav_addressbooks WHERE id = {d}", id);
     }
 
     // -------------------------------------------------------------------------
@@ -3084,17 +3083,65 @@ pub const CalDavStore = struct {
 
         errdefer if (!inserted) self.freeContactText(contact);
         try self.contacts.ensureUnusedCapacity(1);
-        try self.replaceContactRelations(id, data);
-        self.contacts.putAssumeCapacity(id, contact);
+        const relations = try self.ownRelations(id, data);
+        errdefer if (!inserted) self.freeRelations(relations);
+        try self.commitContactMutationLocked(contact, relations, .created);
         inserted = true;
-
-        if (self.config.enable_sync_tokens) {
-            try self.recordChange(addressbook_id, id, .contact, .created, etag, uid);
-        }
-        try self.updateAddressBookCtag(addressbook_id);
-        self.persistContact(contact);
-
         return id;
+    }
+
+    /// Publish a contact, its address book's revision and the sync history
+    /// only after SQLite has them, as commitEventMutationLocked does. The
+    /// caller owns `contact` and `relations` until this succeeds, and keeps
+    /// the version it replaces.
+    fn commitContactMutationLocked(self: *Self, contact: Contact, relations: Relations, kind: SyncChange.ChangeType) !void {
+        const change = if (self.config.enable_sync_tokens)
+            try self.prepareChange(contact.addressbook_id, contact.id, .contact, kind, contact.etag, contact.uid)
+        else
+            null;
+        errdefer if (change) |item| self.freeChange(item);
+        var book = self.addressbooks.get(contact.addressbook_id);
+        if (book) |*updated| {
+            updated.modified_at = currentTimestamp();
+            updated.sync_token = if (change) |item| item.token else self.current_sync_token;
+            updated.ctag = try std.fmt.allocPrint(self.allocator, "ctag-{d}-{d}-{s}", .{ contact.addressbook_id, updated.sync_token, contact.etag });
+        }
+        errdefer if (book) |updated| self.allocator.free(updated.ctag);
+        try self.emails.ensureUnusedCapacity(self.allocator, relations.emails.len);
+        try self.phones.ensureUnusedCapacity(self.allocator, relations.phones.len);
+
+        if (self.conn) |*conn| {
+            try conn.beginTransaction();
+            errdefer conn.rollback() catch {};
+            if (kind == .deleted) {
+                try self.persistContactRelations(contact.id, .{});
+                var stmt = try conn.prepare("DELETE FROM dav_contacts WHERE id = ?");
+                defer stmt.finalize();
+                try stmt.bindInt(1, @intCast(contact.id));
+                _ = try stmt.step();
+            } else {
+                try self.persistContact(contact, relations);
+            }
+            if (book) |updated| try self.persistAddressBook(updated);
+            try conn.commit();
+        }
+        self.removeContactRelations(contact.id);
+        if (kind == .deleted) {
+            _ = self.contacts.remove(contact.id);
+        } else {
+            self.contacts.putAssumeCapacity(contact.id, contact);
+            self.emails.appendSliceAssumeCapacity(relations.emails);
+            self.phones.appendSliceAssumeCapacity(relations.phones);
+            // The addresses now belong to the store, the lists do not.
+            self.allocator.free(relations.emails);
+            self.allocator.free(relations.phones);
+        }
+        if (book) |updated| {
+            const live = self.addressbooks.getPtr(contact.addressbook_id).?;
+            self.allocator.free(live.ctag);
+            live.* = updated;
+        }
+        if (change) |item| self.publishChange(item);
     }
 
     pub const ContactData = struct {
@@ -3175,17 +3222,22 @@ pub const CalDavStore = struct {
         }
     }
 
-    fn replaceContactRelations(self: *Self, id: u64, data: ContactData) !void {
+    const Relations = struct { emails: []EmailAddress = &.{}, phones: []PhoneNumber = &.{} };
+
+    fn ownRelations(self: *Self, id: u64, data: ContactData) !Relations {
         const a = self.allocator;
         var emails: std.ArrayList(EmailAddress) = .empty;
-        defer emails.deinit(a);
-        errdefer for (emails.items) |email| a.free(email.email);
+        errdefer {
+            for (emails.items) |email| a.free(email.email);
+            emails.deinit(a);
+        }
         var phones: std.ArrayList(PhoneNumber) = .empty;
-        defer phones.deinit(a);
-        errdefer for (phones.items) |phone| a.free(phone.number);
-        try emails.ensureTotalCapacity(a, data.emails.len);
-        try phones.ensureTotalCapacity(a, data.phones.len);
-
+        errdefer {
+            for (phones.items) |phone| a.free(phone.number);
+            phones.deinit(a);
+        }
+        try emails.ensureTotalCapacityPrecise(a, data.emails.len);
+        try phones.ensureTotalCapacityPrecise(a, data.phones.len);
         for (data.emails) |email| emails.appendAssumeCapacity(.{
             .contact_id = id,
             .email = try a.dupe(u8, email.email),
@@ -3198,11 +3250,19 @@ pub const CalDavStore = struct {
             .phone_type = phone.phone_type,
             .is_primary = phone.is_primary,
         });
-        try self.emails.ensureUnusedCapacity(a, emails.items.len);
-        try self.phones.ensureUnusedCapacity(a, phones.items.len);
-        self.removeContactRelations(id);
-        self.emails.appendSliceAssumeCapacity(emails.items);
-        self.phones.appendSliceAssumeCapacity(phones.items);
+        const owned_emails = try emails.toOwnedSlice(a);
+        errdefer {
+            for (owned_emails) |email| a.free(email.email);
+            a.free(owned_emails);
+        }
+        return .{ .emails = owned_emails, .phones = try phones.toOwnedSlice(a) };
+    }
+
+    fn freeRelations(self: *Self, relations: Relations) void {
+        for (relations.emails) |email| self.allocator.free(email.email);
+        for (relations.phones) |phone| self.allocator.free(phone.number);
+        self.allocator.free(relations.emails);
+        self.allocator.free(relations.phones);
     }
 
     pub const OwnedContactSnapshot = struct {
@@ -3338,13 +3398,13 @@ pub const CalDavStore = struct {
     }
 
     fn updateContactLocked(self: *Self, id: u64, data: ContactData) !void {
-        if (self.contacts.getPtr(id)) |contact| {
+        if (self.contacts.get(id)) |contact| {
             const now = currentTimestamp();
             const etag = try self.generateEtag(id);
             var replaced = false;
             errdefer if (!replaced) self.allocator.free(etag);
 
-            var updated = contact.*;
+            var updated = contact;
             updated.full_name = data.full_name;
             inline for (optional_contact_fields) |field| @field(updated, field) = @field(data, field);
             updated.birthday = data.birthday;
@@ -3353,17 +3413,13 @@ pub const CalDavStore = struct {
             updated.vcf_data = data.vcf_data orelse contact.vcf_data;
             const owned = try self.ownContactText(updated);
             errdefer if (!replaced) self.freeContactText(owned);
-            try self.replaceContactRelations(id, data);
-            self.allocator.free(contact.etag);
-            self.freeContactText(contact.*);
-            contact.* = owned;
+            const relations = try self.ownRelations(id, data);
+            errdefer if (!replaced) self.freeRelations(relations);
+            try self.commitContactMutationLocked(owned, relations, .modified);
             replaced = true;
-
-            if (self.config.enable_sync_tokens) {
-                try self.recordChange(contact.addressbook_id, id, .contact, .modified, etag, contact.uid);
-            }
-            try self.updateAddressBookCtag(contact.addressbook_id);
-            self.persistContact(contact.*);
+            // The UID carries over to the new version.
+            self.allocator.free(contact.etag);
+            self.freeContactText(contact);
         } else {
             return error.ContactNotFound;
         }
@@ -3500,16 +3556,8 @@ pub const CalDavStore = struct {
 
     fn deleteContactLocked(self: *Self, id: u64) !void {
         if (self.contacts.get(id)) |contact| {
-            const etag = contact.etag;
-            const addressbook_id = contact.addressbook_id;
-            if (self.config.enable_sync_tokens) try self.recordChange(addressbook_id, id, .contact, .deleted, etag, contact.uid);
-            self.removeContactRelations(id);
-            _ = self.contacts.remove(id);
-            defer self.freeContact(contact);
-            try self.updateAddressBookCtag(addressbook_id);
-            self.dbExecId("DELETE FROM dav_contacts WHERE id = {d}", id);
-            self.dbExecId("DELETE FROM dav_emails WHERE contact_id = {d}", id);
-            self.dbExecId("DELETE FROM dav_phones WHERE contact_id = {d}", id);
+            try self.commitContactMutationLocked(contact, .{}, .deleted);
+            self.freeContact(contact);
         }
     }
 
@@ -3709,18 +3757,6 @@ pub const CalDavStore = struct {
     }
 
     /// The journal owns independent copies, including the UID of deleted items.
-    fn recordChange(
-        self: *Self,
-        collection_id: u64,
-        resource_id: u64,
-        resource_type: SyncChange.ResourceType,
-        change_type: SyncChange.ChangeType,
-        etag: []const u8,
-        uid: []const u8,
-    ) !void {
-        self.publishChange(try self.prepareChange(collection_id, resource_id, resource_type, change_type, etag, uid));
-    }
-
     fn prepareChange(
         self: *Self,
         collection_id: u64,
@@ -3772,18 +3808,6 @@ pub const CalDavStore = struct {
                     book.dav_history_floor = removed.token;
                 },
             }
-        }
-    }
-
-    fn updateAddressBookCtag(self: *Self, addressbook_id: u64) !void {
-        if (self.addressbooks.getPtr(addressbook_id)) |ab| {
-            const now = currentTimestamp();
-            const old_ctag = ab.ctag;
-            ab.ctag = try self.generateCtag(addressbook_id, now);
-            self.allocator.free(old_ctag);
-            ab.modified_at = now;
-            ab.sync_token = self.current_sync_token;
-            self.persistAddressBook(ab.*);
         }
     }
 
@@ -4496,6 +4520,62 @@ test "calendar import can retry a failed SQLite write without an in-memory or sy
     const accepted = try store.importEvents(a, account, .{ .existing = calendar }, &items, false);
     try std.testing.expectEqual(CalDavStore.ImportStatus.imported, accepted.statuses[0]);
     try std.testing.expectEqual(@as(usize, 1), store.events.count());
+}
+
+test "a contact change that cannot be saved is refused and leaves everything as it was" {
+    const t = std.testing;
+    var store = try CalDavStore.init(t.allocator, .{ .db_path = ":memory:" });
+    defer store.deinit();
+    const owner = try store.getOrCreateUserId("owner@example.test");
+    const book = try store.createAddressBook(owner, "Friends", null);
+    const id = try store.createContact(book, .{
+        .uid = "ada",
+        .full_name = "Ada",
+        .emails = &.{.{ .email = "ada@example.test", .email_type = .home, .is_primary = true }},
+        .phones = &.{.{ .number = "+1 555 0100", .phone_type = .mobile, .is_primary = true }},
+    });
+    const before = store.getContact(id).?;
+    const token = store.getSyncToken(book, false);
+    const conn = &store.conn.?;
+
+    try conn.exec("CREATE TRIGGER reject_book BEFORE INSERT ON dav_addressbooks BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+    try conn.exec("CREATE TRIGGER reject_book_delete BEFORE DELETE ON dav_addressbooks BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+    try t.expectError(error.StepFailed, store.createContact(book, .{ .full_name = "Lost", .emails = &.{.{ .email = "lost@example.test", .email_type = .home, .is_primary = true }} }));
+    try t.expectError(error.StepFailed, store.updateContact(id, .{ .full_name = "Changed" }));
+    try t.expectError(error.StepFailed, store.deleteContact(id));
+    try t.expectError(error.StepFailed, store.createAddressBook(owner, "Lost", null));
+    try t.expectError(error.StepFailed, store.deleteAddressBookLocked(book));
+
+    try t.expectEqual(@as(usize, 1), store.contacts.count());
+    try t.expectEqual(@as(usize, 1), store.addressbooks.count());
+    try t.expectEqualStrings("Ada", store.getContact(id).?.full_name);
+    try t.expectEqualStrings(before.etag, store.getContact(id).?.etag);
+    try t.expectEqual(token, store.getSyncToken(book, false));
+    try t.expectEqual(@as(usize, 1), store.emails.items.len);
+    try t.expectEqual(@as(usize, 1), store.phones.items.len);
+    {
+        var stmt = try conn.prepare("SELECT c.full_name, c.etag, e.email, p.number FROM dav_contacts c JOIN dav_emails e ON e.contact_id = c.id JOIN dav_phones p ON p.contact_id = c.id");
+        defer stmt.finalize();
+        try t.expect(try stmt.step());
+        try t.expectEqualStrings("Ada", try stmt.columnText(0));
+        try t.expectEqualStrings(before.etag, try stmt.columnText(1));
+        try t.expectEqualStrings("ada@example.test", try stmt.columnText(2));
+        try t.expectEqualStrings("+1 555 0100", try stmt.columnText(3));
+        try t.expect(!try stmt.step());
+    }
+
+    try conn.exec("DROP TRIGGER reject_book");
+    try conn.exec("DROP TRIGGER reject_book_delete");
+    try store.updateContact(id, .{ .full_name = "Changed" });
+    try t.expectEqualStrings("Changed", store.getContact(id).?.full_name);
+    try t.expectEqual(@as(usize, 0), store.emails.items.len);
+    try t.expect(store.getSyncToken(book, false) > token);
+    try store.deleteContact(id);
+    try store.deleteAddressBookLocked(book);
+    var stmt = try conn.prepare("SELECT (SELECT count(*) FROM dav_contacts) + (SELECT count(*) FROM dav_emails) + (SELECT count(*) FROM dav_phones) + (SELECT count(*) FROM dav_addressbooks)");
+    defer stmt.finalize();
+    try t.expect(try stmt.step());
+    try t.expectEqual(@as(i64, 0), stmt.columnInt(0));
 }
 
 test "event edit and delete roll back together with the calendar revision" {
