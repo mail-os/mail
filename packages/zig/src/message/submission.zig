@@ -75,6 +75,21 @@ pub fn author(allocator: std.mem.Allocator, message: []const u8) !?[]u8 {
     return try allocator.dupe(u8, try mailbox(value.items));
 }
 
+/// Whether the header block has a CR that does not end a line.
+///
+/// Readers disagree about such a byte: `author` and most parsers see one long
+/// line, others start a new header after it. A sender could show this server
+/// one From and the recipient another, so no message may carry one.
+pub fn headerHasBareCr(message: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, message, '\n');
+    while (lines.next()) |raw| {
+        const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+        if (line.len == 0) return false;
+        if (std.mem.indexOfScalar(u8, line, '\r') != null) return true;
+    }
+    return false;
+}
+
 pub const ClientMime = struct {
     archive: []const u8,
     recipients: [][]const u8,
@@ -208,6 +223,18 @@ test "security: submission From has one unambiguous author" {
     }
     for ([_][]const u8{ "From: a@example.com\nFrom: b@example.com\n\n", "From: a@example.com, b@example.com\n\n", "From: victim@example.com, Alice <user@example.com>\n\n", "From: a@example.com\rBcc: b@example.com\n\n" }) |bad|
         try std.testing.expectError(error.InvalidFrom, author(a, bad));
+}
+
+test "security: a CR inside a header line is not a line ending" {
+    const t = std.testing;
+    try t.expect(headerHasBareCr("X-Note: a\rFrom: ceo@test.local\r\rforged\r\nFrom: me@test.local\r\n\r\nbody"));
+    try t.expect(headerHasBareCr("X-Note: a\rFrom: ceo@test.local\nFrom: me@test.local\n\nbody"));
+    try t.expect(headerHasBareCr("Subject: a\n\r\r\nFrom: ceo@test.local\n\nbody"));
+    try t.expect(headerHasBareCr("Subject: no body\rFrom: ceo@test.local"));
+    try t.expect(!headerHasBareCr("From: me@test.local\r\nSubject: ok\r\n\r\nbody with\ra bare CR"));
+    try t.expect(!headerHasBareCr("From: me@test.local\n\nbody\r"));
+    try t.expect(!headerHasBareCr("\nbody\rtext"));
+    try t.expect(!headerHasBareCr(""));
 }
 
 test "withoutBcc preserves body when LF headers precede CRLF blank line in body" {

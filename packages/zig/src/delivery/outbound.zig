@@ -339,23 +339,37 @@ fn deliverDirect(
 
 /// Normalize bare LF/CR line endings to CRLF without dot-stuffing, for RFC 5322
 /// canonicalization ahead of DKIM signing and SES raw delivery.
+///
+/// In the header block a bare CR becomes a space, never a line ending: the
+/// sender was authorized for the headers as they read before this point, and
+/// a new line here would sign and send headers nobody checked.
 fn normalizeCrlf(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, data.len + 64);
+    var in_headers = true;
+    var line_start: usize = 0;
     var i: usize = 0;
     while (i < data.len) : (i += 1) {
         const c = data[i];
-        if (c == '\r') {
-            if (i + 1 < data.len and data[i + 1] == '\n') i += 1;
+        const crlf = c == '\r' and i + 1 < data.len and data[i + 1] == '\n';
+        if (c == '\n' or crlf or (c == '\r' and !in_headers)) {
+            if (crlf) i += 1;
+            if (out.items.len == line_start) in_headers = false;
             try out.appendSlice(allocator, "\r\n");
-        } else if (c == '\n') {
-            try out.appendSlice(allocator, "\r\n");
+            line_start = out.items.len;
         } else {
-            try out.append(allocator, c);
+            try out.append(allocator, if (c == '\r') ' ' else c);
         }
     }
     return out.toOwnedSlice(allocator);
+}
+
+test "security: a bare CR in a header never becomes a new header line" {
+    const a = std.testing.allocator;
+    const forged = try normalizeCrlf(a, "X-Note: a\rFrom: ceo@test.local\r\rforged\r\nFrom: me@test.local\n\r\none\rtwo\nthree");
+    defer a.free(forged);
+    try std.testing.expectEqualStrings("X-Note: a From: ceo@test.local  forged\r\nFrom: me@test.local\r\n\r\none\r\ntwo\r\nthree", forged);
 }
 
 /// Reject private, loopback, link-local, CGNAT, multicast, and unspecified

@@ -754,6 +754,24 @@ pub const DataDecoder = struct {
     }
 };
 
+/// Mail that has crossed this many servers is going round in a circle
+/// (RFC 5321 6.3 asks for at least 100 to be allowed).
+const max_received_headers = 100;
+
+/// Why this server refuses a message for its header block alone, or null.
+/// Checked before anything reads the author or files a copy.
+fn malformedHeaders(message: []const u8) ?[]const u8 {
+    if (submission_headers.headerHasBareCr(message)) return "5.6.0 Message headers contain a bare carriage return";
+    var hops: usize = 0;
+    var lines = std.mem.splitScalar(u8, message, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) break;
+        if (std.ascii.startsWithIgnoreCase(line, "received:")) hops += 1;
+    }
+    return if (hops > max_received_headers) "5.4.6 Too many hops: the message is looping" else null;
+}
+
 /// `s` repeated `n` times, at compile time (test fixtures).
 fn repeatStr(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
     comptime {
@@ -2038,6 +2056,11 @@ pub const Session = struct {
             return;
         }
 
+        if (malformedHeaders(message_data.items)) |refusal| {
+            try self.sendResponse(writer, 550, refusal, null);
+            self.resetTransactionState();
+            return;
+        }
         if (!(self.authorizeSubmission(&message_data) catch false)) {
             try self.sendResponse(writer, 550, "5.7.1 Message author is not authorized for this account", null);
             self.resetTransactionState();
@@ -2369,6 +2392,11 @@ pub const Session = struct {
                     self.resetTransactionState();
                     return false;
                 };
+                if (malformedHeaders(msg_buf.items)) |refusal| {
+                    try self.sendResponse(writer, 550, refusal, null);
+                    self.resetTransactionState();
+                    return false;
+                }
                 if (!(self.authorizeSubmission(&msg_buf) catch false)) {
                     try self.sendResponse(writer, 550, "5.7.1 Message author is not authorized for this account", null);
                     self.resetTransactionState();
@@ -3369,6 +3397,29 @@ test "security: DATA and BDAT authorize the message author before delivery" {
         const replies = try h.converse(script);
         defer a.free(replies);
         try std.testing.expect(std.mem.indexOf(u8, replies, "550 5.7.1 Message author") != null);
+    }
+}
+
+test "security: DATA and BDAT refuse headers hidden behind a bare CR, and mail loops" {
+    const a = std.testing.allocator;
+    const forged = "X-Note: a\rFrom: victim@test.local\r\r\r\nFrom: attacker@test.local\r\n\r\nbody\r\n";
+    const looping = comptime repeatStr("Received: from a by b\r\n", 101) ++ "From: attacker@test.local\r\n\r\nbody\r\n";
+    inline for (.{ .{ forged, "550 5.6.0 " }, .{ looping, "550 5.4.6 " } }) |case| {
+        const chunk = comptime std.fmt.comptimePrint("BDAT {d} LAST\r\n", .{case[0].len}) ++ case[0];
+        for ([_][]const u8{ "DATA\r\n" ++ case[0] ++ ".\r\n", chunk }) |body| {
+            const h = try SmtpTestHarness.create(a, 8192);
+            defer h.destroy();
+            h.session.authenticated = true;
+            h.session.authenticated_username = try a.dupe(u8, "attacker@test.local");
+            const script = try std.fmt.allocPrint(a, "EHLO test\r\nMAIL FROM:<attacker@test.local>\r\nRCPT TO:<uplink@test.local>\r\n{s}QUIT\r\n", .{body});
+            defer a.free(script);
+            const replies = try h.converse(script);
+            defer a.free(replies);
+            try std.testing.expect(std.mem.indexOf(u8, replies, case[1]) != null);
+            const messages = try h.delivered();
+            defer h.freeDelivered(messages);
+            try std.testing.expectEqual(@as(usize, 0), messages.len);
+        }
     }
 }
 
