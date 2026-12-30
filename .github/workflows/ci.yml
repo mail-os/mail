@@ -272,6 +272,7 @@ jobs:
         python3 ../../scripts/test-eas-calendar-compose.py zig-out/bin/mail
         python3 ../../scripts/test-eas-calendar-sync.py zig-out/bin/mail
         python3 ../../scripts/test-eas-sync-state.py zig-out/bin/mail
+        python3 ../../scripts/test-eas-changes.py zig-out/bin/mail
         python3 ../../scripts/test-eas-move-items.py zig-out/bin/mail
         python3 ../../scripts/test-eas-folder-hierarchy.py zig-out/bin/mail
         python3 ../../scripts/test-local-maildir-upgrade.py zig-out/bin/mail

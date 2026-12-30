@@ -151,7 +151,7 @@ class MailClient:
         if encoded:
             commands = {"SendMail": 1, "Sync": 0, "SmartForward": 2, "SmartReply": 3,
                         "FolderSync": 9, "FolderCreate": 10, "FolderDelete": 11, "FolderUpdate": 12, "MoveItems": 13,
-                        "GetItemEstimate": 14, "Search": 16, "Ping": 18}
+                        "GetItemEstimate": 14, "Search": 16, "Ping": 18, "ItemOperations": 19}
             packed = bytes([121 if legacy else 141, commands[command], 9, 4, len(device)])
             packed += device.encode() + b"\x00\x0aSmartPhone"
             if save:

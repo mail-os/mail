@@ -1,4 +1,5 @@
 const std = @import("std");
+const html_text = @import("../antispam/html_text.zig");
 const clamav = @import("../antispam/clamav.zig");
 const smart_mime = @import("../message/smart_mime.zig");
 const message_headers = @import("../message/submission.zig");
@@ -196,7 +197,7 @@ pub fn dispatch(ctx: *Context, cmd: []const u8, body: []const u8) !Response {
     if (std.ascii.eqlIgnoreCase(cmd, "Search")) return handleSearch(ctx, body);
     if (std.ascii.eqlIgnoreCase(cmd, "MoveItems")) return handleMoveItems(ctx, body);
     if (std.mem.eql(u8, cmd, "Provision")) return handleProvision(ctx, body);
-    const command = std.meta.stringToEnum(enum { Sync, GetItemEstimate, Ping, FolderSync, FolderCreate, FolderUpdate, FolderDelete }, cmd) orelse return .{ .status = 501 };
+    const command = std.meta.stringToEnum(enum { Sync, GetItemEstimate, Ping, ItemOperations, FolderSync, FolderCreate, FolderUpdate, FolderDelete }, cmd) orelse return .{ .status = 501 };
     if (!validDevice(ctx.device_id)) return .{ .status = 400 };
     var user = ctx.db.getUserByUsername(ctx.username) catch |err| return .{ .status = if (err == error.NotFound) 401 else 503 };
     defer user.deinit(ctx.db.allocator);
@@ -206,6 +207,7 @@ pub fn dispatch(ctx: *Context, cmd: []const u8, body: []const u8) !Response {
         .Sync => handleSync(ctx, account, body),
         .GetItemEstimate => handleGetItemEstimate(ctx, account, body),
         .Ping => handlePing(ctx, account, body),
+        .ItemOperations => handleItemOperations(ctx, account, body),
         .FolderSync => handleFolderSync(ctx, account, body),
         .FolderCreate => handleFolderCreate(ctx, account, body),
         .FolderUpdate => handleFolderEdit(ctx, account, body, FH.FolderUpdate),
@@ -644,7 +646,7 @@ fn requireMailboxOwner(a: std.mem.Allocator, ctx: *Context) !void {
 
 // A Search LongId is valid only for the issuing account and the original
 // UID in its folder. A move or UID generation change requires another search.
-const MailReference = struct { folder: FolderDef, uid: i64 };
+const MailReference = struct { folder: FolderDef, uid: i64, base: []const u8 = "" };
 const SearchKey = [32]u8;
 
 fn searchKey(db: *database.Database, user_id: i64, create: bool) !SearchKey {
@@ -732,7 +734,7 @@ fn resolveSearchId(a: std.mem.Allocator, ctx: *Context, user_id: i64, id: []cons
     const generation = try ctx.db.getOrCreateMailbox(ctx.username, mailbox);
     const expected = searchSignature(key, folder.id, uid, generation.uidvalidity, base);
     if (!std.crypto.timing_safe.eql([64]u8, expected, tag[0..64].*)) return error.ItemNotFound;
-    return .{ .folder = folder, .uid = uid };
+    return .{ .folder = folder, .uid = uid, .base = base };
 }
 
 const SearchItem = struct { mail: MailItem, folder: FolderDef, validity: i64 };
@@ -1350,18 +1352,13 @@ fn handleSync(ctx: *Context, account: sync_state.Account, body: []const u8) !Res
                 if (coll.token != A.Folder or coll.page != page) continue;
                 const collection_id = coll.childText(page, A.FolderId) orelse continue;
                 const req_key = coll.childText(page, A.SyncKey) orelse "";
-                if (coll.child(page, A.Perform)) |commands| {
-                    if (commands.children.items.len != 0) {
-                        try writeSyncStatus(&w, collection_id, req_key, "6");
-                        continue;
-                    }
-                }
                 const length = w.buf.items.len;
                 const code_page = w.current_page;
-                writeSyncCollection(ctx, account, &w, collection_id, req_key) catch |err| {
+                writeSyncCollection(ctx, account, &w, coll.*, collection_id, req_key) catch |err| {
                     w.buf.shrinkRetainingCapacity(length);
                     w.current_page = code_page;
                     switch (err) {
+                        error.NothingChanged => try writeSyncStatus(&w, collection_id, req_key, "1"),
                         error.InvalidSyncKey => try writeSyncStatus(&w, collection_id, "0", "3"),
                         error.FolderHierarchyChanged => try writeSyncStatus(&w, collection_id, req_key, "12"),
                         else => try writeSyncStatus(&w, collection_id, req_key, "5"),
@@ -1400,7 +1397,17 @@ const SyncChange = struct {
     kind: u8,
     id: []const u8,
     item: ?SyncItem = null,
+    /// The device already has this message, so only its marks are sent.
+    marks_only: bool = false,
 };
+
+// Devices with an older tag receive each message again: earlier versions sent
+// undecoded MIME as the text.
+const mail_tag = "m2:";
+
+fn mailTag(a: std.mem.Allocator, seen: bool, flagged: bool) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}{d}{s}", .{ mail_tag, @intFromBool(seen), if (flagged) "f" else "" });
+}
 
 fn collectionChanges(a: std.mem.Allocator, ctx: *Context, user_id: i64, original: FolderDef, previous: sync_state.Items) ![]SyncChange {
     const A = wbxml.AirSync;
@@ -1425,7 +1432,7 @@ fn collectionChanges(a: std.mem.Allocator, ctx: *Context, user_id: i64, original
                 var id_buffer: [64]u8 = undefined;
                 const id = try a.dupe(u8, formatMailItemId(&id_buffer, key, folder, message.uid, generation.uidvalidity, base));
                 if ((try current.getOrPut(a, id)).found_existing) continue;
-                const tag: []const u8 = if (message.seen) "1" else "0";
+                const tag = try mailTag(a, message.seen, message.flagged);
                 try appendChanged(a, &changes, previous, .{ .id = id, .tag = tag, .data = .{ .mail = message } });
             }
         }
@@ -1490,10 +1497,15 @@ fn appendChanged(a: std.mem.Allocator, changes: *std.ArrayList(SyncChange), prev
     if (old) |tag| {
         if (std.mem.eql(u8, tag, item.tag)) return;
     }
-    try changes.append(a, .{ .kind = if (old == null) A.Add else A.Modify, .id = item.id, .item = item });
+    try changes.append(a, .{
+        .kind = if (old == null) A.Add else A.Modify,
+        .id = item.id,
+        .item = item,
+        .marks_only = item.data == .mail and old != null and std.mem.startsWith(u8, old.?, mail_tag),
+    });
 }
 
-fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Writer, collection: []const u8, requested_key: []const u8) !void {
+fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Writer, request: wbxml.Node, collection: []const u8, requested_key: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(ctx.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1510,12 +1522,22 @@ fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Wri
     const snapshot = (try account.load(a, folder.id)) orelse return error.InvalidSyncKey;
     if (!std.mem.eql(u8, snapshot.key, requested_key) or usesLegacyMailIds(folder, snapshot.items)) return error.InvalidSyncKey;
     var items = snapshot.items;
-    const pending = try collectionChanges(a, ctx, account.user_id, folder, items);
-    if (pending.len == 0) return writeSyncStatus(w, folder.id, requested_key, "1");
-
+    const options = bodyOptions(request.child(page, A.Options));
+    const commands: []const wbxml.Node = if (request.child(page, A.Perform)) |node| node.children.items else &.{};
     const key = try sync_state.newKey(a);
     try beginSyncCollection(w, folder.id, key, "1");
-    const window = @min(SYNC_WINDOW, pending.len);
+    if (commands.len != 0) try applySyncCommands(a, ctx, account, w, folder, commands, !std.mem.eql(u8, request.childText(page, A.DeletesAsMoves) orelse "1", "0"), options, &items);
+
+    const wanted = !std.mem.eql(u8, request.childText(page, A.GetChanges) orelse "1", "0");
+    const pending: []const SyncChange = if (wanted) try collectionChanges(a, ctx, account.user_id, folder, items) else &.{};
+    if (pending.len == 0) {
+        // Keep the key when nothing happened, so an idle device writes nothing.
+        if (commands.len == 0) return error.NothingChanged;
+        try w.end(); // Collection
+        return account.advance(a, folder.id, requested_key, key, items);
+    }
+    const asked = std.fmt.parseInt(usize, request.childText(page, A.WindowSize) orelse "", 10) catch SYNC_WINDOW;
+    const window = @min(std.math.clamp(asked, 1, SYNC_WINDOW), pending.len);
     // MS-ASCMD §2.2.3.109: <MoreAvailable/> precedes <Commands> inside <Collection>.
     if (window < pending.len) try w.emptyTag(page, A.MoreAvailable);
     try w.startTag(page, A.Perform);
@@ -1524,7 +1546,7 @@ fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Wri
         const code_page = w.current_page;
         var item_arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer item_arena.deinit();
-        writeSyncChange(item_arena.allocator(), ctx, w, change) catch |err| switch (err) {
+        writeSyncChange(item_arena.allocator(), ctx, w, change, options) catch |err| switch (err) {
             error.FileNotFound, error.EventNotFound, error.ContactNotFound, error.RevisionChanged => {
                 w.buf.shrinkRetainingCapacity(length);
                 w.current_page = code_page;
@@ -1543,7 +1565,7 @@ fn writeSyncCollection(ctx: *Context, account: sync_state.Account, w: *wbxml.Wri
     try account.advance(a, folder.id, requested_key, key, items);
 }
 
-fn writeSyncChange(a: std.mem.Allocator, ctx: *Context, w: *wbxml.Writer, change: SyncChange) !void {
+fn writeSyncChange(a: std.mem.Allocator, ctx: *Context, w: *wbxml.Writer, change: SyncChange, options: BodyOptions) !void {
     const A = wbxml.AirSync;
     const page = wbxml.Page.air_sync;
     try w.startTag(page, change.kind);
@@ -1551,7 +1573,7 @@ fn writeSyncChange(a: std.mem.Allocator, ctx: *Context, w: *wbxml.Writer, change
     if (change.item) |item| {
         try w.startTag(page, A.Data);
         switch (item.data) {
-            .mail => |mail| try writeMailAppData(a, w, mail),
+            .mail => |mail| if (change.marks_only) try writeMailMarks(w, mail) else try writeMailAppData(a, w, mail, change.id, options),
             .event => |id| {
                 const event = try ctx.store.snapshotActiveSyncEvent(a, ctx.username, id);
                 if (!std.mem.eql(u8, item.tag, try calendarTag(a, ctx, event.detail.event.etag, event.timezone)))
@@ -1571,6 +1593,238 @@ fn writeSyncChange(a: std.mem.Allocator, ctx: *Context, w: *wbxml.Writer, change
         try w.end(); // ApplicationData
     }
     try w.end(); // Add/Change/Delete
+}
+
+/// Carry out what the device did since its last sync. A change that cannot be
+/// made is answered on its own, and dropping it from `items` makes the server's
+/// version go back to the device, so one of them never blocks the folder.
+fn applySyncCommands(a: std.mem.Allocator, ctx: *Context, account: sync_state.Account, w: *wbxml.Writer, folder: FolderDef, commands: []const wbxml.Node, trash: bool, options: BodyOptions, items: *sync_state.Items) !void {
+    const A = wbxml.AirSync;
+    const page = wbxml.Page.air_sync;
+    const read_only = ctx.hosted and (try ctx.db.mailboxAccess(ctx.username)) == .read_only;
+    var answered = false;
+    for (commands) |command| {
+        if (command.page != page) continue;
+        const id = command.childText(page, A.ServerEntryId) orelse "";
+        var status: ?[]const u8 = null;
+        switch (command.token) {
+            // Nothing here can store an item written by a device.
+            A.Add => status = "6",
+            A.Modify => if (modifyItem(a, ctx, account.user_id, folder, id, command, read_only)) |tag| {
+                if (items.contains(id)) try items.put(a, id, tag);
+            } else |err| {
+                status = syncItemStatus(err);
+                if (items.contains(id)) try items.put(a, id, if (folder.mailbox != null) mail_tag else "");
+            },
+            A.Remove => {
+                removeItem(a, ctx, account.user_id, folder, id, trash, read_only) catch |err| {
+                    // Already gone is what the device asked for.
+                    if (!itemMissing(err)) status = syncItemStatus(err);
+                };
+                _ = items.remove(id);
+            },
+            A.Fetch => {},
+            else => continue,
+        }
+        if (status == null and command.token != A.Fetch) continue;
+        if (!answered) try w.startTag(page, A.Replies);
+        answered = true;
+        try w.startTag(page, command.token);
+        if (command.childText(page, A.ClientEntryId)) |client| try w.element(page, A.ClientEntryId, client);
+        if (id.len != 0) try w.element(page, A.ServerEntryId, id);
+        if (status) |code| {
+            try w.element(page, A.Status, code);
+        } else {
+            const length = w.buf.items.len;
+            const code_page = w.current_page;
+            fetchSyncItem(a, ctx, account.user_id, w, folder, id, options) catch |err| {
+                w.buf.shrinkRetainingCapacity(length);
+                w.current_page = code_page;
+                try w.element(page, A.Status, syncItemStatus(err));
+            };
+        }
+        try w.end();
+    }
+    if (answered) try w.end(); // Responses
+}
+
+fn itemMissing(err: anyerror) bool {
+    return switch (err) {
+        error.ItemNotFound, error.InvalidIdCombination, error.EventNotFound, error.ContactNotFound, error.FileNotFound => true,
+        else => false,
+    };
+}
+
+fn syncItemStatus(err: anyerror) []const u8 {
+    if (itemMissing(err)) return "8";
+    return if (err == error.Unsupported) "6" else "5";
+}
+
+fn modifyItem(a: std.mem.Allocator, ctx: *Context, user_id: i64, folder: FolderDef, id: []const u8, command: wbxml.Node, read_only: bool) ![]const u8 {
+    const mailbox = folder.mailbox orelse return error.Unsupported;
+    if (read_only) return error.AccessDenied;
+    const E = wbxml.Email;
+    const page = wbxml.Page.email;
+    const data = command.child(wbxml.Page.air_sync, wbxml.AirSync.Data) orelse return error.Unsupported;
+    const read = data.childText(page, E.Read);
+    const flag = data.child(page, E.Flag);
+    if (read == null and flag == null) return error.Unsupported;
+
+    ctx.db.lockMailboxes();
+    defer ctx.db.unlockMailboxes();
+    const item = try resolveMailItemId(a, ctx, user_id, folder, id);
+    const file = try locateMoveFile(a, ctx, mailbox, item.base);
+    var flags = webmail_maildir.flagsFrom(file.name);
+    if (read) |value| flags.seen = std.mem.eql(u8, value, "1");
+    // An empty Flag clears it, 2 is active, 1 is complete.
+    if (flag) |node| flags.flagged = std.mem.eql(u8, node.childText(page, E.FlagStatus) orelse "0", "2");
+    if (!try webmail_maildir.renameWithFlags(a, file, flags)) return error.WriteFailed;
+    return mailTag(a, flags.seen, flags.flagged);
+}
+
+fn removeItem(a: std.mem.Allocator, ctx: *Context, user_id: i64, folder: FolderDef, id: []const u8, trash: bool, read_only: bool) !void {
+    if (read_only) return error.AccessDenied;
+    const mailbox = folder.mailbox orelse {
+        const number = std.fmt.parseInt(u64, id, 10) catch return error.ItemNotFound;
+        if (!folder.is_calendar) return if (try ctx.store.deleteContactForUser(ctx.username, number)) {} else error.ContactNotFound;
+        const event = try ctx.store.snapshotActiveSyncEvent(a, ctx.username, number);
+        return ctx.store.deleteWebCalendarEvent(ctx.username, number, event.detail.event.etag);
+    };
+    ctx.db.lockMailboxes();
+    defer ctx.db.unlockMailboxes();
+    if (trash and !std.mem.eql(u8, mailbox, "Trash")) {
+        var buffer: [64]u8 = undefined;
+        _ = try moveMailItemLocked(a, ctx, user_id, .{ .id = id, .source = folder.id, .destination = "4" }, &buffer);
+        return;
+    }
+    const item = try resolveMailItemId(a, ctx, user_id, folder, id);
+    if (try webmail_store.managesDraftAt(ctx.db, ctx.username, mailbox, item.uid)) return error.ManagedDraft;
+    return webmail_maildir.removeResolvedFileLocked(a, ctx.db, ctx.username, mailbox, try locateMoveFile(a, ctx, mailbox, item.base));
+}
+
+fn locateMailItem(a: std.mem.Allocator, ctx: *Context, user_id: i64, folder: FolderDef, id: []const u8) !MailItem {
+    const mailbox = folder.mailbox orelse return error.Unsupported;
+    ctx.db.lockMailboxes();
+    defer ctx.db.unlockMailboxes();
+    const item = try resolveMailItemId(a, ctx, user_id, folder, id);
+    const file = try locateMoveFile(a, ctx, mailbox, item.base);
+    const flags = webmail_maildir.flagsFrom(file.name);
+    return .{
+        .uid = item.uid,
+        .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ file.dir, file.name }),
+        .seen = flags.seen,
+        .flagged = flags.flagged,
+        .epoch = maildirEpoch(item.base),
+    };
+}
+
+fn fetchSyncItem(a: std.mem.Allocator, ctx: *Context, user_id: i64, w: *wbxml.Writer, folder: FolderDef, id: []const u8, options: BodyOptions) !void {
+    const A = wbxml.AirSync;
+    const page = wbxml.Page.air_sync;
+    const mail = try locateMailItem(a, ctx, user_id, folder, id);
+    try w.element(page, A.Status, "1");
+    try w.startTag(page, A.Data);
+    try writeMailAppData(a, w, mail, id, options.forFetch());
+    try w.end();
+}
+
+// ============================================================================
+// ItemOperations (MS-ASCMD §2.2.2.10): one whole message or attachment
+// ============================================================================
+
+fn handleItemOperations(ctx: *Context, account: sync_state.Account, body: []const u8) !Response {
+    const I = wbxml.ItemOperations;
+    const page = wbxml.Page.item_operations;
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const root = wbxml.decode(arena.allocator(), body) catch return .{ .status = 400 };
+    const command = root.child(page, I.ItemOperations) orelse return .{ .status = 400 };
+    var w = wbxml.Writer.init(ctx.allocator);
+    errdefer w.deinit();
+    try w.writeHeader();
+    try w.startTag(page, I.ItemOperations);
+    try w.element(page, I.Status, "1");
+    try w.startTag(page, I.Response);
+    for (command.children.items) |request| {
+        if (request.page != page or request.token != I.Fetch) continue;
+        var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer scratch.deinit();
+        const length = w.buf.items.len;
+        const code_page = w.current_page;
+        fetchItem(scratch.allocator(), ctx, account.user_id, &w, request) catch |err| {
+            w.buf.shrinkRetainingCapacity(length);
+            w.current_page = code_page;
+            try w.startTag(page, I.Fetch);
+            try w.element(page, I.Status, if (itemMissing(err)) "6" else if (err == error.AttachmentNotFound) "15" else "3");
+            try w.end();
+        };
+    }
+    try w.end(); // Response
+    try w.end(); // ItemOperations
+    return .{ .body = try w.toOwnedSlice() };
+}
+
+fn fetchItem(a: std.mem.Allocator, ctx: *Context, user_id: i64, w: *wbxml.Writer, request: wbxml.Node) !void {
+    const I = wbxml.ItemOperations;
+    const A = wbxml.AirSync;
+    const B = wbxml.AirSyncBase;
+    const page = wbxml.Page.item_operations;
+    if (request.childText(wbxml.Page.air_sync_base, B.FileReference)) |reference| {
+        const split = std.mem.lastIndexOfScalar(u8, reference, ':') orelse return error.AttachmentNotFound;
+        const index = std.fmt.parseInt(usize, reference[split + 1 ..], 10) catch return error.AttachmentNotFound;
+        const id = reference[0..split];
+        const mail = try locateMailItem(a, ctx, user_id, try folderOfItem(a, ctx, user_id, id), id);
+        const message = try readMailItem(a, mail);
+        if (index >= message.attachments.len) return error.AttachmentNotFound;
+        const file = message.attachments[index];
+        try w.startTag(page, I.Fetch);
+        try w.element(page, I.Status, "1");
+        try w.element(wbxml.Page.air_sync_base, B.FileReference, reference);
+        try w.startTag(page, I.Properties);
+        try w.element(wbxml.Page.air_sync_base, B.ContentType, boundedSearchText(contentTypeName(file.content_type), 255));
+        const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(file.data.len));
+        try w.element(page, I.Data, std.base64.standard.Encoder.encode(encoded, file.data));
+        try w.end();
+        try w.end();
+        return;
+    }
+    const long_id = request.childText(wbxml.Page.search, wbxml.Search.LongId);
+    var folder: FolderDef = undefined;
+    var id: []const u8 = undefined;
+    if (long_id) |value| {
+        const found = blk: {
+            ctx.db.lockMailboxes();
+            defer ctx.db.unlockMailboxes();
+            break :blk try resolveSearchId(a, ctx, user_id, value);
+        };
+        folder = (try folderById(a, ctx, user_id, found.folder.id)) orelse return error.ItemNotFound;
+        var buffer: [64]u8 = undefined;
+        const generation = try ctx.db.getOrCreateMailbox(ctx.username, folder.mailbox.?);
+        id = try a.dupe(u8, formatMailItemId(&buffer, try searchKey(ctx.db, user_id, false), folder, found.uid, generation.uidvalidity, found.base));
+    } else {
+        id = request.childText(wbxml.Page.air_sync, A.ServerEntryId) orelse return error.InvalidRequest;
+        const collection = request.childText(wbxml.Page.air_sync, A.FolderId) orelse return error.InvalidRequest;
+        folder = (try folderById(a, ctx, user_id, collection)) orelse return error.ItemNotFound;
+    }
+    const mail = try locateMailItem(a, ctx, user_id, folder, id);
+    try w.startTag(page, I.Fetch);
+    try w.element(page, I.Status, "1");
+    if (long_id) |value| {
+        try w.element(wbxml.Page.search, wbxml.Search.LongId, value);
+    } else {
+        try w.element(wbxml.Page.air_sync, A.FolderId, folder.id);
+        try w.element(wbxml.Page.air_sync, A.ServerEntryId, id);
+    }
+    try w.element(wbxml.Page.air_sync, A.FolderType, "Email");
+    try w.startTag(page, I.Properties);
+    try writeMailAppData(a, w, mail, id, bodyOptions(request.child(page, I.Options)).forFetch());
+    try w.end();
+    try w.end();
+}
+
+fn folderOfItem(a: std.mem.Allocator, ctx: *Context, user_id: i64, id: []const u8) !FolderDef {
+    const end = std.mem.indexOfScalar(u8, id, ':') orelse return error.ItemNotFound;
+    return (try folderById(a, ctx, user_id, id[0..end])) orelse error.ItemNotFound;
 }
 
 // ============================================================================
@@ -1724,6 +1978,7 @@ const MailItem = struct {
     uid: i64,
     path: []const u8,
     seen: bool,
+    flagged: bool,
     epoch: i64,
 };
 
@@ -1757,7 +2012,8 @@ fn collectDir(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, dir_path
         try out.append(a, .{
             .uid = uid,
             .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, fname }),
-            .seen = maildirSeen(fname),
+            .seen = webmail_maildir.flagsFrom(fname).seen,
+            .flagged = webmail_maildir.flagsFrom(fname).flagged,
             .epoch = maildirEpoch(base),
         });
     }
@@ -1766,13 +2022,6 @@ fn collectDir(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, dir_path
 fn maildirBaseName(filename: []const u8) []const u8 {
     if (std.mem.indexOf(u8, filename, ":2,")) |idx| return filename[0..idx];
     return filename;
-}
-
-fn maildirSeen(filename: []const u8) bool {
-    if (std.mem.indexOf(u8, filename, ":2,")) |idx| {
-        return std.mem.indexOfScalar(u8, filename[idx + 3 ..], 'S') != null;
-    }
-    return false;
 }
 
 fn maildirEpoch(base: []const u8) i64 {
@@ -1788,43 +2037,166 @@ fn maildirEpoch(base: []const u8) i64 {
 // WBXML item serialisation
 // ============================================================================
 
-const MAX_MAIL_SYNC_READ: usize = 256 * 1024;
+const max_mail_bytes = 64 * 1024 * 1024;
 
-fn writeMailAppData(a: std.mem.Allocator, w: *wbxml.Writer, it: MailItem) !void {
+/// How the device wants message text: the BodyPreference and MIMESupport it
+/// sent, or plain text when it sent none.
+const BodyOptions = struct {
+    text: ?usize = null,
+    html: ?usize = null,
+    mime: ?usize = null,
+    ceiling: usize = 200 * 1024,
+
+    /// One message the user opened, so the usual size limits do not apply.
+    fn forFetch(self: BodyOptions) BodyOptions {
+        var out = self;
+        out.ceiling = max_mail_bytes;
+        if (self.text == null and self.html == null and self.mime == null) out.text = max_mail_bytes;
+        return out;
+    }
+};
+
+fn bodyOptions(options: ?*const wbxml.Node) BodyOptions {
+    const B = wbxml.AirSyncBase;
+    const page = wbxml.Page.air_sync_base;
+    var out: BodyOptions = .{};
+    const node = options orelse return out;
+    for (node.children.items) |*preference| {
+        if (preference.page != page or preference.token != B.BodyPreference) continue;
+        const limit = std.fmt.parseInt(usize, preference.childText(page, B.TruncationSize) orelse "", 10) catch max_mail_bytes;
+        const kind = std.fmt.parseInt(u8, preference.childText(page, B.Type) orelse "", 10) catch continue;
+        switch (kind) {
+            1 => out.text = limit,
+            2 => out.html = limit,
+            // MIMESupport 2 is every message; 1 is signed mail only.
+            4 => if (std.mem.eql(u8, node.childText(wbxml.Page.air_sync, wbxml.AirSync.MIMESupport) orelse "0", "2")) {
+                out.mime = limit;
+            },
+            else => {},
+        }
+    }
+    return out;
+}
+
+const MailBody = struct { kind: []const u8, data: []const u8, limit: usize };
+
+fn chooseBody(a: std.mem.Allocator, message: webmail_maildir.MessageDetail, raw: []const u8, options: BodyOptions) !MailBody {
+    if (options.mime) |limit| return .{ .kind = "4", .data = raw, .limit = limit };
+    const blank = std.mem.trim(u8, message.text_body, " \t\r\n").len == 0;
+    if (options.html) |limit| {
+        if (message.html_body.len != 0) return .{ .kind = "2", .data = message.html_body, .limit = limit };
+        if (options.text == null) return .{ .kind = "2", .data = try textAsHtml(a, message.text_body), .limit = limit };
+    }
+    const text = if (blank and message.html_body.len != 0)
+        html_text.extract(message.html_body, try a.alloc(u8, message.html_body.len))
+    else
+        message.text_body;
+    return .{ .kind = "1", .data = text, .limit = options.text orelse MAX_BODY };
+}
+
+fn textAsHtml(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "<html><body>");
+    for (text) |byte| switch (byte) {
+        '<' => try out.appendSlice(a, "&lt;"),
+        '>' => try out.appendSlice(a, "&gt;"),
+        '&' => try out.appendSlice(a, "&amp;"),
+        '\r' => {},
+        '\n' => try out.appendSlice(a, "<br>\r\n"),
+        else => try out.append(a, byte),
+    };
+    try out.appendSlice(a, "</body></html>");
+    return out.items;
+}
+
+fn contentTypeName(value: []const u8) []const u8 {
+    const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+    const name = std.mem.trim(u8, value[0..end], " \t\r\n");
+    return if (name.len == 0) "application/octet-stream" else name;
+}
+
+const ReadMessage = struct { raw: []const u8, detail: webmail_maildir.MessageDetail, attachments: []const webmail_maildir.AttachmentInfo };
+
+fn readMailItem(a: std.mem.Allocator, it: MailItem) !ReadMessage {
+    if (try fs_compat.getFileSize(it.path) > max_mail_bytes) return error.MessageTooLarge;
+    const raw = try fs_compat.readFileAlloc(a, it.path);
+    const detail = webmail_maildir.parseMessage(a, "", it.uid, std.fs.path.basename(it.path), raw);
+    return .{ .raw = raw, .detail = detail, .attachments = detail.attachments };
+}
+
+fn writeMailMarks(w: *wbxml.Writer, it: MailItem) !void {
+    const E = wbxml.Email;
+    const page = wbxml.Page.email;
+    try w.element(page, E.Read, if (it.seen) "1" else "0");
+    if (!it.flagged) return w.emptyTag(page, E.Flag);
+    try w.startTag(page, E.Flag);
+    try w.element(page, E.FlagStatus, "2");
+    try w.end();
+}
+
+fn writeMailAppData(a: std.mem.Allocator, w: *wbxml.Writer, it: MailItem, id: []const u8, options: BodyOptions) !void {
     const E = wbxml.Email;
     const B = wbxml.AirSyncBase;
+    const mail = wbxml.Page.email;
+    const base = wbxml.Page.air_sync_base;
 
-    const file = try fs_compat.cwd().openFile(it.path, .{});
-    defer file.close();
-    const buf = try a.alloc(u8, MAX_MAIL_SYNC_READ);
-    const n = try file.readAll(buf);
-    const raw = buf[0..n];
-    const split = headerBodySplit(raw);
-    const headers = raw[0..split.header_end];
-    const body_raw = raw[split.body_start..];
-    const body = if (body_raw.len > MAX_BODY) body_raw[0..MAX_BODY] else body_raw;
+    const message = try readMailItem(a, it);
+    const headers = message.detail;
+    try w.element(mail, E.From, boundedSearchText(headers.from, 32 * 1024));
+    try w.element(mail, E.To, boundedSearchText(headers.to, 32 * 1024));
+    if (headers.cc.len != 0) try w.element(mail, E.Cc, boundedSearchText(headers.cc, 32 * 1024));
+    if (headers.reply_to.len != 0) try w.element(mail, E.ReplyTo, boundedSearchText(headers.reply_to, 1024));
+    try w.element(mail, E.Subject, if (headers.subject.len == 0) "(no subject)" else boundedSearchText(headers.subject, 2048));
+    try w.element(mail, E.DateReceived, isoFromEpoch(a, it.epoch));
+    try w.element(mail, E.DisplayTo, boundedSearchText(headers.to, 1024));
+    try w.element(mail, E.Importance, "1");
+    try w.element(mail, E.MessageClass, "IPM.Note");
+    try w.element(mail, E.InternetCPID, "65001");
+    try w.element(mail, E.ContentClass, "urn:content-classes:message");
+    try writeMailMarks(w, it);
 
-    try w.element(wbxml.Page.email, E.From, headerValue(a, headers, "from") orelse "");
-    try w.element(wbxml.Page.email, E.To, headerValue(a, headers, "to") orelse "");
-    try w.element(wbxml.Page.email, E.Subject, headerValue(a, headers, "subject") orelse "(no subject)");
-    try w.element(wbxml.Page.email, E.DateReceived, isoFromEpoch(a, it.epoch));
-    try w.element(wbxml.Page.email, E.DisplayTo, headerValue(a, headers, "to") orelse "");
-    try w.element(wbxml.Page.email, E.Importance, "1");
-    try w.element(wbxml.Page.email, E.Read, if (it.seen) "1" else "0");
-    try w.element(wbxml.Page.email, E.MessageClass, "IPM.Note");
-    try w.element(wbxml.Page.email, E.ContentClass, "urn:content-classes:message");
-
-    try w.startTag(wbxml.Page.air_sync_base, B.Body);
-    try w.element(wbxml.Page.air_sync_base, B.Type, "1"); // plain text
+    const body = try chooseBody(a, headers, message.raw, options);
+    const shown = boundedBody(body.data, @min(body.limit, options.ceiling));
+    try w.startTag(base, B.Body);
+    try w.element(base, B.Type, body.kind);
     // MS-ASAIRS §2.2.2.23: EstimatedDataSize reports full pre-truncation size.
-    try w.elementInt(wbxml.Page.air_sync_base, B.EstimatedDataSize, @intCast(body_raw.len));
-    try w.element(wbxml.Page.air_sync_base, B.Truncated, if (body_raw.len > MAX_BODY) "1" else "0");
-    if (body.len > 0) {
-        try w.startTag(wbxml.Page.air_sync_base, B.Data);
-        try w.opaqueData(body);
-        try w.end();
+    try w.elementInt(base, B.EstimatedDataSize, @intCast(body.data.len));
+    try w.element(base, B.Truncated, if (shown.len < body.data.len) "1" else "0");
+    if (shown.len > 0) {
+        if (std.unicode.utf8ValidateSlice(shown)) {
+            try w.element(base, B.Data, shown);
+        } else {
+            try w.startTag(base, B.Data);
+            try w.opaqueData(shown);
+            try w.end();
+        }
     }
     try w.end(); // Body
+    try w.element(base, B.NativeBodyType, if (headers.html_body.len != 0) "2" else "1");
+
+    if (message.attachments.len == 0) return;
+    try w.startTag(base, B.Attachments);
+    for (message.attachments, 0..) |file, index| {
+        try w.startTag(base, B.Attachment);
+        try w.element(base, B.DisplayName, if (file.filename.len == 0) "attachment" else boundedSearchText(file.filename, 1024));
+        try w.element(base, B.FileReference, try std.fmt.allocPrint(a, "{s}:{d}", .{ id, index }));
+        try w.element(base, B.Method, "1");
+        try w.elementInt(base, B.EstimatedDataSize, @intCast(file.size));
+        if (file.content_id.len != 0) {
+            try w.element(base, B.ContentId, boundedSearchText(std.mem.trim(u8, file.content_id, "<> "), 255));
+            try w.element(base, B.IsInline, "1");
+        }
+        try w.end();
+    }
+    try w.end();
+}
+
+/// Shorten text without cutting a character in half.
+fn boundedBody(value: []const u8, limit: usize) []const u8 {
+    if (value.len <= limit) return value;
+    var end = limit;
+    while (end > 0 and limit - end < 4 and value[end] & 0xc0 == 0x80) end -= 1;
+    return value[0..end];
 }
 
 fn writeEventAppData(a: std.mem.Allocator, w: *wbxml.Writer, detail: caldav_store.CalendarEventDetail, series: ?calendar_wire.Series) !void {
@@ -1943,40 +2315,6 @@ fn writeContactAppData(w: *wbxml.Writer, c: caldav_store.ActiveSyncContact) !voi
 // Header / date helpers
 // ============================================================================
 
-const Split = struct { header_end: usize, body_start: usize };
-
-fn headerBodySplit(raw: []const u8) Split {
-    if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |i| return .{ .header_end = i, .body_start = i + 4 };
-    if (std.mem.indexOf(u8, raw, "\n\n")) |i| return .{ .header_end = i, .body_start = i + 2 };
-    return .{ .header_end = raw.len, .body_start = raw.len };
-}
-
-fn headerValue(a: std.mem.Allocator, headers: []const u8, name: []const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, headers, '\n');
-    var collecting = false;
-    var acc = std.ArrayList(u8).empty;
-    while (lines.next()) |line_raw| {
-        const line = std.mem.trimEnd(u8, line_raw, "\r");
-        if (collecting) {
-            if (line.len > 0 and (line[0] == ' ' or line[0] == '\t')) {
-                acc.append(a, ' ') catch {};
-                acc.appendSlice(a, std.mem.trim(u8, line, " \t")) catch {};
-                continue;
-            }
-            return acc.items;
-        }
-        if (line.len < name.len + 1) continue;
-        if (std.ascii.eqlIgnoreCase(line[0..name.len], name) and line[name.len] == ':') {
-            const val = std.mem.trim(u8, line[name.len + 1 ..], " \t");
-            acc.appendSlice(a, val) catch return val;
-            collecting = true;
-        }
-    }
-    if (collecting) return acc.items;
-    return null;
-}
-
-/// EAS DateReceived form `YYYY-MM-DDTHH:MM:SS.000Z`.
 fn isoFromEpoch(a: std.mem.Allocator, epoch: i64) []const u8 {
     const c = civilFromEpoch(epoch);
     return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.000Z", .{
@@ -2013,17 +2351,27 @@ fn civilFromEpoch(epoch: i64) Civil {
 
 test "maildir helpers" {
     try std.testing.expectEqualStrings("1700000000.abc", maildirBaseName("1700000000.abc:2,S"));
-    try std.testing.expect(maildirSeen("1700000000.abc:2,S"));
-    try std.testing.expect(!maildirSeen("1700000000.abc:2,"));
     try std.testing.expectEqual(@as(i64, 1700000000), maildirEpoch("1700000000.abc"));
 }
 
-test "header value lookup is case-insensitive and unfolds" {
+test "message text is cut between characters and offered in the wanted form" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const h = "From: a@b.com\r\nSubject: hello\r\n world\r\nTo: c@d.com";
-    try std.testing.expectEqualStrings("a@b.com", headerValue(arena.allocator(), h, "from").?);
-    try std.testing.expectEqualStrings("hello world", headerValue(arena.allocator(), h, "subject").?);
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("caf", boundedBody("caf\u{e9}", 4));
+    try std.testing.expectEqualStrings("caf\u{e9}", boundedBody("caf\u{e9}", 5));
+
+    const raw = "From: a@example.test\r\nSubject: =?utf-8?Q?Caf=C3=A9?=\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>One &amp; two</p>";
+    const message = webmail_maildir.parseMessage(a, "", 1, "1.a", raw);
+    try std.testing.expectEqualStrings("Caf\u{e9}", message.subject);
+    const plain = try chooseBody(a, message, raw, .{});
+    try std.testing.expectEqualStrings("1", plain.kind);
+    try std.testing.expect(std.mem.indexOf(u8, plain.data, "One & two") != null);
+    const html = try chooseBody(a, message, raw, .{ .text = 100, .html = 200 });
+    try std.testing.expectEqualStrings("2", html.kind);
+    try std.testing.expectEqual(@as(usize, 200), html.limit);
+    try std.testing.expectEqualStrings(raw, (try chooseBody(a, message, raw, .{ .mime = 10 })).data);
+    try std.testing.expectEqualStrings("<html><body>1 &lt; 2<br>\r\n</body></html>", try textAsHtml(a, "1 < 2\r\n"));
 }
 
 test "epoch formatting" {

@@ -942,6 +942,11 @@ pub fn getMessage(
     return parseDetail(allocator, canonical, uid, file.name, raw, null);
 }
 
+/// Read a message for a client that already located its file.
+pub fn parseMessage(allocator: std.mem.Allocator, folder: []const u8, uid: i64, name: []const u8, raw: []const u8) MessageDetail {
+    return parseDetail(allocator, folder, uid, name, raw, null);
+}
+
 fn parseDetail(allocator: std.mem.Allocator, folder: []const u8, uid: i64, name: []const u8, raw: []const u8, version: ?MessageVersion) MessageDetail {
     const headers = parseHeaders(allocator, raw) catch HeaderSet{};
     const body = extractBestBody(allocator, raw) catch BodyParts{};
@@ -1369,28 +1374,29 @@ pub fn setFlagsLocked(allocator: std.mem.Allocator, db: *database.Database, user
         const ref = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
         if (!isSafeName(ref.name)) return MaildirError.WriteFailed;
 
-        const base = imap.MaildirFlags.baseName(ref.name);
-        const full_flags: imap.MaildirFlags = .{
-            .seen = flags.seen,
-            .answered = flags.answered,
-            .flagged = flags.flagged,
-            .draft = flags.draft,
-            .deleted = flags.deleted,
-            .keywords = maildir_keywords.fromFilename(ref.name),
-        };
-        var suffix_buf: [maildir_keywords.suffix_capacity]u8 = undefined;
-        const suffix = full_flags.toSuffix(&suffix_buf);
-        const new_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, suffix });
-
-        if (std.mem.eql(u8, ref.name, new_name)) return flags; // already in the desired state
-
-        const old_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, ref.name });
-        const new_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, new_name });
-        if (renamePath(old_path, new_path)) return flags;
+        if (try renameWithFlags(allocator, ref, flags)) return flags;
         // Rename failed — the file may have been renamed out from under us. Loop
         // to re-resolve; if it fails again, report a conflict.
     }
     return MaildirError.Conflict;
+}
+
+/// Record `flags` in the file's name, keeping its keywords.
+pub fn renameWithFlags(allocator: std.mem.Allocator, ref: FileRef, flags: Flags) !bool {
+    const full_flags: imap.MaildirFlags = .{
+        .seen = flags.seen,
+        .answered = flags.answered,
+        .flagged = flags.flagged,
+        .draft = flags.draft,
+        .deleted = flags.deleted,
+        .keywords = maildir_keywords.fromFilename(ref.name),
+    };
+    var suffix_buf: [maildir_keywords.suffix_capacity]u8 = undefined;
+    const new_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ imap.MaildirFlags.baseName(ref.name), full_flags.toSuffix(&suffix_buf) });
+    if (std.mem.eql(u8, ref.name, new_name)) return true;
+    const old_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, ref.name });
+    const new_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, new_name });
+    return renamePath(old_path, new_path);
 }
 
 /// Move a message (by UID) to another folder. The file is physically moved and
@@ -1615,16 +1621,20 @@ pub fn deleteMessageLocked(allocator: std.mem.Allocator, db: *database.Database,
         // Permanent delete from Trash.
         _ = db.getOrCreateMailbox(user, canonical) catch {};
         const ref = (try findByUid(allocator, db, user, canonical, uid)) orelse return MaildirError.MessageNotFound;
-        if (!isSafeName(ref.name)) return MaildirError.WriteFailed;
-        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, ref.name });
-        try maildir_index.markLocked(db, user, false, &.{message_refs.location(canonical, ref.name)});
-        try unlinkPath(allocator, path); // propagate failure — don't report a phantom success
-        db.removeUidForFile(user, canonical, ref.name) catch {};
-        message_refs.forget(db, user, message_refs.location(canonical, ref.name)) catch |err| std.log.warn("could not retire webmail message reference: {}", .{err});
-        return;
+        return removeResolvedFileLocked(allocator, db, user, canonical, ref);
     }
 
     _ = try moveMessageLocked(allocator, db, user, canonical, uid, "Trash");
+}
+
+/// Delete one message file for good, with everything recorded about it.
+pub fn removeResolvedFileLocked(allocator: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, ref: FileRef) !void {
+    if (!isSafeName(ref.name)) return MaildirError.WriteFailed;
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ ref.dir, ref.name });
+    try maildir_index.markLocked(db, user, false, &.{message_refs.location(folder, ref.name)});
+    try unlinkPath(allocator, path); // propagate failure — don't report a phantom success
+    db.removeUidForFile(user, folder, ref.name) catch {};
+    message_refs.forget(db, user, message_refs.location(folder, ref.name)) catch |err| std.log.warn("could not retire webmail message reference: {}", .{err});
 }
 
 // ── Minimal RFC 5322 / MIME parsing ──────────────────────────────────────────

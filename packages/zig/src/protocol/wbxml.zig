@@ -47,6 +47,7 @@ pub const Page = struct {
     pub const provision: u8 = 14;
     pub const gal: u8 = 16;
     pub const search: u8 = 15;
+    pub const item_operations: u8 = 20;
     pub const air_sync_base: u8 = 17;
     pub const compose_mail: u8 = 21;
 };
@@ -76,6 +77,17 @@ pub const Search = struct {
 // ============================================================================
 // Tag tokens, grouped by page (bare token values, no flags)
 // ============================================================================
+
+pub const ItemOperations = struct {
+    pub const ItemOperations: u8 = 0x05;
+    pub const Fetch: u8 = 0x06;
+    pub const Store: u8 = 0x07;
+    pub const Options: u8 = 0x08;
+    pub const Properties: u8 = 0x0b;
+    pub const Data: u8 = 0x0c;
+    pub const Status: u8 = 0x0d;
+    pub const Response: u8 = 0x0e;
+};
 
 pub const ComposeMail = struct {
     pub const SendMail: u8 = 0x05;
