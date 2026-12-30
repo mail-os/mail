@@ -189,12 +189,28 @@ pub const WebmailHttpServer = struct {
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     per_address: connection_limit.PerAddress = .{},
     file_transfers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// Anyone with a file link can hold these, so they are not the ones that
+    /// signed-in uploads need.
+    public_downloads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    public_downloads_by_address: connection_limit.PerAddress = .{},
     assistant_mutations: @import("../core/mutex_compat.zig").Mutex = .{},
 
     fn claimFileTransfer(self: *WebmailHttpServer) bool {
         if (self.file_transfers.fetchAdd(1, .acq_rel) < 4) return true;
         self.releaseFileTransfer();
         return false;
+    }
+
+    fn claimPublicDownload(self: *WebmailHttpServer, ip: []const u8) bool {
+        if (!self.public_downloads_by_address.acquire(ip, 2)) return false;
+        if (self.public_downloads.fetchAdd(1, .acq_rel) < 6) return true;
+        self.releasePublicDownload(ip);
+        return false;
+    }
+
+    fn releasePublicDownload(self: *WebmailHttpServer, ip: []const u8) void {
+        _ = self.public_downloads.fetchSub(1, .release);
+        self.public_downloads_by_address.release(ip);
     }
 
     fn releaseFileTransfer(self: *WebmailHttpServer) void {
@@ -573,12 +589,11 @@ fn validateHeaders(headers_block: []const u8) error{MalformedRequest}!void {
 fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator: std.mem.Allocator) !?Request {
     var buf: std.ArrayList(u8) = .empty;
     var chunk: [8192]u8 = undefined;
-    const header_deadline_ms = time_compat.milliTimestamp() + 30_000;
+    conn.read_deadline_ms = time_compat.milliTimestamp() + 30_000;
 
     // Read until we have the full header block.
     var header_len: usize = 0;
     while (true) {
-        if (time_compat.milliTimestamp() > header_deadline_ms) return error.MalformedRequest;
         const n = conn.read(&chunk) catch |err| {
             if (buf.items.len == 0) return null;
             return err;
@@ -676,9 +691,8 @@ fn readRequest(server: *WebmailHttpServer, conn: *webmail_tls.Stream, allocator:
     if (try findContentLength(headers_block)) |clen| {
         if (clen > body_limit) return error.RequestTooLarge;
         try buf.ensureTotalCapacity(allocator, header_len + clen);
-        const body_deadline_ms = time_compat.milliTimestamp() + @as(i64, if (file_upload or attachment_upload) 300_000 else 60_000);
+        conn.read_deadline_ms = time_compat.milliTimestamp() + @as(i64, if (file_upload or attachment_upload) 300_000 else 60_000);
         while (buf.items.len - header_len < clen) {
-            if (time_compat.milliTimestamp() > body_deadline_ms) return error.MalformedRequest;
             const remaining = header_len + clen - buf.items.len;
             const n = try conn.read(chunk[0..@min(chunk.len, remaining)]);
             if (n == 0) break;
@@ -3188,9 +3202,10 @@ fn handleFileLinkPublic(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a
             return sendError(conn, a, 404, "file_link_unavailable", unavailable);
         break :blk body.token;
     };
-    if (download and !server.claimFileTransfer())
+    const ip = if (download) clientIp(req, conn) else "";
+    if (download and !server.claimPublicDownload(ip))
         return sendError(conn, a, 503, "file_transfers_busy", "File transfers are busy. Try again shortly.");
-    defer if (download) server.releaseFileTransfer();
+    defer if (download) server.releasePublicDownload(ip);
     const result = (try file_links.read(a, server.db, token, time_compat.timestamp(), download)) orelse
         return sendError(conn, a, 404, "file_link_unavailable", unavailable);
     if (!download) return sendJson(conn, a, 200, try service_mod.json(a, result.file), null);
@@ -5711,6 +5726,9 @@ fn sendStatus(conn: *webmail_tls.Stream, arena: std.mem.Allocator, status: u16, 
 }
 
 fn writeAll(conn: *webmail_tls.Stream, data: []const u8) !void {
+    // Enough for the largest file on a slow line, and an end for a reader
+    // that takes a few bytes a minute.
+    if (conn.write_deadline_ms == null) conn.write_deadline_ms = time_compat.milliTimestamp() + 10 * 60_000;
     // Stream.writeAll handles the write loop (and TLS record chunking).
     try conn.writeAll(data);
 }

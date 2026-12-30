@@ -17,7 +17,21 @@ pub const TlsError = error{
     NotConfigured,
     HandshakeFailed,
     Closed,
+    Timeout,
 };
+
+/// Waits until `conn` has something to read, or fails once the deadline has
+/// passed. A socket's own timeout starts again at every byte, so on its own it
+/// lets a peer keep a connection for as long as it cares to send one.
+fn waitReadable(conn: socket.Connection, deadline_ms: i64) TlsError!void {
+    while (true) {
+        const left = deadline_ms - time_compat.milliTimestamp();
+        if (left <= 0) return TlsError.Timeout;
+        var fds = [1]std.c.pollfd{.{ .fd = conn.fd, .events = std.c.POLL.IN, .revents = 0 }};
+        // Zero is a timeout and negative an interrupted wait: look again.
+        if (std.c.poll(&fds, 1, @intCast(@min(left, 60_000))) > 0) return;
+    }
+}
 
 /// A read/write stream that is either plain TCP or TLS over TCP.
 pub const Stream = struct {
@@ -31,6 +45,22 @@ pub const Stream = struct {
     clear_off: usize = 0, // start of unread cleartext
     clear_len: usize = 0, // end of valid cleartext
     closed: bool = false,
+    /// When reading or writing has to be over, however steadily it trickles.
+    read_deadline_ms: ?i64 = null,
+    write_deadline_ms: ?i64 = null,
+
+    fn receive(self: *Stream, buf: []u8) !usize {
+        if (self.read_deadline_ms) |deadline| try waitReadable(self.conn, deadline);
+        return self.conn.read(buf);
+    }
+
+    /// A blocked send returns after the socket's send timeout with what it
+    /// managed, so checking between sends is enough.
+    fn send(self: *Stream, data: []const u8) !usize {
+        if (self.write_deadline_ms) |deadline|
+            if (time_compat.milliTimestamp() > deadline) return TlsError.Timeout;
+        return self.conn.write(data);
+    }
 
     pub fn plain(conn: socket.Connection) Stream {
         return .{ .conn = conn };
@@ -42,7 +72,7 @@ pub const Stream = struct {
 
     /// Read up to buf.len bytes of cleartext. Returns 0 at end of stream.
     pub fn read(self: *Stream, buf: []u8) !usize {
-        if (self.tls_conn == null) return self.conn.read(buf);
+        if (self.tls_conn == null) return self.receive(buf);
 
         // Serve any already-decrypted cleartext first.
         if (self.clear_off < self.clear_len) return self.copyOut(buf);
@@ -79,7 +109,8 @@ pub const Stream = struct {
             // A single record larger than the buffer can never be decrypted.
             if (self.cipher_len >= self.cipher_buf.len) return TlsError.Closed;
 
-            const n = self.conn.read(self.cipher_buf[self.cipher_len..]) catch return TlsError.Closed;
+            const n = self.receive(self.cipher_buf[self.cipher_len..]) catch |err|
+                return if (err == error.Timeout) TlsError.Timeout else TlsError.Closed;
             if (n == 0) {
                 self.closed = true;
                 return 0;
@@ -101,7 +132,7 @@ pub const Stream = struct {
         if (self.tls_conn == null) {
             var off: usize = 0;
             while (off < data.len) {
-                const n = try self.conn.write(data[off..]);
+                const n = try self.send(data[off..]);
                 if (n == 0) return TlsError.Closed;
                 off += n;
             }
@@ -117,7 +148,7 @@ pub const Stream = struct {
             if (enc.cleartext_pos == 0) return TlsError.Closed;
             var sent: usize = 0;
             while (sent < enc.ciphertext.len) {
-                const n = try self.conn.write(enc.ciphertext[sent..]);
+                const n = try self.send(enc.ciphertext[sent..]);
                 if (n == 0) return TlsError.Closed;
                 sent += n;
             }
@@ -172,6 +203,7 @@ pub fn handshake(conn: socket.Connection, cert: *tls.config.CertKeyPair) !Stream
 
         if (!server.done()) {
             if (recv_len >= recv_buf.len) return TlsError.HandshakeFailed;
+            waitReadable(conn, deadline_ms) catch return TlsError.HandshakeFailed;
             const n = conn.read(recv_buf[recv_len..]) catch return TlsError.HandshakeFailed;
             if (n == 0) return TlsError.HandshakeFailed;
             recv_len += n;
@@ -186,4 +218,31 @@ pub fn handshake(conn: socket.Connection, cert: *tls.config.CertKeyPair) !Stream
         stream.cipher_len = recv_len;
     }
     return stream;
+}
+
+test "a peer that sends nothing, or reads nothing, is given up at the deadline" {
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SkipZigTest;
+    const peer = socket.Connection{ .fd = fds[1] };
+    defer peer.close();
+    var stream = Stream.plain(.{ .fd = fds[0] });
+    defer stream.conn.close();
+
+    var buf: [8]u8 = undefined;
+    const started = time_compat.milliTimestamp();
+    stream.read_deadline_ms = started + 50;
+    try std.testing.expectError(error.Timeout, stream.read(&buf));
+    try std.testing.expect(time_compat.milliTimestamp() - started < 5_000);
+
+    // What arrives in time is read; what arrives later is not waited for.
+    stream.read_deadline_ms = time_compat.milliTimestamp() + 5_000;
+    _ = try peer.write("hello");
+    try std.testing.expectEqual(@as(usize, 5), try stream.read(&buf));
+    _ = try peer.write("late");
+    stream.read_deadline_ms = time_compat.milliTimestamp() - 1;
+    try std.testing.expectError(error.Timeout, stream.read(&buf));
+
+    try stream.writeAll("answer");
+    stream.write_deadline_ms = time_compat.milliTimestamp() - 1;
+    try std.testing.expectError(error.Timeout, stream.writeAll("answer"));
 }
