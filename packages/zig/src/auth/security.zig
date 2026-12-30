@@ -52,9 +52,9 @@ pub const RateLimiter = struct {
     }
 
     /// What an address is counted under: an IPv6 customer owns a whole /64, so
-    /// a limit per address would be no limit. Loopback and anything that is
-    /// not an address keep their own text.
+    /// a limit per address would be no limit. Everything else keeps its text.
     fn clientKey(buffer: *connection_limit.Key, address: []const u8) []const u8 {
+        if (std.mem.indexOfScalar(u8, address, ':') == null) return address;
         buffer.* = connection_limit.key(address) orelse return address;
         return buffer;
     }
@@ -522,4 +522,15 @@ test "security: a late authentication success cannot refund a new window" {
     try std.testing.expectEqual(@as(u32, 1), counter.count);
     limiter.finishAuthSuccess("192.0.2.1", current);
     try std.testing.expectEqual(@as(u32, 0), counter.count);
+}
+
+test "security: failed logins from one IPv6 network share a budget" {
+    var limiter = RateLimiter.init(std.testing.allocator, 3600, 1000, 1000, 3600);
+    defer limiter.deinit();
+    limiter.max_auth_attempts = 2;
+    try std.testing.expect(try limiter.beginAuthAttempt("2001:db8:1:2::1") != null);
+    try std.testing.expect(try limiter.beginAuthAttempt("2001:db8:1:2::2") != null);
+    try std.testing.expect(try limiter.beginAuthAttempt("2001:db8:1:2:9::3") == null);
+    try std.testing.expect(try limiter.beginAuthAttempt("2001:db8:1:3::1") != null);
+    try std.testing.expect(try limiter.beginAuthAttempt("192.0.2.1") != null);
 }
