@@ -498,8 +498,8 @@ fn connectOutboundMx(mx_host_z: [:0]const u8, mx_host: []const u8) !std.posix.so
 
         const sock = try socket_compat.openOutboundIpv4();
         const tv: std.posix.timeval = .{ .sec = 30, .usec = 0 };
-        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket_compat.setOption(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket_compat.setOption(sock, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 
         if (std.c.connect(sock, addr, entry.addrlen) == 0) {
             return sock;
@@ -642,7 +642,7 @@ fn deliverOver(
     // the connection, so a missing answer is not a failure to send again.
     transport.writeAll(".\r\n") catch return error.SmtpOutcomeUnknown;
     const patience: std.posix.timeval = .{ .sec = final_reply_limit_s, .usec = 0 };
-    std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&patience)) catch {};
+    socket_compat.setOption(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&patience)) catch {};
 
     {
         const reply = readReplyWithin(transport, &recv_buf, final_reply_limit_s * 1000) catch return error.SmtpOutcomeUnknown;

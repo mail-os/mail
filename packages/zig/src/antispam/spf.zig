@@ -1,4 +1,5 @@
 const std = @import("std");
+const socket_compat = @import("../core/socket_compat.zig");
 const posix = std.posix;
 const io_compat = @import("../core/io_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
@@ -264,8 +265,8 @@ fn udpExchange(server: []const u8, query: []const u8, recv: []u8) DnsError!usize
 
     // 5 second receive timeout so we never block forever.
     const tv: posix.timeval = .{ .sec = 5, .usec = 0 };
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+    socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 
     // Build the destination sockaddr_in for <server>:53 (addr in network order).
     const sa: posix.sockaddr.in = .{
@@ -299,8 +300,8 @@ fn tcpExchange(server: []const u8, query: []const u8, recv: []u8) DnsError!usize
     defer _ = std.c.close(fd);
 
     const tv: posix.timeval = .{ .sec = 5, .usec = 0 };
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+    socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 
     const sa: posix.sockaddr.in = .{
         .family = posix.AF.INET,

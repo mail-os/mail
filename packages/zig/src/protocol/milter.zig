@@ -691,8 +691,8 @@ pub const MilterClient = struct {
             .sec = @intCast(ms / 1000),
             .usec = @intCast((ms % 1000) * 1000),
         };
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket.setOption(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket.setOption(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
     }
 
     /// Connect via TCP.

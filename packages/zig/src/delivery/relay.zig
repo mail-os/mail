@@ -1,4 +1,5 @@
 const std = @import("std");
+const socket_compat = @import("../core/socket_compat.zig");
 const posix = std.posix;
 const time_compat = @import("../core/time_compat.zig");
 
@@ -93,8 +94,8 @@ pub const SMTPRelay = struct {
         const sec: @TypeOf(@as(posix.timeval, undefined).sec) = @intCast(@max(self.timeout_ms / 1000, 1));
         const usec: @TypeOf(@as(posix.timeval, undefined).usec) = @intCast((self.timeout_ms % 1000) * 1000);
         const tv: posix.timeval = .{ .sec = sec, .usec = usec };
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-        posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 
         const sockaddr = posix.sockaddr.in{
             .family = posix.AF.INET,

@@ -250,8 +250,8 @@ pub const Server = struct {
         // between reads, so it never fired for a fully silent peer.
         const timeout_secs: i64 = @intCast(@max(ctx.server.config.timeout_seconds, 1));
         const tv: std.posix.timeval = .{ .sec = @intCast(timeout_secs), .usec = 0 };
-        std.posix.setsockopt(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-        std.posix.setsockopt(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket.setOption(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket.setOption(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 
         // The peer IP lives in this thread's own copy of the connection, so a
         // slice into it is valid for the whole session.

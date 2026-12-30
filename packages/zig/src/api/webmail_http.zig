@@ -459,9 +459,9 @@ fn handleConnectionThread(ctx: ConnCtx) void {
     // then bound read time with RCVTIMEO so a stuck client still frees the thread.
     ctx.connection.setBlocking();
     const rcv_tv: std.posix.timeval = .{ .sec = if (ctx.server.config.provisioning != null) 5 else 120, .usec = 0 };
-    std.posix.setsockopt(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+    socket.setOption(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
     const snd_tv: std.posix.timeval = .{ .sec = if (ctx.server.config.provisioning != null) 5 else 60, .usec = 0 };
-    std.posix.setsockopt(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+    socket.setOption(ctx.connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
 
     var stream: webmail_tls.Stream = blk: {
         if (ctx.server.cert_key_pair) |*cert| {

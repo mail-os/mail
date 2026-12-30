@@ -1,4 +1,5 @@
 const std = @import("std");
+const socket_compat = @import("../core/socket_compat.zig");
 const posix = std.posix;
 const logger = @import("../core/logger.zig");
 const time_compat = @import("../core/time_compat.zig");
@@ -102,8 +103,8 @@ pub fn sendWebhook(allocator: std.mem.Allocator, cfg: WebhookConfig, payload: We
     defer _ = std.c.close(fd);
     const timeout = @max(1, cfg.timeout_ms);
     const tv: posix.timeval = .{ .sec = @intCast(timeout / 1000), .usec = @intCast((timeout % 1000) * 1000) };
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv));
+    try socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
+    try socket_compat.setOption(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv));
 
     // Connect
     const sockaddr = posix.sockaddr.in{

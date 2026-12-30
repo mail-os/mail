@@ -22,6 +22,7 @@
 //! ```
 
 const std = @import("std");
+const socket_compat = @import("../core/socket_compat.zig");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
 
@@ -264,7 +265,7 @@ pub const Listener = struct {
 
         // Set socket options
         const one: u32 = 1;
-        try posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one));
+        try socket_compat.setOption(sock, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one));
 
         try posix.bind(sock, &addr.any, addr.getOsSockLen());
         try posix.listen(sock, 128);

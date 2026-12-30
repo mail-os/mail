@@ -2194,7 +2194,7 @@ pub const ImapSession = struct {
 
         if (wfd < 0) {
             const idle_tv: std.posix.timeval = .{ .sec = 2, .usec = 0 };
-            std.posix.setsockopt(sock_fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&idle_tv)) catch {};
+            socket.setOption(sock_fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&idle_tv)) catch {};
             return true;
         }
 
@@ -5471,8 +5471,8 @@ pub const ImapServer = struct {
         const rcv_secs: i64 = if (signed_in) allowed else @min(allowed, sign_in_seconds);
         const rcv_tv: std.posix.timeval = .{ .sec = @intCast(rcv_secs), .usec = 0 };
         const snd_tv: std.posix.timeval = .{ .sec = 60, .usec = 0 };
-        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
-        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+        socket.setOption(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+        socket.setOption(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
     }
 
     fn checkIdleTimeout(self: *ImapServer, session: *ImapSession) bool {
@@ -6600,7 +6600,7 @@ test "IMAPS serves a command sent in the same segment as the client Finished" {
     if (std.c.socketpair(std.posix.AF.UNIX, @intCast(@as(u32, std.posix.SOCK.STREAM)), 0, &fds) != 0) return error.SocketPairFailed;
     // Fail rather than hang when the server never answers.
     const timeout: std.posix.timeval = .{ .sec = 5, .usec = 0 };
-    try std.posix.setsockopt(fds[1], std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+    try socket.setOption(fds[1], std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
 
     const thread = try std.Thread.spawn(.{}, struct {
         fn run(s: *ImapServer, fd: c_int) void {
@@ -6647,7 +6647,7 @@ const TestPlainImap = struct {
         var fds: [2]c_int = undefined;
         if (std.c.socketpair(std.posix.AF.UNIX, @intCast(@as(u32, std.posix.SOCK.STREAM)), 0, &fds) != 0) return error.SocketPairFailed;
         const timeout: std.posix.timeval = .{ .sec = 5, .usec = 0 };
-        try std.posix.setsockopt(fds[1], std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+        try socket.setOption(fds[1], std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
         t.thread = try std.Thread.spawn(.{}, struct {
             fn run(s: *ImapServer, fd: c_int) void {
                 s.handleConnection(.{ .fd = fd }, false) catch {};

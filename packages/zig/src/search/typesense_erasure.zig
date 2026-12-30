@@ -1,6 +1,7 @@
 //! Inspect the Mail-owned external search collections (SearchHQ / `zig-search`
 //! or legacy Typesense) and delete verified document IDs during hosted erasure.
 const std = @import("std");
+const socket_compat = @import("../core/socket_compat.zig");
 const se = @import("search-engine");
 const env = @import("../core/env.zig");
 const searchhq = @import("searchhq.zig");
@@ -211,8 +212,8 @@ pub const Service = struct {
         errdefer req.deinit();
         const socket = req.connection.?.stream_reader.stream.socket.handle;
         const timeout: std.posix.timeval = .{ .sec = 15, .usec = 0 };
-        try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-        try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+        try socket_compat.setOption(socket, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+        try socket_compat.setOption(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
         try req.sendBodiless();
         return req;
     }

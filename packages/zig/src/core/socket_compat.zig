@@ -15,7 +15,7 @@ pub fn openOutboundIpv4() !posix.socket_t {
         return error.SocketSetupFailed;
     if (@hasDecl(posix.SO, "NOSIGPIPE")) {
         const one: c_int = 1;
-        _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+        _ = setOption(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
     }
     return fd;
 }
@@ -202,9 +202,9 @@ pub const Server = struct {
 
         if (options.reuse_address) {
             const one: c_int = 1;
-            try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one));
+            try setOption(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one));
             if (options.reuse_port)
-                posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEPORT, std.mem.asBytes(&one)) catch {};
+                setOption(fd, posix.SOL.SOCKET, posix.SO.REUSEPORT, std.mem.asBytes(&one)) catch {};
         }
 
         if (address.family == .ipv4) {
@@ -277,16 +277,16 @@ pub const Server = struct {
         const one: c_int = 1;
         // TCP_NODELAY = 1 on Linux, macOS, and most POSIX systems
         const TCP_NODELAY: u32 = 1;
-        _ = posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_NODELAY, std.mem.asBytes(&one)) catch {};
+        _ = setOption(fd, posix.IPPROTO.TCP, TCP_NODELAY, std.mem.asBytes(&one)) catch {};
         if (@hasDecl(posix.SO, "NOSIGPIPE")) {
-            _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+            _ = setOption(fd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
         }
 
         // Enable TCP keepalive so dead peers (crashed clients, NAT drops)
         // release their connection slot instead of holding it forever.
         // Keepalive never drops an idle-but-alive client, so this is safe
         // even for protocols with long mandated idle windows (IMAP).
-        _ = posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
+        _ = setOption(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
         switch (builtin.os.tag) {
             .linux => {
                 const idle: c_int = 300; // probe after 5 min idle
@@ -295,14 +295,14 @@ pub const Server = struct {
                 const TCP_KEEPIDLE: u32 = 4;
                 const TCP_KEEPINTVL: u32 = 5;
                 const TCP_KEEPCNT: u32 = 6;
-                _ = posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_KEEPIDLE, std.mem.asBytes(&idle)) catch {};
-                _ = posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_KEEPINTVL, std.mem.asBytes(&intvl)) catch {};
-                _ = posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_KEEPCNT, std.mem.asBytes(&cnt)) catch {};
+                _ = setOption(fd, posix.IPPROTO.TCP, TCP_KEEPIDLE, std.mem.asBytes(&idle)) catch {};
+                _ = setOption(fd, posix.IPPROTO.TCP, TCP_KEEPINTVL, std.mem.asBytes(&intvl)) catch {};
+                _ = setOption(fd, posix.IPPROTO.TCP, TCP_KEEPCNT, std.mem.asBytes(&cnt)) catch {};
             },
             .macos => {
                 const idle: c_int = 300;
                 const TCP_KEEPALIVE: u32 = 0x10; // idle time before probes
-                _ = posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_KEEPALIVE, std.mem.asBytes(&idle)) catch {};
+                _ = setOption(fd, posix.IPPROTO.TCP, TCP_KEEPALIVE, std.mem.asBytes(&idle)) catch {};
             },
             else => {},
         }
@@ -403,6 +403,25 @@ pub const Connection = struct {
         _ = std.c.close(self.fd);
     }
 };
+
+/// std.posix.setsockopt treats EINVAL as impossible and stops the program. On
+/// macOS that is what a socket gives once its peer has hung up, which any
+/// client can do between connecting and the first option being set.
+pub fn setOption(fd: posix.socket_t, level: i32, option: u32, value: []const u8) error{SocketOptionFailed}!void {
+    if (std.c.setsockopt(fd, level, option, value.ptr, @intCast(value.len)) != 0) return error.SocketOptionFailed;
+}
+
+test "setting an option on a connection the client has left is not fatal" {
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    _ = std.c.close(fds[1]);
+    const patience: posix.timeval = .{ .sec = 1, .usec = 0 };
+    // Whether it works depends on the system.
+    setOption(fds[0], posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&patience)) catch {};
+    // A descriptor that is not a socket is always refused.
+    try std.testing.expectError(error.SocketOptionFailed, setOption(-1, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&patience)));
+}
 
 test "Address.parseIp supports IPv6 loopback, unspecified, compressed, and IPv4-mapped" {
     const t = std.testing;

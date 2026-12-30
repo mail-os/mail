@@ -77,7 +77,7 @@ fn serve(client: socket.Connection, server: *const smtp.Server, shutdown: *const
 
 fn respond(client: socket.Connection, status: std.http.Status, content_type: []const u8, body: []const u8) !void {
     const timeout: std.c.timeval = .{ .sec = 2, .usec = 0 };
-    try std.posix.setsockopt(client.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+    try socket.setOption(client.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
     var buffer: [1024]u8 = undefined;
     const allow = if (status == .method_not_allowed) "Allow: GET\r\n" else "";
     const response = try std.fmt.bufPrint(&buffer, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n{s}", .{

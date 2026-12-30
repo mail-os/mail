@@ -2550,8 +2550,8 @@ pub const CalDavServer = struct {
         const rcv_secs: i64 = @intCast(@max(self.config.connection_timeout_seconds, 1));
         const rcv_tv: std.posix.timeval = .{ .sec = @intCast(rcv_secs), .usec = 0 };
         const snd_tv: std.posix.timeval = .{ .sec = 60, .usec = 0 };
-        std.posix.setsockopt(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
-        std.posix.setsockopt(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+        socket.setOption(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
+        socket.setOption(connection.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
 
         var session = CalDavSession.init(self.allocator, connection, self.auth_backend, self.store);
         defer {

@@ -1105,8 +1105,8 @@ pub const ManageSieveServer = struct {
         stream.setBlocking();
         const timeout_secs: isize = @intCast(std.math.clamp(self.config.connection_timeout_seconds, 1, 3600));
         const tv: std.posix.timeval = .{ .sec = timeout_secs, .usec = 0 };
-        std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-        std.posix.setsockopt(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket.setOption(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        socket.setOption(stream.fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
 
         var sess = ManageSieveSession.init(self.allocator, stream, self);
         defer {
