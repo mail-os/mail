@@ -1399,7 +1399,10 @@ pub const CalDavSession = struct {
         if (std.mem.indexOf(u8, body, "BEGIN:VCALENDAR") == null) return self.sendError(400, "Invalid iCalendar format");
         // Tasks and journals have no place in the store and would be listed as
         // events that start when they were uploaded.
-        if (ascii_compat.indexOfIgnoreCase(body, "BEGIN:VEVENT") == null) return self.sendCalDavReportError("403 Forbidden", "supported-calendar-component");
+        const storable = for ([_][]const u8{ "BEGIN:VEVENT", "BEGIN:VFREEBUSY" }) |component| {
+            if (ascii_compat.indexOfIgnoreCase(body, component) != null) break true;
+        } else false;
+        if (!storable) return self.sendCalDavReportError("403 Forbidden", "supported-calendar-component");
         if (!try self.checkPutContent(config, body)) return;
 
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
