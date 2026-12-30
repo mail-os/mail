@@ -1548,7 +1548,6 @@ pub const Session = struct {
 
         _ = try self.conn_wrapper.write("250-8BITMIME\r\n");
         _ = try self.conn_wrapper.write("250-PIPELINING\r\n");
-        _ = try self.conn_wrapper.write("250-SMTPUTF8\r\n");
         _ = try self.conn_wrapper.write("250-CHUNKING\r\n");
 
         // Only advertise AUTH over an encrypted channel when TLS is required for
@@ -1704,10 +1703,6 @@ pub const Session = struct {
                 try self.sendResponse(writer, 501, "Invalid sender address", null);
                 return;
             }
-            maildir_path.validate(addr) catch {
-                try self.sendResponse(writer, 501, "Invalid sender address", null);
-                return;
-            };
         }
 
         if (self.authenticated and addr.len > 0 and !try self.maySendAs(addr)) {
@@ -1780,17 +1775,19 @@ pub const Session = struct {
             return;
         }
 
-        maildir_path.validate(addr) catch {
-            try self.sendResponse(writer, 501, "Invalid recipient address", null);
-            return;
-        };
-
         // Bare `postmaster` is always local per RFC 5321 §4.5.1; all other
         // recipients must carry `@domain` and match a configured local domain.
         const is_local = if (std.mem.indexOf(u8, addr, "@")) |at_pos|
             self.config.isLocalDomain(addr[at_pos + 1 ..])
         else
             std.ascii.eqlIgnoreCase(addr, "postmaster");
+
+        // A local recipient names a directory. Elsewhere "/" and ":" are
+        // ordinary, and forwarding services put them in return addresses.
+        if (is_local) maildir_path.validate(addr) catch {
+            try self.sendResponse(writer, 501, "Invalid recipient address", null);
+            return;
+        };
 
         // Prevent open relay: unauthenticated clients can only send to local domain.
         // The no-'@' case above must be rejected here — otherwise it would bypass

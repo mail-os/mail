@@ -205,9 +205,9 @@ RFC 6409 Section 4.1: MSA should support modern extensions.
 - ✅ **8BITMIME** (RFC 6152) - 8-bit content
 - ✅ **PIPELINING** (RFC 2920) - Command batching
 - ✅ **CHUNKING** (RFC 3030) - Binary message transmission
-- ✅ **SMTPUTF8** (RFC 6531) - Internationalized email
+- ❌ **SMTPUTF8** (RFC 6531) - Not supported, and not advertised
 
-**Status:** ✅ All Implemented
+**Status:** All implemented except SMTPUTF8
 
 ### 9. Security Considerations
 

@@ -656,22 +656,6 @@ MAIL FROM:<sender@example.com> SIZE=1234567
 
 ---
 
-#### SMTPUTF8 (RFC 6531)
-
-Supports international email addresses with UTF-8 encoding.
-
-**EHLO Response:**
-```
-250-SMTPUTF8
-```
-
-**Usage:**
-```
-MAIL FROM:<用户@例え.jp> SMTPUTF8
-```
-
----
-
 #### STARTTLS (RFC 3207)
 
 Upgrades connection to TLS.
