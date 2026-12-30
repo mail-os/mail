@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
 
     steps:
     - name: Checkout code
@@ -50,15 +51,19 @@ jobs:
 
     # Same entry point as `pantry run release:<level>` locally: preflight, then
     # bumpx over the explicit manifest list, logsmith for the changelog, commit,
-    # tag, push. The tag push is what starts release.yml.
+    # tag, push. The step after it starts release.yml.
     - name: Bump version and push
       if: ${{ !inputs.dry_run }}
       run: bun scripts/release.ts ${{ inputs.release_type }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Show result
-      if: success()
+    # A tag pushed with this token starts nothing by itself.
+    - name: Start the release
+      if: ${{ !inputs.dry_run }}
       run: |
-        echo "Version bump completed successfully!"
-        echo "New version tag has been pushed and will trigger the release workflow."
+        tag="$(git describe --tags --exact-match HEAD)"
+        gh workflow run release.yml --ref "$tag" -f tag="$tag"
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

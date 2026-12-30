@@ -76,6 +76,52 @@ function run(command: string[], cwd: string): string {
   return output.trim()
 }
 
+export interface CiRun { status: string, conclusion: string | null, createdAt: string }
+
+/** Why a commit may not be released, judged by its newest CI run. */
+export function ciProblem(runs: CiRun[]): string | undefined {
+  const [latest] = runs.toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))
+  if (!latest)
+    return 'CI has not run'
+  if (latest.status !== 'completed')
+    return 'CI is still running'
+  if (latest.conclusion !== 'success')
+    return `CI ended with ${latest.conclusion ?? 'no result'}`
+}
+
+function ciProblemOf(root: string, commit: string): string | undefined {
+  return ciProblem(JSON.parse(run([
+    'gh', 'run', 'list', '--workflow', 'ci.yml', '--commit', commit, '--json', 'status,conclusion,createdAt',
+  ], root)))
+}
+
+/** Files a version bump writes. Nothing else may differ from the tested commit. */
+export function isVersionBump(files: string[]): boolean {
+  const written = new Set<string>([...VERSIONED_MANIFESTS, 'CHANGELOG.md', 'bun.lock'])
+  return files.length > 0 && files.every(file => written.has(file))
+}
+
+/**
+ * release.yml runs this on the tag, because a tag can also be pushed by hand.
+ * CI for the bump itself has usually just started, so the commit it was made
+ * from counts, provided that only the version changed since.
+ */
+export function requireTestedCommit(root: string): string {
+  const commit = run(['git', 'rev-parse', 'HEAD'], root)
+  const problem = ciProblemOf(root, commit)
+  if (!problem)
+    return `CI passed on ${commit}`
+
+  if (isVersionBump(run(['git', 'diff', '--name-only', 'HEAD^', 'HEAD'], root).split('\n'))) {
+    const parent = run(['git', 'rev-parse', 'HEAD^'], root)
+    const parentProblem = ciProblemOf(root, parent)
+    if (!parentProblem)
+      return `CI passed on ${parent}, and ${commit} only changes the version`
+    throw new Error(`${parentProblem} on ${parent}`)
+  }
+  throw new Error(`${problem} on ${commit}`)
+}
+
 /** Everything that has to be true before a tag may be pushed. */
 export function preflight(root: string, dryRun: boolean): string {
   const versions = readManifestVersions(root)
@@ -99,6 +145,12 @@ export function preflight(root: string, dryRun: boolean): string {
   if (run(['git', 'rev-parse', 'HEAD'], root) !== run(['git', 'rev-parse', 'origin/main'], root))
     throw new Error('main must match origin/main before releasing')
 
+  // A tag ships binaries that servers install by themselves.
+  const head = run(['git', 'rev-parse', 'HEAD'], root)
+  const problem = ciProblemOf(root, head)
+  if (problem)
+    throw new Error(`${problem} on ${head}`)
+
   return `preflight ok — releasing from v${current}`
 }
 
@@ -118,6 +170,17 @@ export function bumpxArgs(level: ReleaseLevel, extra: string[]): string[] {
     ...(level === 'prompt' ? [] : ['--yes']),
     ...extra,
   ]
+}
+
+if (import.meta.main && process.argv[2] === '--check-ci') {
+  try {
+    console.log(requireTestedCommit(resolve(import.meta.dir, '..')))
+    process.exit(0)
+  }
+  catch (error) {
+    console.error(`✖ ${error instanceof Error ? error.message : error}`)
+    process.exit(1)
+  }
 }
 
 if (import.meta.main) {

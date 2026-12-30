@@ -96,6 +96,10 @@ hand-written history further down the file is preserved.
 drifted and what it expected. Set it by hand to the root `package.json` version,
 commit, and re-run.
 
+**"CI has not run" / "CI is still running" / "CI ended with …"** — only a commit
+that passed CI can be released. Wait for the run on `main`, or fix it first.
+`release.yml` checks this again on the tag.
+
 **"Releases must run from main" / "Tracked files must be clean"** — the preflight
 is doing its job. A tag is not a local mistake; it ships binaries.
 

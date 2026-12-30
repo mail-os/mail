@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  # version.yml starts this on the tag it made: GitHub does not run workflows
+  # for tags that another workflow pushed. It can also build an existing tag.
   workflow_dispatch:
     inputs:
       tag:
@@ -13,6 +15,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
   # npm mints the publish credential from this token, so the job needs it even
   # though nothing in the workflow reads it directly.
   id-token: write
@@ -68,6 +71,11 @@ jobs:
 
     - name: Verify release manifest lockstep
       run: bun test scripts/release.test.ts
+
+    - name: Require a tag that CI passed
+      run: bun scripts/release.ts --check-ci
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Build webmail frontend
       # The zig binaries @embedFile packages/zig/src/api/webmail_dist/* (generated,

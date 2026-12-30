@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, test } from 'bun:test'
-import { bumpxArgs, findVersionDrift, readManifestVersion, readManifestVersions, VERSIONED_MANIFESTS } from './release'
+import { bumpxArgs, ciProblem, findVersionDrift, isVersionBump, readManifestVersion, readManifestVersions, VERSIONED_MANIFESTS } from './release'
 
 const root = resolve(import.meta.dir, '..')
 
@@ -28,6 +28,23 @@ describe('mail release', () => {
     expect(args).toContain('--no-recursive')
     expect(args[args.indexOf('--files') + 1]).toBe(VERSIONED_MANIFESTS.join(','))
     expect(args).toContain('--yes')
+  })
+
+  test('releases only what CI passed, by its newest run', () => {
+    const passed = { status: 'completed', conclusion: 'success', createdAt: '2026-12-30T01:00:00Z' }
+    const failed = { status: 'completed', conclusion: 'failure', createdAt: '2026-12-30T02:00:00Z' }
+    const running = { status: 'in_progress', conclusion: null, createdAt: '2026-12-30T03:00:00Z' }
+    expect(ciProblem([])).toBe('CI has not run')
+    expect(ciProblem([passed])).toBeUndefined()
+    expect(ciProblem([passed, failed])).toBe('CI ended with failure')
+    expect(ciProblem([passed, failed, running])).toBe('CI is still running')
+    expect(ciProblem([{ ...passed, createdAt: '2026-12-30T04:00:00Z' }, failed])).toBeUndefined()
+  })
+
+  test('only a version bump may rest on the commit before it', () => {
+    expect(isVersionBump(['package.json', 'packages/zig/build.zig.zon', 'CHANGELOG.md'])).toBe(true)
+    expect(isVersionBump(['package.json', 'packages/zig/src/main.zig'])).toBe(false)
+    expect(isVersionBump([])).toBe(false)
   })
 
   test('leaves the interactive level interactive', () => {
