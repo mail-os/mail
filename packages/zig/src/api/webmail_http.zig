@@ -302,11 +302,16 @@ pub const WebmailHttpServer = struct {
             snapshots.sweep(self.db, time_compat.timestamp()) catch |err| logger.warn("Snapshot link cleanup failed: {}", .{err});
             assistant.sweep(self.db, time_compat.timestamp()) catch |err| logger.warn("Assistant grant cleanup failed: {}", .{err});
             file_links.sweep(self.db, time_compat.timestamp()) catch |err| logger.warn("File link cleanup failed: {}", .{err});
-            break :blk try std.Thread.spawn(.{}, deliveryWorker, .{self});
+            break :blk try std.Thread.spawn(.{}, maintenanceWorker, .{self});
         } else null;
+        // One recipient's slow mail server holds up a worker for minutes, so
+        // there are several, and an account only ever has one of them.
+        var senders: [service_mod.max_dispatchers]std.Thread = undefined;
+        var sender_count: usize = 0;
         defer {
             self.running.store(false, .release);
             if (worker) |thread| thread.join();
+            for (senders[0..sender_count]) |thread| thread.join();
             // Main joins this listener before freeing the shared database,
             // session manager and CardDAV contact store. Drain in-flight
             // handlers with a bounded wait so a wedged peer cannot hang shutdown.
@@ -316,6 +321,14 @@ pub const WebmailHttpServer = struct {
                 waited_ms += 10;
             }
         }
+        if (!is_private) for (&senders) |*thread| {
+            thread.* = std.Thread.spawn(.{}, deliveryWorker, .{self}) catch |err| {
+                if (sender_count == 0) return err;
+                logger.warn("Webmail sends with {d} workers: {}", .{ sender_count, err });
+                break;
+            };
+            sender_count += 1;
+        };
         var last_sweep = time_compat.timestamp();
         const sweep_interval_seconds: i64 = 600;
 
@@ -382,14 +395,22 @@ const ConnCtx = struct {
 };
 
 fn deliveryWorker(server: *WebmailHttpServer) void {
+    while (server.running.load(.acquire)) {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const delivered = server.service.dispatchDue(scratch.allocator(), time_compat.timestamp()) catch |err| blk: {
+            logger.err("Webmail outbox dispatch failed: {}", .{err});
+            break :blk false;
+        };
+        scratch.deinit();
+        if (!delivered) time_compat.sleepMs(250);
+    }
+}
+
+fn maintenanceWorker(server: *WebmailHttpServer) void {
     var next_retention_check: i64 = 0;
     while (server.running.load(.acquire)) {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const now = time_compat.timestamp();
-        const delivered = server.service.dispatchDue(scratch.allocator(), now) catch |err| blk: {
-            logger.err("Webmail outbox dispatch failed: {}", .{err});
-            break :blk false;
-        };
         const reviewed = sender_review.drain(server.allocator, server.db, null, server.service.config.hostname, server.service.config.mail_config, 20) catch |err| blk: {
             logger.err("Sender Review recovery failed: {}", .{err});
             break :blk false;
@@ -404,7 +425,7 @@ fn deliveryWorker(server: *WebmailHttpServer) void {
                 logger.err("Mailbox retention check failed: {}", .{err});
         }
         scratch.deinit();
-        if (!delivered and !reviewed) time_compat.sleepMs(200);
+        if (!reviewed) time_compat.sleepMs(200);
     }
 }
 

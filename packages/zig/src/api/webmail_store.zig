@@ -384,7 +384,10 @@ pub fn remove(db: *database.Database, user: []const u8, kind: []const u8, id: []
 }
 
 /// Atomic claim also works when two HTTP listeners share the database.
-pub fn claimDue(allocator: std.mem.Allocator, db: *database.Database, now: i64) !?Record {
+/// Accounts in `busy` have a message on its way and wait for it.
+pub fn claimDue(allocator: std.mem.Allocator, db: *database.Database, now: i64, busy: []const []const u8) !?Record {
+    const waiting = try std.json.Stringify.valueAlloc(allocator, busy, .{});
+    defer allocator.free(waiting);
     // Keep the RETURNING cursor inside the transaction so other requests
     // cannot start a write transaction on this connection before it finishes.
     var tx = try db.beginTransaction(.write);
@@ -392,6 +395,7 @@ pub fn claimDue(allocator: std.mem.Allocator, db: *database.Database, now: i64) 
     const s = try tx.prepare(
         \\UPDATE webmail_records SET state='sending',revision=revision+1
         \\WHERE rowid=(SELECT r.rowid FROM webmail_records r WHERE kind='outbox' AND state='pending' AND due_at<=?1
+        \\AND username NOT IN (SELECT value FROM json_each(?2))
         \\AND NOT EXISTS (SELECT 1 FROM mailbox_message_refs m JOIN users u ON u.id=m.user_id
         \\   WHERE u.username=r.username AND m.verified_author=CASE WHEN json_valid(r.payload) THEN
         \\      CASE WHEN json_type(r.payload,'$.calendarReply')='object' THEN json_extract(r.payload,'$.message.to[0]') END
@@ -402,6 +406,7 @@ pub fn claimDue(allocator: std.mem.Allocator, db: *database.Database, now: i64) 
     );
     defer s.finalize();
     try s.bind(1, now);
+    try s.bind(2, waiting);
     const row: ?Record = if (try s.step()) claimed: {
         const record = try readRecord(allocator, s);
         _ = try s.step();
@@ -653,22 +658,22 @@ test "draft revisions, queued-send claims and cancellation are account-scoped" {
     send.due_at = 110;
     _ = try put(&db, send, 0);
     try t.expectError(StoreError.Conflict, cancelSend(a, &db, "two@example.com", send.id, 100));
-    try t.expect(try claimDue(a, &db, 109) == null);
+    try t.expect(try claimDue(a, &db, 109, &.{}) == null);
     var failed_cancel = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try t.expectError(error.OutOfMemory, cancelSend(failed_cancel.allocator(), &db, send.username, send.id, 109));
     const active = try get(a, &db, send.username, "outbox", send.id);
     try t.expectEqualStrings("pending", active.state);
     try t.expectEqual(@as(i64, 1), active.revision);
     _ = try cancelSend(a, &db, send.username, send.id, 109);
-    try t.expect(try claimDue(a, &db, 120) == null);
+    try t.expect(try claimDue(a, &db, 120, &.{}) == null);
     send.id = "2234567890123456";
     _ = try put(&db, send, 0);
     try t.expectError(StoreError.Conflict, cancelSend(a, &db, send.username, send.id, 110));
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try t.expectError(error.OutOfMemory, claimDue(failing.allocator(), &db, 110));
+    try t.expectError(error.OutOfMemory, claimDue(failing.allocator(), &db, 110, &.{}));
     try t.expectEqualStrings("pending", (try get(a, &db, send.username, "outbox", send.id)).state);
-    try t.expectEqualStrings("sending", (try claimDue(a, &db, 110)).?.state);
-    try t.expect(try claimDue(a, &db, 110) == null);
+    try t.expectEqualStrings("sending", (try claimDue(a, &db, 110, &.{"someone-else@test"})).?.state);
+    try t.expect(try claimDue(a, &db, 110, &.{}) == null);
     try recoverInterrupted(&db);
     try t.expectEqualStrings("unknown", (try get(a, &db, send.username, "outbox", send.id)).state);
 }

@@ -176,12 +176,18 @@ pub const Config = struct {
     undo_send_seconds: u32 = 10,
 };
 
+/// How many queued messages are sent at the same time.
+pub const max_dispatchers = 4;
+
 pub const Service = struct {
     db: *database.Database,
     auth: *auth_mod.AuthBackend,
     config: Config,
     mutations: mutex.Mutex = .{},
     external_review_key: [32]u8 = undefined,
+    dispatching: mutex.Mutex = .{},
+    /// Whose message each dispatcher is sending.
+    senders: [max_dispatchers]?[]const u8 = @splat(null),
 
     pub fn init(db: *database.Database, auth: *auth_mod.AuthBackend, config: Config) !Service {
         try store.initSchema(db);
@@ -772,8 +778,38 @@ pub const Service = struct {
         return store.cancelSend(a, self.db, user, id, now);
     }
 
+    const Claim = struct { row: store.Record, place: usize };
+
+    /// The next message of an account that has none on its way, so that one
+    /// account's slow recipients do not hold up anyone else's mail.
+    fn claimNext(self: *Service, a: std.mem.Allocator, now: i64) !?Claim {
+        self.dispatching.lock();
+        defer self.dispatching.unlock();
+        var busy: [max_dispatchers][]const u8 = undefined;
+        var count: usize = 0;
+        var place: ?usize = null;
+        for (self.senders, 0..) |sender, index| {
+            if (sender) |user| {
+                busy[count] = user;
+                count += 1;
+            } else place = index;
+        }
+        const free = place orelse return null;
+        const row = (try store.claimDue(a, self.db, now, busy[0..count])) orelse return null;
+        self.senders[free] = row.username;
+        return .{ .row = row, .place = free };
+    }
+
+    fn releaseSender(self: *Service, place: usize) void {
+        self.dispatching.lock();
+        defer self.dispatching.unlock();
+        self.senders[place] = null;
+    }
+
     pub fn dispatchDue(self: *Service, a: std.mem.Allocator, now: i64) !bool {
-        var row = (try store.claimDue(a, self.db, now)) orelse return false;
+        const claim = (try self.claimNext(a, now)) orelse return false;
+        defer self.releaseSender(claim.place);
+        var row = claim.row;
         var finished = false;
         var delivery_started = false;
         errdefer if (!finished) {

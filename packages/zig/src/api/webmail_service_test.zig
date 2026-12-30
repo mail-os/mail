@@ -131,6 +131,39 @@ test "queued send survives worker recreation, cancels before dispatch and sends 
     try t.expectError(api.ServiceError.Conflict, restarted.queue(a, user, user, payload, 120));
 }
 
+test "an account with a message on its way does not hold up the others" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database.Database.init(t.allocator, ":memory:");
+    defer db.deinit();
+    var auth = auth_mod.AuthBackend.init(t.allocator, &db);
+    defer auth.deinit();
+    var service = try api.Service.init(&db, &auth, .{ .hostname = "mail.unit.test" });
+    const stamp = time.milliTimestamp();
+    const slow = try std.fmt.allocPrint(a, "slow-ui-{d}@unit.test", .{stamp});
+    const other = try std.fmt.allocPrint(a, "other-ui-{d}@unit.test", .{stamp});
+    for ([_][]const u8{ slow, other }) |user| _ = try auth.createUser(user, "test-only-password", user);
+    defer for ([_][]const u8{ slow, other }) |user| {
+        const root = std.fmt.allocPrint(a, "mail/{s}", .{user}) catch continue;
+        fs.cwd().deleteTree(root) catch {};
+    };
+    _ = try service.queue(a, slow, slow, .{ .to = &.{slow}, .text = "Next", .sendId = "6234567890123456", .delaySeconds = 0 }, 100);
+    _ = try service.queue(a, other, other, .{ .to = &.{other}, .text = "Mine", .sendId = "7234567890123456", .delaySeconds = 0 }, 101);
+
+    service.senders[0] = slow;
+    try t.expect(try service.dispatchDue(a, 200));
+    try t.expectEqualStrings("sent", (try store.get(a, &db, other, "outbox", "7234567890123456")).state);
+    try t.expectEqualStrings("pending", (try store.get(a, &db, slow, "outbox", "6234567890123456")).state);
+    try t.expect(!try service.dispatchDue(a, 200));
+
+    service.senders[0] = null;
+    try t.expect(try service.dispatchDue(a, 200));
+    try t.expectEqualStrings("sent", (try store.get(a, &db, slow, "outbox", "6234567890123456")).state);
+    for (service.senders) |sender| try t.expect(sender == null);
+}
+
 test "UID allocation creates its mailbox and recovers an older UIDNEXT invariant" {
     const t = std.testing;
     var db = try database.Database.init(t.allocator, ":memory:");
@@ -190,7 +223,7 @@ test "partial delivery retries only failed recipients and interrupted sends requ
     payload.draftRevision = retry_row.revision;
     payload.delaySeconds = 0;
     _ = try service.queue(a, user, user, payload, 110);
-    _ = (try store.claimDue(a, &db, 110)).?;
+    _ = (try store.claimDue(a, &db, 110, &.{})).?;
     try store.recoverInterrupted(&db);
     try t.expectEqualStrings("unknown", (try store.get(a, &db, user, "outbox", payload.sendId.?)).state);
     try t.expect(!try service.dispatchDue(a, 120));
