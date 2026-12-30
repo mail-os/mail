@@ -56,6 +56,8 @@ fn stripQuotes(s: []const u8) []const u8 {
 /// '.', or a ".." segment is forbidden. The hierarchy separator advertised to
 /// clients is "/", but this server stores folders as flat single-level names,
 /// so a legitimate mailbox name never contains a path separator.
+/// `new`, `cur` and `tmp` are refused too: they are where the inbox itself is
+/// stored, so deleting a "folder" by that name would delete the inbox.
 fn isSafeMailboxName(raw: []const u8) bool {
     const name = stripQuotes(raw);
     maildir_folders.validateName(name) catch return false;
@@ -1005,6 +1007,8 @@ const MaildirNameResolver = struct {
     names: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Directories already listed into `names`. Owned.
     listed: std.ArrayList([]const u8) = .empty,
+    /// Names replaced by a later listing. Owned.
+    retired: std.ArrayList([]const u8) = .empty,
 
     fn init(allocator: std.mem.Allocator) MaildirNameResolver {
         return .{ .allocator = allocator };
@@ -1019,6 +1023,8 @@ const MaildirNameResolver = struct {
         self.names.deinit(self.allocator);
         for (self.listed.items) |d| self.allocator.free(d);
         self.listed.deinit(self.allocator);
+        for (self.retired.items) |name| self.allocator.free(name);
+        self.retired.deinit(self.allocator);
     }
 
     /// The current name of the message cached as `cached` in `dir`: `cached`
@@ -1032,18 +1038,42 @@ const MaildirNameResolver = struct {
             return cached;
         } else |_| {}
 
-        try self.listDir(dir);
+        const fresh = try self.listDir(dir);
         const key = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, MaildirFlags.baseName(cached) }) catch return null;
-        return self.names.get(key);
+        const listed = self.names.get(key);
+        if (fresh) return listed;
+        // The directory was listed for an earlier message. Since then this
+        // one may have been renamed again, which a long FETCH makes likely.
+        if (listed) |name| {
+            var listed_buf: [4097]u8 = undefined;
+            const listed_path = std.fmt.bufPrint(&listed_buf, "{s}/{s}", .{ dir, name }) catch return name;
+            if (fs_compat.cwd().access(listed_path, .{})) |_| return name else |_| {}
+            self.forget(dir);
+            _ = try self.listDir(dir);
+            return self.names.get(key);
+        }
+        return null;
     }
 
-    fn listDir(self: *MaildirNameResolver, dir: []const u8) !void {
-        for (self.listed.items) |d| {
-            if (std.mem.eql(u8, d, dir)) return;
+    /// Drops what was listed for `dir`, so the next lookup reads it again.
+    /// Names already handed out stay valid until `deinit`.
+    fn forget(self: *MaildirNameResolver, dir: []const u8) void {
+        for (self.listed.items, 0..) |d, i| {
+            if (!std.mem.eql(u8, d, dir)) continue;
+            self.allocator.free(self.listed.swapRemove(i));
+            return;
         }
-        try self.listed.append(self.allocator, try self.allocator.dupe(u8, dir));
+    }
 
-        const files = fs_compat.listEmlFiles(self.allocator, dir) catch return;
+    /// Returns whether the directory was read now rather than earlier.
+    fn listDir(self: *MaildirNameResolver, dir: []const u8) !bool {
+        for (self.listed.items) |d| {
+            if (std.mem.eql(u8, d, dir)) return false;
+        }
+        try self.listed.ensureUnusedCapacity(self.allocator, 1);
+        self.listed.appendAssumeCapacity(try self.allocator.dupe(u8, dir));
+
+        const files = fs_compat.listEmlFiles(self.allocator, dir) catch return true;
         defer self.allocator.free(files);
         for (files) |name| {
             const key = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, MaildirFlags.baseName(name) }) catch {
@@ -1055,14 +1085,20 @@ const MaildirNameResolver = struct {
                 self.allocator.free(name);
                 continue;
             };
-            if (gop.found_existing) {
-                // Two files with one base name should not exist; keep the first.
-                self.allocator.free(key);
-                self.allocator.free(name);
-            } else {
+            if (!gop.found_existing) {
                 gop.value_ptr.* = name;
+                continue;
             }
+            self.allocator.free(key);
+            // Listed again after a rename: the new name replaces the old one,
+            // which a caller may still hold.
+            self.retired.append(self.allocator, gop.value_ptr.*) catch {
+                self.allocator.free(name);
+                continue;
+            };
+            gop.value_ptr.* = name;
         }
+        return true;
     }
 };
 
@@ -1545,6 +1581,15 @@ pub const ImapSession = struct {
         self.uid_seq_map.clearRetainingCapacity();
     }
 
+    /// A folder that does not exist holds nothing. One that cannot be read is
+    /// an error: treating it as empty would tell clients to drop its mail.
+    fn listMessages(allocator: std.mem.Allocator, dir_path: []const u8) ![][]const u8 {
+        return fs_compat.listEmlFiles(allocator, dir_path) catch |err| switch (err) {
+            error.FileNotFound => allocator.alloc([]const u8, 0),
+            else => err,
+        };
+    }
+
     fn freeAggregateEntries(self: *ImapSession, entries: []AggregateMailboxEntry) void {
         for (entries) |entry| {
             self.allocator.free(entry.filename);
@@ -1554,7 +1599,7 @@ pub const ImapSession = struct {
     }
 
     fn appendAggregateFolder(self: *ImapSession, entries: *std.ArrayList(AggregateMailboxEntry), dir_path: []const u8, folder_name: []const u8, flagged_only: bool) !void {
-        const files = fs_compat.listEmlFiles(self.allocator, dir_path) catch return;
+        const files = try listMessages(self.allocator, dir_path);
         defer {
             for (files) |f| self.allocator.free(f);
             self.allocator.free(files);
@@ -1642,7 +1687,7 @@ pub const ImapSession = struct {
     /// uid_key is the full filename (matching the historical INBOX scheme) so
     /// existing UID assignments are preserved.
     fn appendInboxFolder(self: *ImapSession, entries: *std.ArrayList(AggregateMailboxEntry), dir_path: []const u8) !void {
-        const files = fs_compat.listEmlFiles(self.allocator, dir_path) catch return;
+        const files = try listMessages(self.allocator, dir_path);
         defer {
             for (files) |f| self.allocator.free(f);
             self.allocator.free(files);
@@ -1717,8 +1762,7 @@ pub const ImapSession = struct {
         const mailbox = self.mailbox_name orelse "INBOX";
 
         // Ensure mailbox record exists
-        const mb_info = db.getOrCreateMailbox(username, mailbox) catch return;
-        self.mailbox_uidvalidity = mb_info.uidvalidity;
+        const mb_info = try db.getOrCreateMailbox(username, mailbox);
 
         // When the mailbox is empty, still prune stale UID rows so removed
         // files do not linger in imap_uids across rescans/restarts.
@@ -1727,6 +1771,7 @@ pub const ImapSession = struct {
             if (self.mailbox_uids) |old| self.allocator.free(old);
             self.mailbox_uids = null;
             self.uid_seq_map.clearRetainingCapacity();
+            self.mailbox_uidvalidity = mb_info.uidvalidity;
             return;
         };
         const uid_keys = self.mailbox_uid_keys orelse files;
@@ -1743,17 +1788,13 @@ pub const ImapSession = struct {
         defer self.allocator.free(keys);
         for (files, 0..) |f, i| keys[i] = if (i < uid_keys.len) uid_keys[i] else f;
 
-        const uids = db.syncMailboxUids(self.allocator, username, mailbox, keys) catch blk: {
-            // Fallback: UID == sequence number (matches the old per-file
-            // fallback when assignment failed)
-            const fallback = try self.allocator.alloc(i64, files.len);
-            for (fallback, 0..) |*u, i| u.* = @intCast(i + 1);
-            break :blk fallback;
-        };
-
-        self.mailbox_uids = uids;
+        // There is no substitute for a real UID. Numbering the messages 1..n
+        // instead would give a client's stored UIDs to other messages, and
+        // its next delete would remove the wrong mail.
+        self.mailbox_uids = try db.syncMailboxUids(self.allocator, username, mailbox, keys);
+        self.mailbox_uidvalidity = mb_info.uidvalidity;
         self.sortSelectedByUid();
-        self.rebuildUidSeqMap() catch {};
+        try self.rebuildUidSeqMap();
     }
 
     /// Enforce RFC 3501 §2.3.1.1: sequence numbers must be ordered by strictly
@@ -2146,6 +2187,8 @@ pub const ImapSession = struct {
     fn idleWaitReadable(self: *ImapSession, sock_fd: std.posix.socket_t) bool {
         if (self.idle_watch_fd == null) {
             self.idle_watch_fd = self.setupIdleWatch() orelse -1;
+            // The watch reports only what happens from now on.
+            if (self.state == .selected) self.idlePollRescan(false);
         }
         const wfd = self.idle_watch_fd.?;
 
@@ -2184,7 +2227,10 @@ pub const ImapSession = struct {
             }
         }
         self.idle_scan_sig = sig;
-        _ = self.rescanMailbox() catch {};
+        // Not announced yet, so the next poll has to try again.
+        _ = self.rescanMailbox() catch {
+            self.idle_scan_sig = null;
+        };
     }
 
     fn reloadGroupedMessages(self: *ImapSession, user: []const u8) !void {
@@ -2194,15 +2240,52 @@ pub const ImapSession = struct {
         try self.reloadGroupedMessagesLocked(user);
     }
 
-    fn reloadGroupedMessagesLocked(self: *ImapSession, user: []const u8) !void {
+    const MessageLists = struct {
+        files: ?[]const []const u8,
+        dirs: ?[]const []const u8,
+        uid_keys: ?[]const []const u8,
+        uids: ?[]i64,
+    };
+
+    /// Sets the listed messages aside while the mailbox is read again. When
+    /// that fails, `restore` leaves the session as the client last saw it.
+    fn setAside(self: *ImapSession) MessageLists {
+        const lists: MessageLists = .{ .files = self.mailbox_files, .dirs = self.mailbox_file_dirs, .uid_keys = self.mailbox_uid_keys, .uids = self.mailbox_uids };
+        self.mailbox_files = null;
+        self.mailbox_file_dirs = null;
+        self.mailbox_uid_keys = null;
+        self.mailbox_uids = null;
+        return lists;
+    }
+
+    fn restore(self: *ImapSession, lists: MessageLists) void {
         self.freeSelectedMessageLists();
+        self.mailbox_files = lists.files;
+        self.mailbox_file_dirs = lists.dirs;
+        self.mailbox_uid_keys = lists.uid_keys;
+        self.mailbox_uids = lists.uids;
+        self.rebuildUidSeqMap() catch {};
+    }
+
+    fn discard(self: *ImapSession, lists: MessageLists) void {
+        for ([_]?[]const []const u8{ lists.files, lists.dirs, lists.uid_keys }) |list| {
+            for (list orelse continue) |text| self.allocator.free(text);
+            self.allocator.free(list.?);
+        }
+        if (lists.uids) |uids| self.allocator.free(uids);
+    }
+
+    fn reloadGroupedMessagesLocked(self: *ImapSession, user: []const u8) !void {
+        const previous = self.setAside();
+        errdefer self.restore(previous);
         if (self.mailbox_is_virtual) {
             const flagged_only = self.mailbox_name != null and std.mem.eql(u8, self.mailbox_name.?, "Starred");
             try self.loadAggregateMailboxFiles(user, flagged_only);
         } else {
             try self.loadInboxFiles(user);
         }
-        self.syncUids() catch {};
+        try self.syncUids();
+        self.discard(previous);
     }
 
     /// Keep the directory snapshot and UID pruning in the same mutation window.
@@ -2221,22 +2304,30 @@ pub const ImapSession = struct {
             self.allocator.free(files);
             return false;
         }
-        self.freeSelectedMessageLists();
+        const previous = self.setAside();
+        errdefer self.restore(previous);
         if (files.len == 0) self.allocator.free(files) else self.mailbox_files = files;
-        self.syncUids() catch {};
+        try self.syncUids();
+        self.discard(previous);
         return true;
     }
 
     /// Reload the selected mailbox's cached file/UID lists without emitting
-    /// untagged updates (used after EXPUNGE/MOVE which already sent theirs).
+    /// untagged updates. Anything that changed has to be announced by the
+    /// caller, or the client's message numbers stop matching the server's.
     fn reloadSelectedSilent(self: *ImapSession) !void {
+        // Taken before reading: mail that lands meanwhile must look new.
+        const signature = self.currentMailboxSignature();
         if (self.mailbox_is_virtual or (self.mailbox_name != null and std.ascii.eqlIgnoreCase(self.mailbox_name.?, "INBOX"))) {
             const username = self.username orelse return;
             try self.reloadGroupedMessages(username);
         } else if (self.mailbox_dir) |dir| {
-            _ = self.reloadFolderMessages(dir, false) catch false;
+            _ = self.reloadFolderMessages(dir, false) catch |err| switch (err) {
+                error.FileNotFound => false,
+                else => return err,
+            };
         }
-        self.idle_scan_sig = self.currentMailboxSignature();
+        self.idle_scan_sig = signature;
     }
 
     /// Re-scan the selected mailbox and push RFC 3501 untagged updates for
@@ -3021,7 +3112,7 @@ pub const ImapSession = struct {
     /// Handle XLIST command (Gmail extension, same as LIST)
     fn handleXList(self: *ImapSession, tag: []const u8, reference: []const u8, pattern: []const u8) !void {
         // XLIST is a Gmail extension that's equivalent to LIST with SPECIAL-USE
-        try self.handleList(tag, reference, pattern);
+        try self.handleList(tag, "LIST", reference, pattern);
     }
 
     /// Handle LOGIN command
@@ -3232,6 +3323,10 @@ pub const ImapSession = struct {
             try std.fmt.allocPrint(self.allocator, "mail/{s}/{s}", .{ username, if (is_inbox) "new" else mailbox });
         self.mailbox_dir = dir;
 
+        // Taken before reading: mail that lands during SELECT must look new
+        // to the first IDLE.
+        self.idle_scan_sig = self.currentMailboxSignature();
+
         var count: usize = 0;
         var validity: i64 = 1;
         var uidnext: i64 = 1;
@@ -3241,10 +3336,13 @@ pub const ImapSession = struct {
             defer db.unlockMailboxes();
             if (self.mailbox_is_virtual or is_inbox) {
                 // INBOX aggregates new and cur. Virtual mailboxes scan the account.
-                try self.reloadGroupedMessagesLocked(username);
+                self.reloadGroupedMessagesLocked(username) catch |err| return self.refuseSelect(tag, err);
             } else {
                 if (!self.mailbox_read_only) fs_compat.ensureDir(dir) catch {};
-                _ = self.reloadFolderMessagesLocked(dir, false) catch false;
+                _ = self.reloadFolderMessagesLocked(dir, false) catch |err| switch (err) {
+                    error.FileNotFound => false,
+                    else => return self.refuseSelect(tag, err),
+                };
             }
             count = if (self.mailbox_files) |files| files.len else 0;
             uidnext = @as(i64, @intCast(count)) + 1;
@@ -3257,6 +3355,14 @@ pub const ImapSession = struct {
             }
         }
         try self.sendSelectResponse(tag, count, validity, uidnext);
+    }
+
+    fn refuseSelect(self: *ImapSession, tag: []const u8, cause: anyerror) !void {
+        std.log.warn("IMAP SELECT could not read the mailbox: {}", .{cause});
+        self.freeMailboxFiles();
+        if (self.mailbox_name) |name| self.allocator.free(name);
+        self.mailbox_name = null;
+        return self.sendResponse(tag, "NO", "[SERVERBUG] Mailbox is temporarily unavailable");
     }
 
     /// Send the mailbox snapshot captured before releasing the mutation lock.
@@ -3294,7 +3400,6 @@ pub const ImapSession = struct {
 
         try self.sendFlagCapabilities(true);
 
-        self.idle_scan_sig = self.currentMailboxSignature();
         self.state = .selected;
         try self.sendResponse(tag, "OK", if (self.mailbox_read_only) "[READ-ONLY] EXAMINE completed" else "[READ-WRITE] SELECT completed");
     }
@@ -4037,30 +4142,7 @@ pub const ImapSession = struct {
             try self.sendUntagged(copyuid);
         }
 
-        // Emit EXPUNGE in descending sequence order so lower sequence numbers
-        // remain stable as each higher message is removed.
-        var exp_idx = moved_seqs.items.len;
-        while (exp_idx > 0) {
-            exp_idx -= 1;
-            const seq = moved_seqs.items[exp_idx];
-            var resp_buf: [32]u8 = undefined;
-            var fbs = io_compat.fixedBufferStream(&resp_buf);
-            fbs.writer().print("{d} EXPUNGE", .{seq}) catch continue;
-            self.sendUntagged(fbs.getWritten()) catch continue;
-        }
-
-        // Refresh mailbox silently (EXPUNGE lines were already sent above);
-        // if moving into the currently selected mailbox, also announce the new EXISTS count.
-        self.reloadSelectedSilent() catch {};
-        if (self.mailbox_name) |sel| {
-            if (std.ascii.eqlIgnoreCase(sel, canonical_dest) and moved_seqs.items.len > 0) {
-                const new_count = if (self.mailbox_files) |f| f.len else 0;
-                var exists_buf: [32]u8 = undefined;
-                if (std.fmt.bufPrint(&exists_buf, "{d} EXISTS", .{new_count})) |line| {
-                    self.sendUntagged(line) catch {};
-                } else |_| {}
-            }
-        }
+        self.announceRemoved(moved_seqs.items);
 
         if (failed) return self.sendResponse(tag, "NO", "MOVE failed for some messages");
         try self.sendResponse(tag, "OK", "MOVE completed");
@@ -4426,26 +4508,39 @@ pub const ImapSession = struct {
 
         var names = MaildirNameResolver.init(self.allocator);
         defer names.deinit();
-        var seq = files.len;
-        while (seq > 0) : (seq -= 1) {
+        var removed: std.ArrayList(u32) = .empty;
+        for (1..files.len + 1) |seq| {
             if (selection) |set| {
                 if (!set.contains(uids[seq - 1], max_uid)) continue;
             }
+            try removed.ensureUnusedCapacity(scratch.allocator(), 1);
             const filename = self.expungeDeleted(&names, seq - 1) orelse continue;
-
-            // Send untagged EXPUNGE
-            var resp_buf: [32]u8 = undefined;
-            var fbs = io_compat.fixedBufferStream(&resp_buf);
-            fbs.writer().print("{d} EXPUNGE", .{seq}) catch continue;
-            self.sendUntagged(fbs.getWritten()) catch continue;
-
+            removed.appendAssumeCapacity(@intCast(seq));
             std.log.info("IMAP EXPUNGE: Deleted {s}", .{filename});
         }
-
-        // Refresh mailbox silently after deletions (EXPUNGE lines already sent)
-        self.reloadSelectedSilent() catch {};
+        self.announceRemoved(removed.items);
 
         try self.sendResponse(tag, "OK", completed);
+    }
+
+    /// Tell the client about the messages this command removed, given in
+    /// ascending order, and about everything else that changed meanwhile.
+    /// Reading the mailbox again without announcing the rest would shift the
+    /// numbers of the messages the client still has, and hide new mail.
+    fn announceRemoved(self: *ImapSession, removed: []const u32) void {
+        if (self.mailbox_uids != null) {
+            // If this fails, the old list stays and the next NOOP announces it.
+            _ = self.rescanMailbox() catch |err| std.log.warn("IMAP could not re-read the mailbox: {}", .{err});
+            return;
+        }
+        // Without UIDs there is nothing to compare by.
+        var index = removed.len;
+        while (index > 0) {
+            index -= 1;
+            var line: [32]u8 = undefined;
+            self.sendUntagged(std.fmt.bufPrint(&line, "{d} EXPUNGE", .{removed[index]}) catch continue) catch return;
+        }
+        self.reloadSelectedSilent() catch {};
     }
 
     fn expungeDeleted(self: *ImapSession, names: *MaildirNameResolver, idx: usize) ?[]const u8 {
@@ -4691,7 +4786,7 @@ pub const ImapSession = struct {
                 if (command == .xlist) {
                     try self.handleXList(tag, reference, pattern);
                 } else {
-                    try self.handleList(tag, reference, pattern);
+                    try self.handleList(tag, "LIST", reference, pattern);
                 }
             },
             .lsub => {
@@ -5398,7 +5493,7 @@ pub const ImapServer = struct {
         // The listener is non-blocking, and on BSD/macOS an accepted socket
         // inherits that. Every read below expects to block.
         connection.setBlocking();
-        self.applyConnectionTimeouts(connection.fd);
+        self.applyConnectionTimeouts(connection.fd, false);
         var session = try self.allocator.create(ImapSession);
         session.* = ImapSession.init(self.allocator, connection, self.auth_backend, self.db, self.config.enable_gmail_labels);
         session.junk_folder = self.config.junk_folder;
@@ -6857,6 +6952,87 @@ test "security: argumentless FETCH/UID/STORE/COPY/MOVE return BAD instead of cra
 
 const inbox_dir = "mail/" ++ ImapTestHarness.user ++ "/new/";
 
+test "EXPUNGE and MOVE also announce what other clients changed" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    _ = try h.db.createUser(ImapTestHarness.user, "unused", ImapTestHarness.user);
+    for ([_][]const u8{ "1789571792261.1.eml", "1789571792262.1.eml", "1789571792263.1.eml:2,T", "1789571792264.1.eml" }) |name| {
+        const path = try std.fmt.allocPrint(a, inbox_dir ++ "{s}", .{name});
+        defer a.free(path);
+        try h.writeFile(path, test_message);
+    }
+    a.free(try h.run("a SELECT INBOX"));
+
+    // Meanwhile someone removes message 1 and new mail arrives.
+    try fs_compat.cwd().deleteFile(inbox_dir ++ "1789571792261.1.eml");
+    try h.writeFile(inbox_dir ++ "1789571792265.1.eml", test_message);
+
+    const expunged = try h.run("b EXPUNGE");
+    defer a.free(expunged);
+    try std.testing.expect(std.mem.startsWith(u8, expunged, "* 3 EXPUNGE\r\n* 1 EXPUNGE\r\n* 3 EXISTS\r\n"));
+    try ImapTestHarness.expectContains(expunged, "b OK EXPUNGE completed");
+
+    // The numbers the client now has are the server's too.
+    const fetched = try h.run("c FETCH 1:3 (UID)");
+    defer a.free(fetched);
+    try ImapTestHarness.expectContains(fetched, "* 1 FETCH (UID 2 FLAGS");
+    try ImapTestHarness.expectContains(fetched, "* 2 FETCH (UID 4 FLAGS");
+    try ImapTestHarness.expectContains(fetched, "* 3 FETCH (UID 5 FLAGS");
+
+    a.free(try h.run("d CREATE Kept"));
+    try h.writeFile(inbox_dir ++ "1789571792266.1.eml", test_message);
+    const moved = try h.run("e MOVE 1 Kept");
+    defer a.free(moved);
+    try ImapTestHarness.expectContains(moved, "* 1 EXPUNGE\r\n* 3 EXISTS\r\n");
+    try ImapTestHarness.expectContains(moved, "e OK");
+}
+
+test "a UID that cannot be assigned is an error, never a message's position" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    try h.writeFile(inbox_dir ++ "1789571792261.1.eml", test_message);
+    a.free(try h.run("a SELECT INBOX"));
+    try h.db.exec("CREATE TRIGGER no_uids BEFORE INSERT ON imap_uids BEGIN SELECT RAISE(FAIL, 'disk full'); END");
+    try h.writeFile(inbox_dir ++ "1789571792262.1.eml", test_message);
+
+    const polled = try h.run("b NOOP");
+    defer a.free(polled);
+    try std.testing.expectEqualStrings("b OK NOOP completed\r\n", polled);
+    const refused = try h.run("c SELECT INBOX");
+    defer a.free(refused);
+    try ImapTestHarness.expectContains(refused, "c NO [SERVERBUG]");
+    try std.testing.expect(h.session.state == .authenticated);
+
+    try h.db.exec("DROP TRIGGER no_uids");
+    const selected = try h.run("d SELECT INBOX");
+    defer a.free(selected);
+    try ImapTestHarness.expectContains(selected, "* 2 EXISTS");
+}
+
+test "a folder that cannot be read is not an empty folder" {
+    // Root can read it anyway.
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    try h.writeFile(inbox_dir ++ "1789571792261.1.eml", test_message);
+    a.free(try h.run("a SELECT INBOX"));
+
+    const dir = "mail/" ++ ImapTestHarness.user ++ "/new";
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir, 0));
+    const polled = h.run("b NOOP");
+    _ = std.c.chmod(dir, 0o755);
+    const text = try polled;
+    defer a.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "EXPUNGE") == null);
+
+    const fetched = try h.run("c UID FETCH 1 (UID)");
+    defer a.free(fetched);
+    try ImapTestHarness.expectContains(fetched, "* 1 FETCH (UID 1 FLAGS");
+}
+
 test "security: the inbox's own directories are not folders" {
     const a = std.testing.allocator;
     const h = try ImapTestHarness.create(a);
@@ -6948,6 +7124,21 @@ test "a command that fails, or has a very long reply, is still answered" {
     const failed = try h.run("");
     defer a.free(failed);
     try std.testing.expectEqualStrings("b NO [SERVERBUG] Internal error\r\n", failed);
+}
+
+test "the name resolver follows a message renamed after its folder was listed" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    const dir = "mail/" ++ ImapTestHarness.user ++ "/new";
+    try h.writeFile(inbox_dir ++ "1789571792261.1.eml:2,S", test_message);
+    var names = MaildirNameResolver.init(a);
+    defer names.deinit();
+    const first = (try names.resolve(dir, "1789571792261.1.eml")).?;
+    try std.testing.expectEqualStrings("1789571792261.1.eml:2,S", first);
+    try std.testing.expect(renameFile(inbox_dir ++ "1789571792261.1.eml:2,S", inbox_dir ++ "1789571792261.1.eml:2,FS"));
+    try std.testing.expectEqualStrings("1789571792261.1.eml:2,FS", (try names.resolve(dir, "1789571792261.1.eml")).?);
+    try std.testing.expectEqualStrings("1789571792261.1.eml:2,S", first);
 }
 
 test "security: a client that does not sign in is disconnected" {
