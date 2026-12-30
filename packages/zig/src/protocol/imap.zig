@@ -56,15 +56,20 @@ fn stripQuotes(s: []const u8) []const u8 {
 /// '.', or a ".." segment is forbidden. The hierarchy separator advertised to
 /// clients is "/", but this server stores folders as flat single-level names,
 /// so a legitimate mailbox name never contains a path separator.
-/// `new`, `cur` and `tmp` are refused too: they are where the inbox itself is
-/// stored, so deleting a "folder" by that name would delete the inbox.
+/// `new` and `cur` are refused too: they are where the inbox itself is stored.
+/// Some accounts have an old folder called `tmp`, so that one stays readable.
 fn isSafeMailboxName(raw: []const u8) bool {
     const name = stripQuotes(raw);
     maildir_folders.validateName(name) catch return false;
-    for ([_][]const u8{ "new", "cur", "tmp" }) |slot| {
+    for ([_][]const u8{ "new", "cur" }) |slot| {
         if (std.ascii.eqlIgnoreCase(name, slot)) return false;
     }
     return true;
+}
+
+/// Whether a client may create or delete a mailbox called this.
+fn isEditableMailboxName(raw: []const u8) bool {
+    return isSafeMailboxName(raw) and !std.ascii.eqlIgnoreCase(stripQuotes(raw), "tmp");
 }
 
 fn canonicalMailboxName(name: []const u8) []const u8 {
@@ -4199,7 +4204,7 @@ pub const ImapSession = struct {
             try self.sendResponse(tag, "NO", "Must authenticate first");
             return;
         }
-        if (!isSafeMailboxName(mailbox_name)) {
+        if (!isEditableMailboxName(mailbox_name)) {
             try self.sendResponse(tag, "NO", "Invalid mailbox name");
             return;
         }
@@ -5075,7 +5080,7 @@ pub const ImapSession = struct {
                 // paths while external Maildir tools use .Folder/{tmp,new,cur}.
                 const end = @intFromPtr(cmd_str.ptr) + cmd_str.len - @intFromPtr(line.ptr);
                 const create_name = parseSingleMailboxArg(line[end..]) orelse return self.sendResponse(tag, "BAD", "CREATE requires one mailbox name");
-                if (!isSafeMailboxName(create_name)) {
+                if (!isEditableMailboxName(create_name)) {
                     // Rejects empty names and any path-traversal attempt.
                     try self.sendResponse(tag, "NO", "Invalid mailbox name");
                 } else {
@@ -7039,12 +7044,22 @@ test "security: the inbox's own directories are not folders" {
     const h = try ImapTestHarness.create(a);
     defer h.destroy();
     try h.writeFile(inbox_dir ++ "1789571792261.1.eml", test_message);
-    for ([_][]const u8{ "a DELETE new", "a DELETE \"Cur\"", "a CREATE tmp", "a SELECT new" }) |line| {
+    for ([_][]const u8{ "a DELETE new", "a DELETE \"Cur\"", "a CREATE tmp", "a DELETE tmp", "a SELECT new" }) |line| {
         const refused = try h.run(line);
         defer a.free(refused);
         try ImapTestHarness.expectContains(refused, "a NO");
     }
     try std.testing.expect(h.exists(inbox_dir ++ "1789571792261.1.eml"));
+
+    // An old folder called tmp can still be opened and copied into.
+    try fs_compat.cwd().makePath(inbox_dir ++ "../tmp");
+    try h.writeFile(inbox_dir ++ "../tmp/1789571792262.1.eml", test_message);
+    const opened = try h.run("b SELECT tmp");
+    defer a.free(opened);
+    try ImapTestHarness.expectContains(opened, "* 1 EXISTS");
+    const copied = try h.run("c COPY 1 tmp");
+    defer a.free(copied);
+    try ImapTestHarness.expectContains(copied, "c OK");
 }
 
 test "arguments can be sent as literals" {
