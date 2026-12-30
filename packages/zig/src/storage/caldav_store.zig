@@ -456,7 +456,6 @@ pub const CalDavStore = struct {
     pub fn putEventResource(self: *Self, user_id: u64, collection: []const u8, uid: []const u8, conditions: ResourceConditions, data: EventData) !PutResource {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.getAddressBookByNameLocked(user_id, collection) != null) return error.WrongCollectionType;
         const calendar_id = if (self.getCalendarByNameLocked(user_id, collection)) |item| item.id else blk: {
             if (!conditions.allows(null)) return error.PreconditionFailed;
             break :blk try self.createCalendarLocked(user_id, collection, null);

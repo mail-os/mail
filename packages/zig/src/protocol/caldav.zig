@@ -9,6 +9,7 @@ const logger = @import("../core/logger.zig");
 const tls = @import("tls");
 const time_compat = @import("../core/time_compat.zig");
 const caldav_store = @import("../storage/caldav_store.zig");
+const icalendar = @import("icalendar.zig");
 const dav_properties = @import("caldav_properties.zig");
 const calendar_import = @import("../api/webmail_calendar_import.zig");
 const free_busy = @import("caldav_free_busy.zig");
@@ -1372,7 +1373,6 @@ pub const CalDavSession = struct {
         return switch (err) {
             error.NotFound, error.CalendarNotFound, error.EventNotFound, error.DavMailboxNotFound => self.sendError(404, "Not Found"),
             error.PreconditionFailed => self.sendError(412, "Precondition Failed"),
-            error.WrongCollectionType => self.sendError(400, "Path is not a calendar"),
             error.SharedEventMustBePublic => self.sendError(422, "Shared events must be public"),
             error.CalendarExportTooLarge => self.sendError(413, "Calendar listing is too large"),
             else => self.sendError(500, "Internal Server Error"),
@@ -1676,7 +1676,9 @@ pub const CalDavSession = struct {
             if (query.window) |window| {
                 const matches = recurrence.overlaps(self.allocator, member.source, window, snapshot.timezone, query.timezone, &budget) catch |err| switch (err) {
                     error.AvailabilityLimit => return self.sendDavReportError("507 Insufficient Storage", "number-of-matches-within-limits"),
-                    error.AvailabilityUnsupported, error.InvalidCalendar, error.UnsupportedTimezone => return self.sendError(422, "Calendar recurrence query incomplete"),
+                    // One event this server cannot place in time must not hide
+                    // the rest. The client reads the event and decides.
+                    error.AvailabilityUnsupported, error.InvalidCalendar, error.UnsupportedTimezone => true,
                     else => return err,
                 };
                 if (!matches) continue;
@@ -1765,6 +1767,8 @@ pub const CalDavSession = struct {
         try buf.appendSlice(self.allocator, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
         try buf.appendSlice(self.allocator, "<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:CARD=\"urn:ietf:params:xml:ns:carddav\">\n");
 
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.allocator);
         var remaining = body;
         while (nextXmlText(&remaining, "href")) |href| {
             // These hrefs must be resources in the selected, authenticated collection.
@@ -1774,6 +1778,9 @@ pub const CalDavSession = struct {
             const owner = item.user orelse continue;
             if (resourceKind(item.path_type) != kind or !std.mem.eql(u8, item_collection, collection) or
                 !try self.ownsPath(owner)) continue;
+            // A short request can name a large resource any number of times.
+            if ((try seen.getOrPut(self.allocator, uid)).found_existing) continue;
+            if (buf.items.len > icalendar.max_export_bytes) return self.sendError(413, "Too many resources for one request");
             const resource = try self.store.getResource(user_id, collection, uid, kind);
             try buf.appendSlice(self.allocator, "  <D:response>\n");
             try appendHrefEscaped(&buf, self.allocator, href);
