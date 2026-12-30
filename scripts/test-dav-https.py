@@ -161,6 +161,43 @@ def check_resources(test, owner, other):
     return expected
 
 
+def check_queries(test, owner):
+    client = DavClient(test, owner)
+    user = urllib.parse.quote(owner, safe="@")
+    calendar = f"/calendars/{user}/shared-name"
+    kinds = {"Content-Type": "text/calendar"}
+
+    def event(uid, fields):
+        return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mail Fixture//EN\r\nBEGIN:VEVENT\r\n"
+                f"UID:{uid}\r\nDTSTAMP:20261121T100000Z\r\nSUMMARY:{uid}\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").encode()
+
+    # Birthdays without a known year are often written with one in 1604.
+    for i in range(12):
+        must(client.request("PUT", f"{calendar}/old-{i}.ics",
+                            event(f"old-{i}", f"DTSTART;VALUE=DATE:16040{i % 9 + 1}15\r\nRRULE:FREQ=YEARLY"), kinds), 201)
+    must(client.request("PUT", f"{calendar}/odd.ics", event("odd", "DTSTART:20280315T090000Z\r\nRRULE:FREQ=YEARLY;BYWEEKNO=11"), kinds), 201)
+    # An address book may have the same name as a calendar.
+    must(client.request("PUT", f"/addressbooks/{user}/shared-name/one.vcf",
+                        b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:one\r\nFN:One\r\nN:One;;;;\r\nEND:VCARD\r\n",
+                        {"Content-Type": "text/vcard"}), 201)
+    must(client.request("PUT", f"{calendar}/new.ics", event("new", "DTSTART:20280315T100000Z\r\nDTEND:20280315T110000Z"), kinds), 201)
+
+    report = {"Content-Type": "application/xml", "Depth": "1"}
+    _, data = must(client.request("REPORT", calendar + "/", (
+        '<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/></D:prop>'
+        '<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">'
+        '<C:time-range start="20280315T000000Z" end="20280316T000000Z"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>'
+    ).encode(), report), 207)
+    found = sorted(node.text.rsplit("/", 1)[-1] for node in ET.fromstring(data).findall(".//{DAV:}href"))
+    assert found == ["new.ics", "odd.ics", "old-11.ics", "old-2.ics"], found
+
+    href = f"<D:href>{calendar}/new.ics</D:href>"
+    _, data = must(client.request("REPORT", calendar + "/", (
+        '<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop>'
+        + href * 1000 + "</C:calendar-multiget>").encode(), report), 207)
+    assert len(ET.fromstring(data).findall(".//{DAV:}response")) == 1, data[:400]
+
+
 def check_scanning(client, expected):
     for path, saved, etag in expected:
         is_event = path.endswith(".ics")
@@ -1786,6 +1823,7 @@ def main():
                 owner = test.provision("dav-owner")
                 other = test.provision("dav-other")
                 expected = check_resources(test, owner, other)
+                check_queries(test, owner)
                 check_scanning(DavClient(test, owner), expected)
                 check_invitation_previews(test, owner, other)
                 prepare_rsvp_restart, check_rsvp_restart = check_invitation_replies(test)
