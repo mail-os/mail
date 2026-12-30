@@ -1585,7 +1585,8 @@ pub const ImapSession = struct {
     /// an error: treating it as empty would tell clients to drop its mail.
     fn listMessages(allocator: std.mem.Allocator, dir_path: []const u8) ![][]const u8 {
         return fs_compat.listEmlFiles(allocator, dir_path) catch |err| switch (err) {
-            error.FileNotFound => allocator.alloc([]const u8, 0),
+            // The account folder also holds a few plain files.
+            error.FileNotFound, error.NotDir => allocator.alloc([]const u8, 0),
             else => err,
         };
     }
