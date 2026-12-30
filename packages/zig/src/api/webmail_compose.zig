@@ -465,7 +465,7 @@ pub fn sendWithJournal(allocator: std.mem.Allocator, msg: Message, cfg: SendConf
             .interactive_id = if (journal) |send_record| send_record.delivery_id else null,
             .team_reply_submission = team_reply_submission,
         });
-    errdefer allocator.free(result.failed);
+    errdefer result.deinit(allocator);
     const first_limit_error = result.first_limit_error;
     if (result.delivered == 0 and first_limit_error != null) return first_limit_error.?;
 

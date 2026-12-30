@@ -102,7 +102,7 @@ fn localMailbox(a: std.mem.Allocator, cfg: Delivery, recipient: []const u8) !?[]
 pub fn deliverNotice(a: std.mem.Allocator, cfg: Delivery, from: []const u8, rcpt: []const u8, raw: []const u8, mailbox_id: ?i64) !void {
     if (mailbox_id != null and cfg.db == null) return error.DatabaseUnavailable;
     const result = try dispatch(a, cfg, from, &.{rcpt}, raw, .{ .account_notice = true, .recipient_id = mailbox_id });
-    defer a.free(result.failed);
+    defer result.deinit(a);
     if (result.first_error) |err| return err;
 }
 
@@ -180,8 +180,15 @@ pub const DispatchResult = struct {
     failed: []const []const u8,
     first_error: ?anyerror = null,
     first_limit_error: ?anyerror = null,
+    /// The other server may or may not have the message. Sending it again
+    /// can deliver it twice, so a person has to decide.
     unknown: []const []const u8 = &.{},
     notice: ?[]const u8 = null,
+
+    pub fn deinit(self: DispatchResult, a: std.mem.Allocator) void {
+        a.free(self.failed);
+        a.free(self.unknown);
+    }
 };
 
 pub fn dispatchExternal(a: std.mem.Allocator, cfg: Delivery, provider: smtp_provider.Config, from: []const u8, recipients: []const []const u8, raw: []const u8, sender: []const u8, id: []const u8, identity: database.Database.ExternalSenderAdmission, linked_account: ?[]const u8, team_reply_submission: ?database.Database.TeamReplySource) !DispatchResult {
@@ -240,6 +247,8 @@ pub fn dispatch(a: std.mem.Allocator, cfg: Delivery, from: []const u8, recipient
     if ((options.interactive_id != null or options.delegated_sender_id != null or options.shared_reply != null) and cfg.db == null) return error.DatabaseUnavailable;
     const failed = try a.alloc([]const u8, recipients.len);
     errdefer a.free(failed);
+    const unknown = try a.alloc([]const u8, recipients.len);
+    errdefer a.free(unknown);
     const errors = try a.alloc(?anyerror, recipients.len);
     defer a.free(errors);
     @memset(errors, null);
@@ -268,6 +277,7 @@ pub fn dispatch(a: std.mem.Allocator, cfg: Delivery, from: []const u8, recipient
         }
     }
     var count: usize = 0;
+    var unknown_count: usize = 0;
     var result: DispatchResult = .{ .failed = undefined };
     var recorded_remote = false;
     for (recipients, remote, errors) |recipient, deliver_remote, local_error| {
@@ -280,6 +290,14 @@ pub fn dispatch(a: std.mem.Allocator, cfg: Delivery, from: []const u8, recipient
             };
             break :blk null;
         } else local_error;
+        if (failure) |err| if (err == error.SmtpOutcomeUnknown) {
+            // The journal already says "unknown" for a send that has started.
+            std.log.warn("Message delivery to {s} was not confirmed", .{recipient});
+            if (result.first_error == null) result.first_error = err;
+            unknown[unknown_count] = recipient;
+            unknown_count += 1;
+            continue;
+        };
         if (deliver_remote) if (options.interactive_id) |id| {
             try cfg.db.?.checkpointInteractiveRecipient(id, recipient, if (failure == null) .delivered else .failed, options.native_reply_wire_id != null);
             if (failure != null and options.sent != null) routing.publish(a, cfg.db.?, id);
@@ -295,7 +313,13 @@ pub fn dispatch(a: std.mem.Allocator, cfg: Delivery, from: []const u8, recipient
             count += 1;
         } else result.delivered += 1;
     }
-    result.failed = try a.realloc(failed, count);
+    if (unknown_count != 0) result.notice = "A mail server did not confirm that it accepted this message. Check with the recipient before sending it again.";
+    const refused = try a.dupe([]const u8, failed[0..count]);
+    errdefer a.free(refused);
+    result.unknown = try a.dupe([]const u8, unknown[0..unknown_count]);
+    a.free(failed);
+    a.free(unknown);
+    result.failed = refused;
     return result;
 }
 
@@ -466,8 +490,9 @@ pub fn sendRaw(a: std.mem.Allocator, cfg: Delivery, message: RawSubmission) !voi
         if (err == error.EwsDraftAlreadyAccepted and try replayEwsDraft(a, db, message.mailbox, message.ews_draft.?)) return;
         return err;
     };
-    defer a.free(result.failed);
+    defer result.deinit(a);
     if (message.ews_draft != null) {
+        if (result.unknown.len != 0) return error.EwsDeliveryUnconfirmed;
         const outcome: database.Database.EwsSendResult = if (result.delivered != 0)
             (if (result.failed.len == 0) .delivered else .partial)
         else if (result.first_error) |err| switch (err) {
@@ -483,7 +508,7 @@ pub fn sendRaw(a: std.mem.Allocator, cfg: Delivery, message: RawSubmission) !voi
     if (result.delivered == 0) {
         return result.first_error orelse error.NoRecipients;
     }
-    if (result.failed.len > 0) return error.PartialDelivery;
+    if (result.failed.len > 0 or result.unknown.len > 0) return error.PartialDelivery;
 }
 
 pub fn maildirPath(a: std.mem.Allocator, user: []const u8, subdir: []const u8, suffix: []const u8) ![]const u8 {

@@ -291,7 +291,7 @@ pub const MessageQueue = struct {
             .data = owned_data,
             .status = .pending,
             .attempts = 0,
-            .max_attempts = 5,
+            .max_attempts = default_max_attempts,
             .next_retry = now,
             .created_at = now,
             .updated_at = now,
@@ -392,6 +392,11 @@ pub const MessageQueue = struct {
 
     /// Mark message as failed for retry
     pub fn markForRetry(self: *MessageQueue, id: []const u8, error_msg: []const u8) !RetryDisposition {
+        return self.markForRetryUpTo(id, error_msg, std.math.maxInt(u32));
+    }
+
+    /// Like markForRetry, but give up after `limit` attempts if that comes first.
+    pub fn markForRetryUpTo(self: *MessageQueue, id: []const u8, error_msg: []const u8, limit: u32) !RetryDisposition {
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -399,7 +404,7 @@ pub const MessageQueue = struct {
         const msg = self.messages.items[i];
         const now = time_compat.timestamp();
 
-        if (msg.attempts >= msg.max_attempts) {
+        if (msg.attempts >= @min(msg.max_attempts, limit)) {
             // Permanent failure: delete from DB before removing from memory.
             var db_err: ?anyerror = null;
             for (0..3) |attempt| {
@@ -432,8 +437,7 @@ pub const MessageQueue = struct {
         updated.error_message = next_error;
         updated.updated_at = now;
 
-        const backoff_exp: u32 = @min(msg.attempts, 16);
-        const backoff_seconds: i64 = @as(i64, @intCast(std.math.pow(u32, 2, backoff_exp))) * 60;
+        const backoff_seconds = retryWait(msg.attempts);
         updated.status = .retry;
         updated.next_retry = now + backoff_seconds;
         try self.persistMessage(&updated);
@@ -543,15 +547,43 @@ pub const MessageQueue = struct {
                 .created_at = msg.created_at,
                 .updated_at = msg.updated_at,
                 .error_message = err_dup,
+                .hosted_user_id = msg.hosted_user_id,
+                .third_party = msg.third_party,
             };
             built = i + 1;
         }
 
-                .hosted_user_id = msg.hosted_user_id,
-                .third_party = msg.third_party,
         return list;
     }
 };
+
+/// Seconds to wait after this many attempts: doubling from two minutes, then
+/// every four hours.
+fn retryWait(attempts: u32) i64 {
+    return @min(@as(i64, 60) << @intCast(@min(attempts, 16)), longest_wait_seconds);
+}
+
+test "an unreachable server is tried for five days, a refusal for half an hour" {
+    var total: i64 = 0;
+    var attempt: u32 = 1;
+    var refused: i64 = 0;
+    var late: i64 = 0;
+    while (attempt < default_max_attempts) : (attempt += 1) {
+        if (attempt < refused_max_attempts) refused += retryWait(attempt);
+        if (attempt < delay_notice_attempt) late += retryWait(attempt);
+        total += retryWait(attempt);
+    }
+    try std.testing.expect(total > 4 * 86400 and total <= 5 * 86400);
+    try std.testing.expectEqual(@as(i64, 30 * 60), refused);
+    try std.testing.expectEqual(@as(i64, 62 * 60), late);
+
+    var queue = MessageQueue.init(std.testing.allocator);
+    defer queue.deinit();
+    const id = try queue.enqueue("from@example.com", "to@example.com", "body");
+    queue.messages.items[0].attempts = refused_max_attempts;
+    try std.testing.expectEqual(MessageQueue.RetryDisposition.scheduled, try queue.markForRetry(id, "unreachable"));
+    try std.testing.expectEqual(MessageQueue.RetryDisposition.permanent, try queue.markForRetryUpTo(id, "refused", refused_max_attempts));
+}
 
 pub const QueueStats = struct {
     total: usize,
@@ -677,6 +709,15 @@ test "accepted outbound copy waits for its local source and checkpoints its fina
     try db.finishDeliveryTarget(id, 0, "filed", .{ .basename = "fixture.eml" });
     const message = queue.getNextPending() orelse return error.MissingQueuedDelivery;
     try t.expectEqualSlices(u8, raw, message.data);
+    try t.expectEqual(default_max_attempts, message.max_attempts);
+    // Nobody signed in to send this, so it must never be signed, and a
+    // restart must not forget that.
+    try t.expect(message.third_party);
+    {
+        var restarted = try MessageQueue.initWithDB(t.allocator, &db);
+        defer restarted.deinit();
+        try t.expect(restarted.messages.items[0].third_party);
+    }
     try queue.markDelivered(message.id);
     const outcome = try db.prepare("SELECT outcome FROM accepted_mail_targets WHERE delivery_id=?1 AND ordinal=1");
     defer outcome.finalize();
@@ -703,12 +744,3 @@ test "security: queue reload releases every partial allocation" {
     }
     try std.testing.checkAllAllocationFailures(a, allocationFailureLoad, .{&db});
 }
-    try t.expectEqual(default_max_attempts, message.max_attempts);
-    // Nobody signed in to send this, so it must never be signed, and a
-    // restart must not forget that.
-    try t.expect(message.third_party);
-    {
-        var restarted = try MessageQueue.initWithDB(t.allocator, &db);
-        defer restarted.deinit();
-        try t.expect(restarted.messages.items[0].third_party);
-    }

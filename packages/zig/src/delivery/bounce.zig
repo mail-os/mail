@@ -5,10 +5,10 @@ const time_compat = @import("../core/time_compat.zig");
 /// boundaries even within the same second.
 var boundary_seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
+/// The status of a notice about a message still being tried.
+pub const status_delayed = "4.4.1";
+
 /// Bounce message generator (RFC 3464 - DSN)
-///
-/// NOTE: not yet wired into the delivery path — permanently failed queue
-/// messages are currently dropped without a DSN (see queue.markForRetry).
 pub const BounceGenerator = struct {
     allocator: std.mem.Allocator,
     our_hostname: []const u8,
@@ -69,7 +69,9 @@ pub const BounceGenerator = struct {
 
         try self.appendf(&bounce, "From: Mail Delivery System <mailer-daemon@{s}>\r\n", .{self.our_hostname});
         try self.appendf(&bounce, "To: {s}\r\n", .{safe_from});
-        try bounce.appendSlice(self.allocator, "Subject: Mail delivery failed: returning message to sender\r\n");
+        // A 4.x status other than "gave up" (4.4.7) means delivery goes on.
+        const delayed = std.mem.eql(u8, status, status_delayed);
+        try self.appendf(&bounce, "Subject: {s}\r\n", .{if (delayed) "Mail delivery delayed: still trying" else "Mail delivery failed: returning message to sender"});
         try self.appendf(&bounce, "Date: {s}\r\n", .{date_str});
         try bounce.appendSlice(self.allocator, "Auto-Submitted: auto-replied\r\n");
         try bounce.appendSlice(self.allocator, "MIME-Version: 1.0\r\n");
@@ -80,18 +82,23 @@ pub const BounceGenerator = struct {
         try self.appendf(&bounce, "--{s}\r\n", .{boundary});
         try bounce.appendSlice(self.allocator, "Content-Type: text/plain; charset=utf-8\r\n\r\n");
         try self.appendf(&bounce, "This is the mail system at host {s}.\r\n\r\n", .{self.our_hostname});
-        try bounce.appendSlice(self.allocator, "I'm sorry to have to inform you that your message could not\r\n");
-        try bounce.appendSlice(self.allocator, "be delivered to one or more recipients.\r\n\r\n");
-        try self.appendf(&bounce, "Failed recipient: {s}\r\n", .{safe_to});
+        try bounce.appendSlice(self.allocator, if (delayed)
+            "Your message has not been delivered yet. You do not need to\r\nsend it again.\r\n\r\n"
+        else
+            "I'm sorry to have to inform you that your message could not\r\nbe delivered to one or more recipients.\r\n\r\n");
+        try self.appendf(&bounce, "{s} recipient: {s}\r\n", .{ if (delayed) "Delayed" else "Failed", safe_to });
         try self.appendf(&bounce, "Error: {s}\r\n\r\n", .{safe_err});
-        try bounce.appendSlice(self.allocator, "The mail system will not retry delivery.\r\n\r\n");
+        try bounce.appendSlice(self.allocator, if (delayed)
+            "The mail system will keep trying for up to five days.\r\n\r\n"
+        else
+            "The mail system will not retry delivery.\r\n\r\n");
 
         // Machine-readable delivery status
         try self.appendf(&bounce, "--{s}\r\n", .{boundary});
         try bounce.appendSlice(self.allocator, "Content-Type: message/delivery-status\r\n\r\n");
         try self.appendf(&bounce, "Reporting-MTA: dns; {s}\r\n\r\n", .{self.our_hostname});
         try self.appendf(&bounce, "Final-Recipient: rfc822; {s}\r\n", .{safe_to});
-        try bounce.appendSlice(self.allocator, "Action: failed\r\n");
+        try self.appendf(&bounce, "Action: {s}\r\n", .{if (delayed) "delayed" else "failed"});
         try self.appendf(&bounce, "Status: {s}\r\n", .{status});
         try self.appendf(&bounce, "Diagnostic-Code: smtp; {s}\r\n\r\n", .{safe_err});
 
@@ -167,6 +174,17 @@ pub const BounceReason = enum {
         };
     }
 };
+
+test "a delay notice says that delivery goes on" {
+    const testing = std.testing;
+    var gen = try BounceGenerator.init(testing.allocator, "mail.example.com");
+    defer gen.deinit();
+    const notice = try gen.generateBounceWithStatus("me@example.com", "you@example.net", "unreachable", null, status_delayed);
+    defer testing.allocator.free(notice);
+    for ([_][]const u8{ "Action: delayed\r\n", "Status: 4.4.1\r\n", "Delayed recipient: you@example.net", "keep trying" }) |text|
+        try testing.expect(std.mem.indexOf(u8, notice, text) != null);
+    try testing.expect(std.mem.indexOf(u8, notice, "failed") == null);
+}
 
 test "generate bounce message" {
     const testing = std.testing;

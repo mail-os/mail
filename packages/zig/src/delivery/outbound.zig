@@ -44,6 +44,70 @@ const Transport = union(enum) {
     }
 };
 
+const reply_limit_ms = 60_000;
+/// How long to wait for the verdict on a whole message. Servers scan mail
+/// before answering, and hanging up early gets the message delivered twice.
+const final_reply_limit_s = 300;
+/// Once this has passed, a failed delivery is left to the queue instead of
+/// trying the recipient's next mail server.
+const failover_limit_ms = 120_000;
+
+/// How to treat a failed delivery.
+pub const Failure = enum {
+    /// May work later: keep trying for days.
+    temporary,
+    /// The other side said no, for a reason that may still change (a block
+    /// list, a policy). Try a few times, then tell the sender.
+    refused,
+    /// Cannot work: tell the sender now.
+    permanent,
+};
+
+pub fn classify(err: anyerror) Failure {
+    return switch (err) {
+        error.SmtpRecipientRejected, error.RecipientDomainNotFound, error.InvalidAddress => .permanent,
+        error.SmtpRefused, error.SesDeliveryFailed => .refused,
+        else => .temporary,
+    };
+}
+
+/// What to tell a person about a failed delivery.
+pub fn describe(err: anyerror) []const u8 {
+    return switch (err) {
+        error.SmtpRecipientRejected => "The recipient's mail server says this address does not accept mail.",
+        error.RecipientDomainNotFound => "The part of the address after the @ does not exist.",
+        error.InvalidAddress => "The address is not one mail can be sent to.",
+        error.SmtpRefused => "The recipient's mail server refused the message.",
+        error.SesDeliveryFailed => "Amazon SES did not accept the message.",
+        error.SmtpOutcomeUnknown => "The recipient's mail server did not confirm that it accepted the message.",
+        error.MxLookupTempFail, error.MxResolutionFailed => "The recipient's mail server could not be found.",
+        error.MxConnectFailed => "The recipient's mail server could not be reached.",
+        else => "The recipient's mail server did not accept the message.",
+    };
+}
+
+/// The error for a reply other than the one hoped for.
+fn unexpectedReply(code: u16, otherwise: anyerror) anyerror {
+    return if (code >= 500) error.SmtpRefused else otherwise;
+}
+
+/// Whether another of the recipient's mail servers may be tried. Not after a
+/// refusal, and never when this one may already have taken the message.
+fn mayTryNextServer(err: anyerror) bool {
+    return classify(err) == .temporary and err != error.SmtpOutcomeUnknown;
+}
+
+test "a failure decides whether to try again, and where" {
+    const t = std.testing;
+    try t.expectEqual(error.SmtpRefused, unexpectedReply(554, error.SmtpDataFailed));
+    try t.expectEqual(error.SmtpDataFailed, unexpectedReply(451, error.SmtpDataFailed));
+    try t.expect(mayTryNextServer(error.MxConnectFailed) and mayTryNextServer(error.SmtpDataFailed));
+    for ([_]anyerror{ error.SmtpOutcomeUnknown, error.SmtpRefused, error.SmtpRecipientRejected }) |err|
+        try t.expect(!mayTryNextServer(err));
+    try t.expectEqual(Failure.temporary, classify(error.SmtpOutcomeUnknown));
+    try t.expectEqual(Failure.permanent, classify(error.RecipientDomainNotFound));
+}
+
 const SmtpReply = struct {
     code: u16,
     len: usize,
@@ -53,11 +117,19 @@ const SmtpReply = struct {
 /// Enforces matching 3-digit codes across continuation lines, rejects replies
 /// that overflow `buf`, and rejects unexpected pipelined trailing bytes.
 fn readReply(t: Transport, buf: []u8) !SmtpReply {
+    return readReplyWithin(t, buf, reply_limit_ms);
+}
+
+/// The socket timeout restarts with every byte, so a server that sends its
+/// reply a byte at a time also needs an overall limit.
+fn readReplyWithin(t: Transport, buf: []u8, limit_ms: i64) !SmtpReply {
+    const started = time_compat.milliTimestamp();
     var total: usize = 0;
     var line_start: usize = 0;
     var expected_code: ?u16 = null;
     while (total < buf.len) {
         total += try t.readChunk(buf[total..]);
+        if (time_compat.milliTimestamp() - started > limit_ms) return error.SocketReadFailed;
         while (std.mem.indexOfPos(u8, buf[0..total], line_start, "\r\n")) |line_end| {
             const line = buf[line_start..line_end];
             if (line.len < 3) return error.InvalidSmtpReply;
@@ -216,6 +288,10 @@ pub fn deliverToRemote(
     our_hostname: []const u8,
     delivery_method: config.DeliveryMethod,
     ses_region: []const u8,
+    /// Whether this server vouches for the author. False for an outsider's
+    /// message passed on by a forwarding rule: whatever From it carries,
+    /// it must not leave with this server's DKIM signature.
+    sign: bool,
 ) !void {
     // Reject addresses containing CR/LF/control/quote chars before they are
     // interpolated into SMTP commands or JSON payloads downstream. Allow empty
@@ -288,10 +364,6 @@ fn deliverDirect(
 ) !void {
     // Extract domain from recipient address
     const at_pos = std.mem.indexOf(u8, to, "@") orelse return error.InvalidRecipient;
-    /// Whether this server vouches for the author. False for an outsider's
-    /// message passed on by a forwarding rule: whatever From it carries,
-    /// it must not leave with this server's DKIM signature.
-    sign: bool,
     const domain = to[at_pos + 1 ..];
 
     // Look up ordered MX hosts (RFC 5321 §5.1). Transient DNS failures return
@@ -314,7 +386,9 @@ fn deliverDirect(
     }
 
     var last_err: anyerror = error.MxResolutionFailed;
+    const started = time_compat.milliTimestamp();
     for (mx_hosts) |mx_host| {
+        if (time_compat.milliTimestamp() - started > failover_limit_ms) break;
         if (!isSafeHostname(mx_host)) {
             std.log.err("Skipping unsafe MX hostname", .{});
             continue;
@@ -326,13 +400,13 @@ fn deliverDirect(
             if (err == error.TlsHandshakeFallback) {
                 std.log.warn("STARTTLS to {s} failed; retrying delivery in cleartext", .{mx_host});
                 deliverOnce(allocator, from, to, raw_message, our_hostname, mx_host, false) catch |err2| {
-                    if (err2 == error.SmtpRecipientRejected) return err2;
+                    if (!mayTryNextServer(err2)) return err2;
                     last_err = err2;
                     continue;
                 };
                 return;
             }
-            if (err == error.SmtpRecipientRejected) return err;
+            if (!mayTryNextServer(err)) return err;
             last_err = err;
             continue;
         };
@@ -460,7 +534,20 @@ fn deliverOnce(
 
     const sock = try connectOutboundMx(mx_host_z, mx_host);
     defer _ = std.c.close(sock);
+    return deliverOver(allocator, sock, from, to, raw_message, our_hostname, mx_host, attempt_tls);
+}
 
+/// The SMTP conversation of one delivery attempt, over a connected socket.
+fn deliverOver(
+    allocator: std.mem.Allocator,
+    sock: std.posix.socket_t,
+    from: []const u8,
+    to: []const u8,
+    raw_message: []const u8,
+    our_hostname: []const u8,
+    mx_host: []const u8,
+    attempt_tls: bool,
+) !void {
     if (!isSafeEnvelopeFrom(from) or !isSafeAddress(to) or !isSafeHostname(our_hostname)) {
         return error.InvalidAddress;
     }
@@ -474,7 +561,7 @@ fn deliverOnce(
     // Read greeting (220)
     const greeting = readReply(transport, &recv_buf) catch return error.SmtpGreetingFailed;
     if (greeting.code != 220) {
-        std.log.err("MX server {s} greeting not 220: {s}", .{ mx_host, recv_buf[0..@min(greeting.len, 100)] });
+        std.log.warn("MX server {s} greeting not 220: {s}", .{ mx_host, recv_buf[0..@min(greeting.len, 100)] });
         return error.SmtpGreetingFailed;
     }
 
@@ -509,8 +596,8 @@ fn deliverOnce(
         try transport.writeAll(cmd);
         const reply = readReply(transport, &recv_buf) catch return error.SmtpMailFromFailed;
         if (reply.code != 250) {
-            std.log.err("MAIL FROM rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
-            return error.SmtpMailFromFailed;
+            std.log.warn("MAIL FROM rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
+            return unexpectedReply(reply.code, error.SmtpMailFromFailed);
         }
     }
 
@@ -521,10 +608,10 @@ fn deliverOnce(
         try transport.writeAll(cmd);
         const reply = readReply(transport, &recv_buf) catch return error.SmtpRcptToFailed;
         if (reply.code != 250 and reply.code != 251) {
-            std.log.err("RCPT TO rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
+            std.log.warn("RCPT TO rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             // The address does not exist: no later attempt can change that.
             if (recipientRefusedForGood(recv_buf[0..reply.len])) return error.SmtpRecipientRejected;
-            return error.SmtpRcptToFailed;
+            return unexpectedReply(reply.code, error.SmtpRcptToFailed);
         }
     }
 
@@ -533,8 +620,8 @@ fn deliverOnce(
     {
         const reply = readReply(transport, &recv_buf) catch return error.SmtpDataFailed;
         if (reply.code != 354) {
-            std.log.err("DATA rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
-            return error.SmtpDataFailed;
+            std.log.warn("DATA rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
+            return unexpectedReply(reply.code, error.SmtpDataFailed);
         }
     }
 
@@ -551,13 +638,17 @@ fn deliverOnce(
     if (!std.mem.endsWith(u8, smtp_body, "\r\n")) {
         try transport.writeAll("\r\n");
     }
-    try transport.writeAll(".\r\n");
+    // From here on the server may have taken the message whatever happens to
+    // the connection, so a missing answer is not a failure to send again.
+    transport.writeAll(".\r\n") catch return error.SmtpOutcomeUnknown;
+    const patience: std.posix.timeval = .{ .sec = final_reply_limit_s, .usec = 0 };
+    std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&patience)) catch {};
 
     {
-        const reply = readReply(transport, &recv_buf) catch return error.SmtpDataFailed;
-        if (reply.code != 250) {
-            std.log.err("Message rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
-            return error.SmtpDeliveryRejected;
+        const reply = readReplyWithin(transport, &recv_buf, final_reply_limit_s * 1000) catch return error.SmtpOutcomeUnknown;
+        if (reply.code / 100 != 2) {
+            std.log.warn("Message rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
+            return unexpectedReply(reply.code, error.SmtpDeliveryRejected);
         }
     }
 
@@ -567,6 +658,58 @@ fn deliverOnce(
     std.log.info("Email delivered to {s} via direct SMTP to {s} ({s})", .{
         to, mx_host, if (used_tls) "STARTTLS" else "cleartext",
     });
+}
+
+/// A mail server for tests: greets, then answers each command or message with
+/// the next reply, and hangs up when they run out.
+const ScriptedServer = struct {
+    fd: std.posix.socket_t,
+    replies: []const []const u8,
+
+    fn run(self: ScriptedServer) void {
+        defer _ = std.c.close(self.fd);
+        sendAll(self.fd, "220 test\r\n") catch return;
+        var buf: [4096]u8 = undefined;
+        var used: usize = 0;
+        for (self.replies, 0..) |reply, i| {
+            // EHLO, MAIL, RCPT, DATA, then the message itself.
+            const end: []const u8 = if (i == 4) "\r\n.\r\n" else "\r\n";
+            while (std.mem.indexOf(u8, buf[0..used], end) == null) {
+                const n = std.c.read(self.fd, buf[used..].ptr, buf.len - used);
+                if (n <= 0) return;
+                used += @intCast(n);
+            }
+            used = 0;
+            sendAll(self.fd, reply) catch return;
+        }
+        if (self.replies.len == 4) while (std.mem.indexOf(u8, buf[0..used], "\r\n.\r\n") == null) {
+            const n = std.c.read(self.fd, buf[used..].ptr, buf.len - used);
+            if (n <= 0) return;
+            used += @intCast(n);
+        };
+    }
+};
+
+fn deliverToScript(replies: []const []const u8) !void {
+    var pair: [2]std.posix.socket_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPairFailed;
+    const server = try std.Thread.spawn(.{}, ScriptedServer.run, .{ScriptedServer{ .fd = pair[1], .replies = replies }});
+    defer server.join();
+    defer _ = std.c.close(pair[0]);
+    return deliverOver(std.testing.allocator, pair[0], "me@test.local", "you@test.local", "Subject: hi\r\n\r\nbody\r\n", "test.local", "mx.test.local", false);
+}
+
+test "a server that hangs up after taking the message leaves the outcome unknown" {
+    const t = std.testing;
+    const ok = "250 ok\r\n";
+    const go = "354 go\r\n";
+    try deliverToScript(&.{ ok, ok, ok, go, ok });
+    try t.expectError(error.SmtpOutcomeUnknown, deliverToScript(&.{ ok, ok, ok, go }));
+    try t.expectError(error.SmtpRefused, deliverToScript(&.{ ok, ok, ok, go, "554 5.7.1 looks like spam\r\n" }));
+    try t.expectError(error.SmtpDeliveryRejected, deliverToScript(&.{ ok, ok, ok, go, "451 4.3.0 later\r\n" }));
+    try t.expectError(error.SmtpRecipientRejected, deliverToScript(&.{ ok, ok, "550 5.1.1 no such user\r\n" }));
+    try t.expectError(error.SmtpRefused, deliverToScript(&.{ ok, ok, "550 5.7.1 blocked\r\n" }));
+    try t.expectError(error.SmtpRcptToFailed, deliverToScript(&.{ ok, ok, "450 4.2.0 greylisted\r\n" }));
 }
 
 /// Send EHLO (with a HELO fallback) and require a 250. Returns the byte length
@@ -645,13 +788,7 @@ fn lookupMxList(allocator: std.mem.Allocator, domain: []const u8) ![][]u8 {
     }
 
     const records = spf.dnsQueryMxRecords(allocator, domain) catch |err| switch (err) {
-        error.DNSNameError => {
-            if (cache_key) |key| dns_cache.put(key, null, dns_cache.negative_ttl);
-            var single = try allocator.alloc([]u8, 1);
-            errdefer allocator.free(single);
-            single[0] = try allocator.dupe(u8, domain);
-            return single;
-        },
+        error.DNSNameError => return error.RecipientDomainNotFound,
         else => return error.MxLookupTempFail,
     };
     defer {

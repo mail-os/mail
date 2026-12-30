@@ -665,6 +665,9 @@ pub const MxHost = struct {
 /// Query MX records, returning exchange hosts sorted by preference (best
 /// first). Caller owns the slice and each host string. An empty slice means
 /// the domain has no MX records (implicit-MX rules apply, RFC 5321 §5.1).
+///
+/// A domain that does not exist is `DNSNameError`; one without MX records is
+/// an empty list, because mail for it goes to the domain itself.
 pub fn dnsQueryMxRecords(allocator: std.mem.Allocator, name: []const u8) DnsError![]MxHost {
     const Collector = struct {
         list: *std.ArrayList(MxHost),
@@ -696,7 +699,7 @@ pub fn dnsQueryMxRecords(allocator: std.mem.Allocator, name: []const u8) DnsErro
 
     var collector = Collector{ .list = &list, .allocator = allocator };
     dnsQuery(name, DNS_TYPE_MX, ns, *Collector, &collector, Collector.onRr) catch |err| switch (err) {
-        error.DNSNameError, error.DNSNoAnswer => {},
+        error.DNSNoAnswer => {},
         else => return err,
     };
 
@@ -756,7 +759,10 @@ fn dnsQueryMxAddrs(name: []const u8, out: *std.ArrayList([4]u8), allocator: std.
 /// Query MX records and resolve each exchange host's AAAA records (capped at 10
 /// exchanges per RFC 7208 §4.6.4).
 fn dnsQueryMxAddrs6(name: []const u8, out: *std.ArrayList([16]u8), allocator: std.mem.Allocator) DnsError!void {
-    const records = try dnsQueryMxRecords(allocator, name);
+    const records = dnsQueryMxRecords(allocator, name) catch |err| switch (err) {
+        error.DNSNameError => return,
+        else => return err,
+    };
     defer {
         for (records) |r| allocator.free(r.host);
         allocator.free(records);

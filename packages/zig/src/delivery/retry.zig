@@ -169,6 +169,8 @@ const dsn_original_bytes = 4096;
 
 /// What a bounce says when the recipient's own server refused the address.
 pub const status_no_such_recipient = "5.1.1";
+/// What a bounce says when the recipient's domain does not exist.
+pub const status_no_such_domain = "5.1.2";
 /// What a bounce says when this server ran out of attempts: the address may
 /// be good, and a sender must not take it for one that is not.
 pub const status_gave_up = "4.4.7";
@@ -215,16 +217,20 @@ fn workerLoop(s: *State) void {
             s.hostname,
             s.delivery_method,
             s.ses_region,
-        ) catch |err| {
-            var err_buf: [128]u8 = undefined;
             !msg.third_party,
-            const err_msg = std.fmt.bufPrint(&err_buf, "delivery failed: {}", .{err}) catch "delivery failed";
-            const refused_for_good = err == error.SmtpRecipientRejected;
+        ) catch |err| {
+            const err_msg = outbound.describe(err);
+            const failure = outbound.classify(err);
+            const attempts = msg.attempts;
 
-            const update: anyerror!queue_mod.MessageQueue.RetryDisposition = if (refused_for_good) blk: {
-                s.queue.markRejected(msg.id) catch |reject_err| break :blk reject_err;
-                break :blk .permanent;
-            } else s.queue.markForRetry(msg.id, err_msg);
+            const update: anyerror!queue_mod.MessageQueue.RetryDisposition = switch (failure) {
+                .permanent => blk: {
+                    s.queue.markRejected(msg.id) catch |reject_err| break :blk reject_err;
+                    break :blk .permanent;
+                },
+                .refused => s.queue.markForRetryUpTo(msg.id, err_msg, queue_mod.refused_max_attempts),
+                .temporary => s.queue.markForRetry(msg.id, err_msg),
+            };
             const disposition = update catch |qerr| {
                 std.log.err("retry queue update failed: {}", .{qerr});
                 continue;
@@ -232,12 +238,17 @@ fn workerLoop(s: *State) void {
             // `msg` may be freed now — use only the copies.
             switch (disposition) {
                 .scheduled => {
-                    if (to_copy) |t| std.log.info("delivery to {s} rescheduled: {s}", .{ t, err_msg });
+                    if (to_copy) |t| std.log.info("delivery to {s} rescheduled: {}", .{ t, err });
+                    if (attempts == queue_mod.delay_notice_attempt and from_copy != null and to_copy != null)
+                        deliverBounceLocally(s, from_copy.?, to_copy.?, err_msg, data_head orelse "", bounce_mod.status_delayed);
                 },
                 .permanent => {
                     if (from_copy != null and to_copy != null) {
-                        std.log.warn("delivery to {s} permanently failed; sending DSN to {s}", .{ to_copy.?, from_copy.? });
-                        deliverBounceLocally(s, from_copy.?, to_copy.?, err_msg, data_head orelse "", if (refused_for_good) status_no_such_recipient else status_gave_up);
+                        std.log.warn("delivery to {s} permanently failed; sending DSN to {s}: {}", .{ to_copy.?, from_copy.?, err });
+                        deliverBounceLocally(s, from_copy.?, to_copy.?, err_msg, data_head orelse "", switch (err) {
+                            error.RecipientDomainNotFound => status_no_such_domain,
+                            else => if (failure == .permanent) status_no_such_recipient else status_gave_up,
+                        });
                     }
                 },
             }
