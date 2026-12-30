@@ -310,7 +310,11 @@ pub const GDPRManager = struct {
         folder: []const u8,
         dir_path: []const u8,
     ) !void {
-        const files = fs_compat.listEmlFiles(self.allocator, dir_path) catch return;
+        // A folder that cannot be read must not look like one without mail.
+        const files = fs_compat.listEmlFiles(self.allocator, dir_path) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
         defer {
             for (files) |f| self.allocator.free(f);
             self.allocator.free(files);
@@ -334,13 +338,19 @@ pub const GDPRManager = struct {
         const root_z = try self.allocator.dupeSentinel(u8, root, 0);
         defer self.allocator.free(root_z);
 
-        const dir = std.c.opendir(root_z.ptr) orelse return try messages.toOwnedSlice(self.allocator);
+        const dir = std.c.opendir(root_z.ptr) orelse {
+            // An account without mail yet has no folder.
+            if (std.c.errno(@as(c_int, -1)) == .NOENT) return try messages.toOwnedSlice(self.allocator);
+            return error.MailboxUnreadable;
+        };
         defer _ = std.c.closedir(dir);
 
         while (std.c.readdir(dir)) |entry| {
             const name_ptr: [*:0]const u8 = @ptrCast(&entry.name);
             const raw_name = std.mem.sliceTo(name_ptr, 0);
             if (raw_name.len == 0 or std.mem.eql(u8, raw_name, ".") or std.mem.eql(u8, raw_name, "..") or std.mem.eql(u8, raw_name, "tmp")) continue;
+            // `Folder` can be a link to `.Folder/cur`, which is listed itself.
+            if (entry.type == std.c.DT.LNK) continue;
 
             const folder_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ root, raw_name });
             defer self.allocator.free(folder_path);
@@ -470,7 +480,6 @@ pub const GDPRManager = struct {
             \\FROM audit_log
             \\WHERE actor = ?1 OR target = ?1
             \\ORDER BY timestamp DESC
-            \\LIMIT 1000
         ;
 
         var stmt: ?*sqlite.sqlite3_stmt = null;

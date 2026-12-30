@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const gdpr = @import("features/gdpr.zig");
 pub const env = @import("core/env.zig");
+const fs_compat = @import("core/fs_compat.zig");
 
 fn writePrivateExportFile(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
@@ -26,6 +27,13 @@ fn writePrivateExportFile(allocator: std.mem.Allocator, path: []const u8, data: 
 
 pub fn exportCommand(manager: *gdpr.GDPRManager, allocator: std.mem.Allocator, username: []const u8, output_file: ?[]const u8) !void {
     std.debug.print("Exporting data for user: {s}\n", .{username});
+
+    // Mail is stored below the working directory. Started elsewhere, this
+    // would export an account without a single message.
+    fs_compat.cwd().access("mail", .{}) catch |err| {
+        std.debug.print("Error: there is no `mail` directory here. Run this in the server's working directory.\n", .{});
+        return err;
+    };
 
     // Log the data export access
     try manager.logDataAccess(username, "GDPR_DATA_EXPORT", "127.0.0.1");
@@ -61,7 +69,8 @@ pub fn exportCommand(manager: *gdpr.GDPRManager, allocator: std.mem.Allocator, u
     }
 
     std.debug.print("\nExport completed successfully\n", .{});
-    std.debug.print("This export contains all personal data as required by GDPR Article 15.\n", .{});
+    std.debug.print("It holds the account, activity, and message headers. Message bodies, calendars and contacts are not included:\n", .{});
+    std.debug.print("use `mail user:local export` for a complete copy of the mailbox.\n", .{});
 }
 
 pub fn deleteCommand(manager: *gdpr.GDPRManager, username: []const u8) !void {

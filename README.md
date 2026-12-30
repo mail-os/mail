@@ -231,8 +231,8 @@ mail search rebuild-index
 GDPR data protection commands.
 
 ```bash
-mail gdpr export <username> [<output_file>]   # Export user data to JSON
-mail gdpr delete <username>                    # Delete all user data
+mail gdpr export <username> [<output_file>]   # Export account data and message headers to JSON
+mail gdpr delete <username>                    # Delete the account's database records (mail files stay)
 mail gdpr log <username> <action> <ip>         # Log data access
 ```
 
