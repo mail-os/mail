@@ -516,8 +516,38 @@ pub const CalDavStore = struct {
     fn copyEventResource(a: Allocator, event: Event) !Resource {
         const etag = try a.dupe(u8, event.etag);
         errdefer a.free(etag);
-        const body = if (event.ics_data.len > 0) event.ics_data else "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n";
-        return .{ .etag = etag, .body = try a.dupe(u8, body) };
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        return .{ .etag = etag, .body = try a.dupe(u8, try eventBody(arena.allocator(), event)) };
+    }
+
+    /// Integrations once stored only an event's fields. DAV clients still need
+    /// a whole calendar object for those.
+    fn eventBody(arena: Allocator, event: Event) ![]const u8 {
+        if (event.ics_data.len > 0) return event.ics_data;
+        var document = try icalendar.Export.init(arena, "Calendar");
+        try document.addEvent(exportEvent(event));
+        return document.finish();
+    }
+
+    fn exportEvent(event: Event) icalendar.Export.Event {
+        return .{
+            .uid = event.uid,
+            .modified_at = event.modified_at,
+            .summary = event.summary,
+            .description = event.description,
+            .location = event.location,
+            .organizer = event.organizer,
+            .start = event.dtstart,
+            .end = event.dtend,
+            .all_day = event.all_day,
+            .recurrence = event.rrule,
+            .status = switch (event.status) {
+                .tentative => "TENTATIVE",
+                .confirmed => "CONFIRMED",
+                .cancelled => "CANCELLED",
+            },
+        };
     }
 
     pub fn deleteResource(self: *Self, user_id: u64, collection: []const u8, uid: []const u8, kind: SyncChange.ResourceType, conditions: ResourceConditions) !void {
@@ -1720,14 +1750,9 @@ pub const CalDavStore = struct {
         }
     }
 
-    const ExportRecord = union(enum) {
-        document: []const u8,
-        event: icalendar.Export.Event,
-    };
-
     const ExportSnapshot = struct {
         name: []const u8,
-        records: []const ExportRecord,
+        documents: []const []const u8,
     };
 
     pub fn exportCalendar(self: *Self, arena: Allocator, username: []const u8, calendar_id: u64) ![]const u8 {
@@ -1751,10 +1776,7 @@ pub const CalDavStore = struct {
 
     fn renderCalendarExport(arena: Allocator, snapshot: ExportSnapshot) ![]const u8 {
         var result = try icalendar.Export.init(arena, snapshot.name);
-        for (snapshot.records) |record| switch (record) {
-            .document => |document| try result.addDocument(document),
-            .event => |event| try result.addEvent(event),
-        };
+        for (snapshot.documents) |document| try result.addDocument(document);
         return result.finish();
     }
 
@@ -1765,38 +1787,17 @@ pub const CalDavStore = struct {
         const user_id = self.findUserIdLocked(username, mailbox_id) orelse return error.CalendarNotFound;
         const calendar = self.calendars.get(calendar_id) orelse return error.CalendarNotFound;
         if (calendar.user_id != user_id) return error.CalendarNotFound;
-        var records: std.ArrayList(ExportRecord) = .empty;
+        var documents: std.ArrayList([]const u8) = .empty;
         var bytes: usize = 0;
         var events = self.events.valueIterator();
-        const empty: []const u8 = "";
         while (events.next()) |event| {
             if (event.calendar_id != calendar_id) continue;
-            bytes += if (event.ics_data.len > 0) event.ics_data.len else 128 + event.uid.len + event.summary.len +
-                (event.description orelse empty).len + (event.location orelse empty).len +
-                (event.organizer orelse empty).len + (event.rrule orelse empty).len;
+            const document = try arena.dupe(u8, try eventBody(arena, event.*));
+            bytes += document.len;
             if (bytes > icalendar.max_export_bytes) return error.CalendarExportTooLarge;
-            try records.append(arena, if (event.ics_data.len > 0)
-                .{ .document = try arena.dupe(u8, event.ics_data) }
-            else
-                .{ .event = .{
-                    .uid = try arena.dupe(u8, event.uid),
-                    .modified_at = event.modified_at,
-                    .summary = try arena.dupe(u8, event.summary),
-                    .description = try dupeOptional(arena, event.description),
-                    .location = try dupeOptional(arena, event.location),
-                    .organizer = try dupeOptional(arena, event.organizer),
-                    .start = event.dtstart,
-                    .end = event.dtend,
-                    .all_day = event.all_day,
-                    .recurrence = try dupeOptional(arena, event.rrule),
-                    .status = switch (event.status) {
-                        .tentative => "TENTATIVE",
-                        .confirmed => "CONFIRMED",
-                        .cancelled => "CANCELLED",
-                    },
-                } });
+            try documents.append(arena, document);
         }
-        return .{ .name = try arena.dupe(u8, calendar.name), .records = records.items };
+        return .{ .name = try arena.dupe(u8, calendar.name), .documents = documents.items };
     }
 
     pub const CalendarWindow = icalendar_busy.Window;
@@ -2106,7 +2107,7 @@ pub const CalDavStore = struct {
         while (events.next()) |event| {
             if (event.calendar_id != calendar.id or (visibility == .shared and !event.shareable)) continue;
             if (listing == .requested and !listing.requested.contains(event.uid)) continue;
-            const body = if (listing == .etags) "" else event.ics_data;
+            const body = if (listing == .etags) "" else try eventBody(arena, event.*);
             bytes += event.uid.len + event.etag.len + body.len;
             if (bytes > icalendar.max_export_bytes) return error.CalendarExportTooLarge;
             try members.append(arena, .{
