@@ -29,6 +29,7 @@
 
 const std = @import("std");
 const clamav = @import("../antispam/clamav.zig");
+const connection_limit = @import("../core/connection_limit.zig");
 const socket = @import("../core/socket_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
 const logger = @import("../core/logger.zig");
@@ -186,6 +187,7 @@ pub const WebmailHttpServer = struct {
     listener: ?socket.Server = null,
     running: std.atomic.Value(bool),
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    per_address: connection_limit.PerAddress = .{},
     file_transfers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     assistant_mutations: @import("../core/mutex_compat.zig").Mutex = .{},
 
@@ -344,10 +346,15 @@ pub const WebmailHttpServer = struct {
                 connection.close();
                 continue;
             }
+            if (!self.per_address.acquire(connection.peerIp(), connection_limit.share(max_conns))) {
+                connection.close();
+                continue;
+            }
             const ctx = ConnCtx{ .server = self, .connection = connection };
             _ = self.active_connections.fetchAdd(1, .monotonic);
             const thread = std.Thread.spawn(.{}, handleConnectionThread, .{ctx}) catch |err| {
                 _ = self.active_connections.fetchSub(1, .release);
+                self.per_address.release(connection.peerIp());
                 logger.err("Failed to spawn webmail handler: {}", .{err});
                 connection.close();
                 continue;
@@ -403,6 +410,7 @@ fn deliveryWorker(server: *WebmailHttpServer) void {
 
 fn handleConnectionThread(ctx: ConnCtx) void {
     defer _ = ctx.server.active_connections.fetchSub(1, .release);
+    defer ctx.server.per_address.release(ctx.connection.peerIp());
     defer ctx.connection.close();
     // Per-request arena: every allocation during this request (parsing, JSON,
     // Maildir reads) lives here and is freed wholesale at the end.

@@ -1,4 +1,5 @@
 const std = @import("std");
+const connection_limit = @import("../core/connection_limit.zig");
 const mutex_compat = @import("../core/mutex_compat.zig");
 const time_compat = @import("../core/time_compat.zig");
 
@@ -48,6 +49,14 @@ pub const RateLimiter = struct {
             .should_stop = std.atomic.Value(bool).init(false),
             .ops_since_sweep = 0,
         };
+    }
+
+    /// What an address is counted under: an IPv6 customer owns a whole /64, so
+    /// a limit per address would be no limit. Loopback and anything that is
+    /// not an address keep their own text.
+    fn clientKey(buffer: *connection_limit.Key, address: []const u8) []const u8 {
+        buffer.* = connection_limit.key(address) orelse return address;
+        return buffer;
     }
 
     /// Start automatic cleanup in background thread
@@ -114,7 +123,9 @@ pub const RateLimiter = struct {
 
     /// Reserve before hashing so concurrent connections share the same budget.
     /// Successful attempts release only their own reservation, preserving failures.
-    pub fn beginAuthAttempt(self: *RateLimiter, ip: []const u8) !?AuthAttempt {
+    pub fn beginAuthAttempt(self: *RateLimiter, address: []const u8) !?AuthAttempt {
+        var address_key: connection_limit.Key = undefined;
+        const ip = clientKey(&address_key, address);
         self.mutex.lock();
         defer self.mutex.unlock();
         const now = time_compat.timestamp();
@@ -137,7 +148,9 @@ pub const RateLimiter = struct {
         return .{ .window_start = window_start };
     }
 
-    pub fn finishAuthSuccess(self: *RateLimiter, ip: []const u8, attempt: AuthAttempt) void {
+    pub fn finishAuthSuccess(self: *RateLimiter, address: []const u8, attempt: AuthAttempt) void {
+        var address_key: connection_limit.Key = undefined;
+        const ip = clientKey(&address_key, address);
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.auth_counters.getPtr(ip)) |counter| {
@@ -145,7 +158,9 @@ pub const RateLimiter = struct {
         }
     }
 
-    pub fn checkAndIncrement(self: *RateLimiter, ip: []const u8) !bool {
+    pub fn checkAndIncrement(self: *RateLimiter, address: []const u8) !bool {
+        var address_key: connection_limit.Key = undefined;
+        const ip = clientKey(&address_key, address);
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -324,7 +339,9 @@ pub const RateLimiter = struct {
         }
     }
 
-    pub fn getRemainingRequests(self: *RateLimiter, ip: []const u8) u32 {
+    pub fn getRemainingRequests(self: *RateLimiter, address: []const u8) u32 {
+        var address_key: connection_limit.Key = undefined;
+        const ip = clientKey(&address_key, address);
         self.mutex.lock();
         defer self.mutex.unlock();
 

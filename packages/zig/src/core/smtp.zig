@@ -6,6 +6,7 @@ const auth = @import("../auth/auth.zig");
 const database = @import("../storage/database.zig");
 const protocol = @import("protocol.zig");
 const logger = @import("logger.zig");
+const connection_limit = @import("connection_limit.zig");
 const security = @import("../auth/security.zig");
 const tls_mod = @import("tls.zig");
 const dnsbl = @import("../antispam/dnsbl.zig");
@@ -28,6 +29,20 @@ pub const Server = struct {
     dnsbl_checker: ?dnsbl.DnsblChecker,
     greylist: ?*greylist_mod.Greylist,
     scanner: ?*clamav.ClamAVScanner = null,
+    per_address: connection_limit.PerAddress = .{},
+
+    /// Takes a place for this client; `leave` gives it back.
+    fn admit(self: *Server, connection: *const socket.Connection) bool {
+        if (!self.tryReserveConnection()) return false;
+        if (self.per_address.acquire(connection.peerIp(), connection_limit.share(self.config.max_connections))) return true;
+        _ = self.active_connections.fetchSub(1, .monotonic);
+        return false;
+    }
+
+    fn leave(self: *Server, connection: *const socket.Connection) void {
+        self.per_address.release(connection.peerIp());
+        _ = self.active_connections.fetchSub(1, .monotonic);
+    }
 
     fn tryReserveConnection(self: *Server) bool {
         while (true) {
@@ -152,7 +167,7 @@ pub const Server = struct {
                 continue;
             };
 
-            if (!self.tryReserveConnection()) {
+            if (!self.admit(&connection)) {
                 _ = connection.write("421 Too many connections, try again later\r\n") catch {};
                 connection.close();
                 continue;
@@ -182,7 +197,7 @@ pub const Server = struct {
 
             const thread = std.Thread.spawn(.{}, handleConnection, .{ctx}) catch |err| {
                 self.logger.err("Failed to spawn connection handler: {}", .{err});
-                _ = self.active_connections.fetchSub(1, .monotonic);
+                self.leave(&connection);
                 connection.close();
                 continue;
             };
@@ -220,7 +235,7 @@ pub const Server = struct {
 
     fn handleConnection(ctx: ConnectionContext) void {
         defer ctx.connection.close();
-        defer _ = ctx.server.active_connections.fetchSub(1, .monotonic);
+        defer ctx.server.leave(&ctx.connection);
 
         // The listener is non-blocking, and on macOS and the BSDs an accepted
         // socket inherits O_NONBLOCK. The session's reads assume blocking
@@ -319,7 +334,7 @@ pub const Server = struct {
                 continue;
             };
 
-            if (!self.tryReserveConnection()) {
+            if (!self.admit(&connection)) {
                 // SMTPS has not completed TLS, so close without plaintext SMTP.
                 connection.close();
                 continue;
@@ -338,7 +353,7 @@ pub const Server = struct {
 
             const thread = std.Thread.spawn(.{}, handleConnection, .{ctx}) catch |err| {
                 self.logger.err("SMTPS: Failed to spawn handler: {}", .{err});
-                _ = self.active_connections.fetchSub(1, .monotonic);
+                self.leave(&connection);
                 connection.close();
                 continue;
             };
@@ -382,7 +397,7 @@ pub const Server = struct {
                 continue;
             };
 
-            if (!self.tryReserveConnection()) {
+            if (!self.admit(&connection)) {
                 _ = connection.write("421 Too many connections, try again later\r\n") catch {};
                 connection.close();
                 continue;
@@ -401,7 +416,7 @@ pub const Server = struct {
 
             const thread = std.Thread.spawn(.{}, handleConnection, .{ctx}) catch |err| {
                 self.logger.err("Submission: Failed to spawn handler: {}", .{err});
-                _ = self.active_connections.fetchSub(1, .monotonic);
+                self.leave(&connection);
                 connection.close();
                 continue;
             };

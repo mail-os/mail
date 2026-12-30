@@ -4,6 +4,7 @@ const mime = @import("../message/mime.zig").lib;
 const clamav = @import("../antispam/clamav.zig");
 const builtin = @import("builtin");
 const ascii_compat = @import("ascii-compat");
+const connection_limit = @import("../core/connection_limit.zig");
 const mutex_compat = @import("../core/mutex_compat.zig");
 const posix = std.posix;
 const time_compat = @import("../core/time_compat.zig");
@@ -5000,12 +5001,26 @@ pub const ImapServer = struct {
     sessions: std.ArrayList(*ImapSession),
     running: std.atomic.Value(bool),
     active_connections: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    per_address: connection_limit.PerAddress = .{},
     mutex: mutex_compat.Mutex = .{},
     ssl_thread: ?std.Thread = null,
     auth_backend: *auth.AuthBackend,
     db: ?*database.Database = null,
     tls_context: ?*tls_mod.TlsContext = null,
     cert_key_pair: ?tls.config.CertKeyPair = null,
+
+    /// Takes a place for this client; `leave` gives it back.
+    fn admit(self: *ImapServer, connection: *const socket.Connection) bool {
+        if (!self.tryReserveConnection()) return false;
+        if (self.per_address.acquire(connection.peerIp(), connection_limit.share(self.config.max_connections))) return true;
+        _ = self.active_connections.fetchSub(1, .monotonic);
+        return false;
+    }
+
+    fn leave(self: *ImapServer, connection: *const socket.Connection) void {
+        self.per_address.release(connection.peerIp());
+        _ = self.active_connections.fetchSub(1, .monotonic);
+    }
 
     fn tryReserveConnection(self: *ImapServer) bool {
         const limit = @max(self.config.max_connections, 1);
@@ -5096,7 +5111,7 @@ pub const ImapServer = struct {
                 continue;
             };
 
-            if (!self.tryReserveConnection()) {
+            if (!self.admit(&connection)) {
                 _ = connection.write("* BYE Too many connections\r\n") catch {};
                 connection.close();
                 continue;
@@ -5106,7 +5121,7 @@ pub const ImapServer = struct {
             const ctx = ImapConnCtx{ .server = self, .connection = connection, .is_ssl = false };
             const thread = std.Thread.spawn(.{}, handleConnectionThread, .{ctx}) catch |err| {
                 logger.err("Failed to spawn IMAP handler: {}", .{err});
-                _ = self.active_connections.fetchSub(1, .monotonic);
+                self.leave(&connection);
                 connection.close();
                 continue;
             };
@@ -5159,7 +5174,7 @@ pub const ImapServer = struct {
                 continue;
             };
 
-            if (!self.tryReserveConnection()) {
+            if (!self.admit(&connection)) {
                 connection.close();
                 continue;
             }
@@ -5168,7 +5183,7 @@ pub const ImapServer = struct {
             const ctx = ImapConnCtx{ .server = self, .connection = connection, .is_ssl = true };
             const thread = std.Thread.spawn(.{}, handleConnectionThread, .{ctx}) catch |err| {
                 logger.err("Failed to spawn IMAPS handler: {}", .{err});
-                _ = self.active_connections.fetchSub(1, .monotonic);
+                self.leave(&connection);
                 connection.close();
                 continue;
             };
@@ -5206,7 +5221,7 @@ pub const ImapServer = struct {
     };
 
     fn handleConnectionThread(ctx: ImapConnCtx) void {
-        defer _ = ctx.server.active_connections.fetchSub(1, .monotonic);
+        defer ctx.server.leave(&ctx.connection);
         defer ctx.connection.close();
         ctx.server.handleConnection(ctx.connection, ctx.is_ssl) catch |err| {
             const label = if (ctx.is_ssl) "IMAPS" else "IMAP";
