@@ -1283,6 +1283,10 @@ pub const ImapSession = struct {
     selected_mailbox: ?*Mailbox = null,
     tag: ?[]const u8 = null,
     command_buffer: std.ArrayList(u8),
+    command_literal_left: ?usize = null,
+    connected_at: i64,
+    /// Whether the command being processed has had its tagged reply.
+    replied: bool = false,
     idle_mode: bool = false,
     idle_tag: ?[]const u8 = null,
     idle_started_at: i64 = 0,
@@ -1336,6 +1340,7 @@ pub const ImapSession = struct {
             .connection = connection,
             .state = .not_authenticated,
             .command_buffer = .empty,
+            .connected_at = time_compat.timestamp(),
             .auth_backend = auth_backend,
             .db = db,
             .gmail_labels_enabled = gmail_labels_enabled,
@@ -5235,8 +5240,17 @@ pub const ImapServer = struct {
         };
     }
 
-    fn applyConnectionTimeouts(self: *ImapServer, fd: std.posix.socket_t) void {
-        const rcv_secs: i64 = @intCast(@max(self.config.connection_timeout_seconds, 1));
+    /// How long a client may take to sign in. Until then a connection costs
+    /// a place that someone with a mailbox may need.
+    const sign_in_seconds = 60;
+
+    fn signInOverdue(session: *const ImapSession) bool {
+        return session.state == .not_authenticated and time_compat.timestamp() - session.connected_at >= sign_in_seconds;
+    }
+
+    fn applyConnectionTimeouts(self: *ImapServer, fd: std.posix.socket_t, signed_in: bool) void {
+        const allowed: i64 = @intCast(@max(self.config.connection_timeout_seconds, 1));
+        const rcv_secs: i64 = if (signed_in) allowed else @min(allowed, sign_in_seconds);
         const rcv_tv: std.posix.timeval = .{ .sec = @intCast(rcv_secs), .usec = 0 };
         const snd_tv: std.posix.timeval = .{ .sec = 60, .usec = 0 };
         std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch {};
@@ -5296,6 +5310,7 @@ pub const ImapServer = struct {
         var input: [16384]u8 = undefined;
         var input_len: usize = 0;
         while (session.state != .logout and !session.starttls_requested) {
+            if (signInOverdue(session)) break;
             // During IDLE: enforce idle timeout and poll for new mail/flag changes
             if (session.idle_mode) {
                 if (self.checkIdleTimeout(session)) break;
@@ -5320,10 +5335,12 @@ pub const ImapServer = struct {
             input_len += bytes_read;
 
             const was_idle = session.idle_mode;
+            const was_signed_out = session.state == .not_authenticated;
             const processed = processInput(session, input[0..input_len]);
             // Restore configured connection timeout after DONE leaves IDLE (never leave 2s poll timeout).
-            if (was_idle and !session.idle_mode) {
-                self.applyConnectionTimeouts(connection.fd);
+            const signed_in = session.state != .not_authenticated;
+            if ((was_idle and !session.idle_mode) or (was_signed_out and signed_in)) {
+                self.applyConnectionTimeouts(connection.fd, signed_in);
             }
             const leftover = input_len - processed;
             if (processed > 0 and leftover > 0) {
@@ -5505,6 +5522,7 @@ pub const ImapServer = struct {
         var buffered = ciphertext_len > 0;
 
         while (session.state != .logout) {
+            if (signInOverdue(session)) break;
             if (session.idle_mode and !(session.checkClientPassword() catch false)) break;
             if (!buffered) {
                 // During IDLE: enforce idle timeout and poll for new mail/flag changes
@@ -5561,9 +5579,11 @@ pub const ImapServer = struct {
                 }
 
                 const was_idle = session.idle_mode;
+                const was_signed_out = session.state == .not_authenticated;
                 const processed = processInput(session, cleartext_accum[0..cleartext_accum_len]);
-                if (was_idle and !session.idle_mode) {
-                    self.applyConnectionTimeouts(connection.fd);
+                const signed_in = session.state != .not_authenticated;
+                if ((was_idle and !session.idle_mode) or (was_signed_out and signed_in)) {
+                    self.applyConnectionTimeouts(connection.fd, signed_in);
                 }
                 const leftover = cleartext_accum_len - processed;
                 if (processed > 0 and leftover > 0) {
@@ -6696,4 +6716,15 @@ test "security: argumentless FETCH/UID/STORE/COPY/MOVE return BAD instead of cra
     const idle_end = try h.run("DONE");
     defer a.free(idle_end);
     try ImapTestHarness.expectContains(idle_end, "i1 OK IDLE terminated");
+}
+test "security: a client that does not sign in is disconnected" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    h.session.connected_at = time_compat.timestamp() - 2 * ImapServer.sign_in_seconds;
+    try std.testing.expect(!ImapServer.signInOverdue(&h.session));
+    h.session.state = .not_authenticated;
+    try std.testing.expect(ImapServer.signInOverdue(&h.session));
+    h.session.connected_at = time_compat.timestamp();
+    try std.testing.expect(!ImapServer.signInOverdue(&h.session));
 }
