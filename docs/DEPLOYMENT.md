@@ -1112,7 +1112,7 @@ EOF
 # Set up automatic renewal
 sudo tee /etc/cron.daily/certbot-renew << 'EOF'
 #!/bin/bash
-certbot renew --quiet --post-hook "systemctl reload mail"
+certbot renew --quiet --deploy-hook "systemctl restart mail"
 EOF
 sudo chmod +x /etc/cron.daily/certbot-renew
 ```

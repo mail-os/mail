@@ -1175,10 +1175,7 @@ sudo tee /etc/logrotate.d/mail << 'EOF'
     compress
     delaycompress
     notifempty
-    create 644 smtp smtp
-    postrotate
-        systemctl reload mail > /dev/null 2>&1 || true
-    endscript
+    copytruncate
 }
 EOF
 
@@ -1571,11 +1568,7 @@ sudo tee /etc/logrotate.d/mail << 'EOF'
     delaycompress
     notifempty
     missingok
-    create 644 smtp smtp
-    sharedscripts
-    postrotate
-        systemctl reload mail > /dev/null 2>&1 || true
-    endscript
+    copytruncate
 }
 EOF
 

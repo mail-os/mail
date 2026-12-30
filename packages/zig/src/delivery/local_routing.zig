@@ -12,7 +12,6 @@ const forwarding = @import("../message/forwarding.zig");
 const vacation = @import("../message/vacation.zig");
 const fs = @import("../core/fs_compat.zig");
 const hosted = @import("../storage/hosted_limits.zig");
-const hot_reload = @import("../core/hot_reload.zig");
 const io = @import("../core/io_compat.zig");
 const logger = @import("../core/logger.zig");
 const maildir_index = @import("../search/maildir_index.zig");
@@ -569,7 +568,7 @@ pub fn runRecovery(allocator: Allocator, db: *Database, shutdown: *std.atomic.Va
     }
 }
 
-pub fn runEffects(allocator: Allocator, db: *Database, shutdown: *std.atomic.Value(bool), reload: *hot_reload.HotReloadManager, log: *logger.Logger) void {
+pub fn runEffects(allocator: Allocator, db: *Database, shutdown: *std.atomic.Value(bool), settings: *const config_mod.Config, log: *logger.Logger) void {
     const index_enabled = typesense.enabled();
     var warn_index_at: i64 = 0;
     while (!shutdown.load(.acquire)) {
@@ -598,10 +597,10 @@ pub fn runEffects(allocator: Allocator, db: *Database, shutdown: *std.atomic.Val
                 continue;
             };
             if (effect.notice_pending) {
-                const cfg = reload.snapshotWebhook(a) catch |err| {
-                    std.log.warn("could not read delivery webhook settings: {}", .{err});
-                    time.sleepMs(1000);
-                    continue;
+                const cfg: webhook.WebhookConfig = .{
+                    .url = if (settings.webhook_enabled) settings.webhook_url else null,
+                    .enabled = settings.webhook_enabled,
+                    .timeout_ms = 5000,
                 };
                 webhook.sendWebhook(a, cfg, .{
                     .from = effect.from,

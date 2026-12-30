@@ -21,7 +21,6 @@ const multitenancy = @import("features/multitenancy.zig");
 const metrics_mod = @import("observability/metrics.zig");
 const alerting = @import("observability/alerting.zig");
 const discord = @import("observability/discord.zig");
-const hot_reload = @import("core/hot_reload.zig");
 
 // New feature modules
 const outbound = @import("delivery/outbound.zig");
@@ -33,12 +32,6 @@ const smtp_monitoring = @import("api/smtp_monitoring.zig");
 
 // Global shutdown flag
 var shutdown_requested = std.atomic.Value(bool).init(false);
-
-// Global reload flag for SIGHUP
-var reload_requested = std.atomic.Value(bool).init(false);
-
-// Global reload manager pointer for callback
-var global_reload_manager: ?*hot_reload.HotReloadManager = null;
 
 /// Read an environment variable as an on/off flag, or `null` when it is unset.
 ///
@@ -64,20 +57,9 @@ fn envFlag(name: [*:0]const u8) ?bool {
     return true;
 }
 
-fn reloadConfigCallback() void {
-    if (global_reload_manager) |manager| {
-        _ = manager.checkAndReload(&reload_requested);
-    }
-}
-
 fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
     _ = sig;
     shutdown_requested.store(true, .release);
-}
-
-fn reloadHandler(sig: std.posix.SIG) callconv(.c) void {
-    _ = sig;
-    reload_requested.store(true, .release);
 }
 
 fn loadOutboundDkim(allocator: std.mem.Allocator, log: *logger.Logger) !void {
@@ -250,7 +232,7 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     }
     defer if (smtp_monitor) |*listener| listener.deinit();
 
-    // Setup signal handlers for graceful shutdown and hot reload
+    // Setup signal handlers for graceful shutdown
     const empty_set = std.posix.sigemptyset();
 
     const shutdown_act = std.posix.Sigaction{
@@ -262,30 +244,16 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     std.posix.sigaction(std.posix.SIG.TERM, &shutdown_act, null);
 
     // Ignore SIGPIPE globally so writing to a peer-closed socket returns EPIPE
-    // instead of terminating the mail server daemon.
+    // instead of terminating the mail server daemon. SIGHUP would otherwise
+    // stop it too: settings and certificates are read once, at startup.
     const ignore_act = std.posix.Sigaction{
         .handler = .{ .handler = std.posix.SIG.IGN },
         .mask = empty_set,
         .flags = 0,
     };
     std.posix.sigaction(std.posix.SIG.PIPE, &ignore_act, null);
-
-    // Setup SIGHUP for configuration hot reload
-    const reload_act = std.posix.Sigaction{
-        .handler = .{ .handler = reloadHandler },
-        .mask = empty_set,
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.HUP, &reload_act, null);
-
-    log.info("Signal handlers installed (SIGINT, SIGTERM for shutdown, SIGHUP for reload, SIGPIPE ignored)", .{});
-
-    // Initialize hot reload manager
-    var reload_manager = hot_reload.HotReloadManager.init(allocator, &cfg, cli_args.config_file);
-    defer reload_manager.deinit();
-    global_reload_manager = &reload_manager;
-    defer global_reload_manager = null;
-    log.info("Hot reload manager initialized (send SIGHUP to reload configuration)", .{});
+    std.posix.sigaction(std.posix.SIG.HUP, &ignore_act, null);
+    log.info("Signal handlers installed (SIGINT and SIGTERM shut down; restart to apply new settings)", .{});
 
     // The acceptance journal is needed on SMTP-only installations, too.
     log.info("Initializing database at: {s}", .{db_path});
@@ -358,7 +326,7 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
         recovery_thread.join();
     }
     const effects_thread = try std.Thread.spawn(.{}, local_routing.runEffects, .{
-        allocator, &db, &stop_routing, &reload_manager, &log,
+        allocator, &db, &stop_routing, &cfg, &log,
     });
     defer {
         stop_routing.store(true, .release);
@@ -911,7 +879,7 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
         log.info("Discord health monitor enabled", .{});
     }
 
-    server.startWithReload(&shutdown_requested, &reload_requested, reloadConfigCallback) catch |err| {
+    server.start(&shutdown_requested) catch |err| {
         log.critical("Server error: {}", .{err});
         shutdown_requested.store(true, .release);
         return err;
