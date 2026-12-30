@@ -1823,7 +1823,7 @@ def main():
                 owner = test.provision("dav-owner")
                 other = test.provision("dav-other")
                 expected = check_resources(test, owner, other)
-                check_queries(test, owner)
+                check_queries(test, test.provision("dav-queries"))
                 check_scanning(DavClient(test, owner), expected)
                 check_invitation_previews(test, owner, other)
                 prepare_rsvp_restart, check_rsvp_restart = check_invitation_replies(test)
