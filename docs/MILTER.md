@@ -1,5 +1,8 @@
 # Milter - Mail Filter Protocol
 
+> **Not in effect yet.** The server does not call any milter. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 **Source:** `src/protocol/milter.zig`
 
 ## Overview

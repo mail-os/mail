@@ -15,8 +15,6 @@ A performant and secure mail server implementation written in Zig, designed for 
 - **POP3**: Standard mailbox retrieval
 - **CalDAV/CardDAV**: Calendar and contact sync
 - **ActiveSync**: Mobile device sync
-- **ManageSieve**: Server-side mail filtering
-- **Milter**: Mail filter protocol support
 
 ### Enterprise Features
 
@@ -24,21 +22,18 @@ A performant and secure mail server implementation written in Zig, designed for 
 - **Cluster Mode**: Leader election, distributed state, automatic failover, health monitoring
 - **Machine Learning Spam Detection**: Built-in ML-based spam filtering
 - **DKIM/SPF/DMARC/ARC/BIMI**: Full email authentication suite
-- **DANE & MTA-STS**: Transport security enforcement
-- **ACME**: Automatic certificate management
 - **Webhook Notifications**: HTTP POST on incoming mail events
 - **WebSocket**: Real-time notifications
 
 ### Security & Operations
 
 - Per-IP and per-user rate limiting
-- Connection limits and max recipients enforcement
+- Connection limits, in total and per client address, and max recipients enforcement
 - RFC-compliant email validation and input sanitization
 - TOML configuration with hot reload (SIGHUP)
 - Multi-level structured logging (file + console, JSON or text)
 - Distributed tracing (Jaeger, DataDog, Zipkin, OTLP)
 - Alerting (Slack, PagerDuty, OpsGenie, webhooks)
-- Secret management (Vault, K8s Secrets, AWS, Azure)
 - io_uring integration for Linux
 - GDPR data export and deletion
 

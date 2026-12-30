@@ -1,5 +1,8 @@
 # ACME / Let's Encrypt
 
+> **Not in effect yet.** The server does not request or renew certificates. Use certbot. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 Automatic TLS certificate provisioning and renewal using the ACME protocol (RFC 8555), compatible with Let's Encrypt and other ACME certificate authorities.
 
 ## Purpose

@@ -1,5 +1,9 @@
 # Sieve Filtering
 
+> **Not in effect yet.** Personal Sieve scripts are not run when mail is delivered. Only redirects in
+> `forwards.sieve` are. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 Server-side mail filtering using the Sieve language (RFC 5228) with an extensible registry of capabilities.
 
 ## Purpose

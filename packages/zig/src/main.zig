@@ -21,24 +21,13 @@ const multitenancy = @import("features/multitenancy.zig");
 const metrics_mod = @import("observability/metrics.zig");
 const alerting = @import("observability/alerting.zig");
 const discord = @import("observability/discord.zig");
-const secrets = @import("security/secrets.zig");
 const hot_reload = @import("core/hot_reload.zig");
 
 // New feature modules
-const dkim_rotation = @import("features/dkim_rotation.zig");
 const outbound = @import("delivery/outbound.zig");
 const fs_compat = @import("core/fs_compat.zig");
-const sieve = @import("features/sieve.zig");
-const dane = @import("antispam/dane.zig");
-const mta_sts = @import("antispam/mta_sts.zig");
-const acme = @import("security/acme.zig");
-const tls_rpt = @import("delivery/tls_rpt.zig");
 const arc = @import("antispam/arc.zig");
 const bimi = @import("antispam/bimi.zig");
-const list_unsub = @import("features/list_unsubscribe.zig");
-const autoconfig_mod = @import("api/autoconfig.zig");
-const managesieve = @import("protocol/managesieve.zig");
-const milter = @import("protocol/milter.zig");
 const webmail_http = @import("api/webmail_http.zig");
 const smtp_monitoring = @import("api/smtp_monitoring.zig");
 
@@ -436,28 +425,11 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     }
     defer if (alert_manager) |*a| a.deinit();
 
-    // Initialize secret manager
-    var secret_manager: ?secrets.SecretManager = null;
-    const secret_backend_str = env.get("SECRET_BACKEND") orelse "environment";
-    if (!std.mem.eql(u8, secret_backend_str, "none")) {
-        secret_manager = secrets.SecretManager.init(allocator, .environment);
-
-        if (std.mem.eql(u8, secret_backend_str, "kubernetes")) {
-            secret_manager.?.configureKubernetes(.{
-                .secrets_path = env.get("K8S_SECRETS_PATH") orelse "/var/run/secrets",
-            });
-        } else if (std.mem.eql(u8, secret_backend_str, "vault")) {
-            if (env.get("VAULT_ADDR")) |vault_addr| {
-                try secret_manager.?.configureVault(.{
-                    .address = vault_addr,
-                    .token = env.get("VAULT_TOKEN"),
-                });
-            }
-        }
-
-        log.info("Secret management enabled (backend: {s})", .{secret_backend_str});
+    // Secrets are read from the environment. Nothing reads the others.
+    if (env.get("SECRET_BACKEND")) |backend| {
+        if (!std.mem.eql(u8, backend, "none") and !std.mem.eql(u8, backend, "environment"))
+            log.warn("SECRET_BACKEND={s} has no effect in this version: secrets are read from the environment only", .{backend});
     }
-    defer if (secret_manager) |*s| s.deinit();
 
     // Initialize cluster mode if enabled
     var cluster_manager: ?*cluster.ClusterManager = null;
@@ -500,63 +472,21 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     }
     // tenant_manager is used in logging below
 
-    // Initialize DKIM key rotation scheduler
-    var dkim_key_manager: ?dkim_rotation.dkim.DKIMKeyManager = null;
-    var rotation_scheduler: ?dkim_rotation.DKIMRotationScheduler = null;
-    if (cfg.enable_dkim_rotation) {
-        dkim_key_manager = try dkim_rotation.dkim.DKIMKeyManager.init(allocator, null);
-        rotation_scheduler = dkim_rotation.DKIMRotationScheduler.init(
-            allocator,
-            &dkim_key_manager.?,
-            .{ .rotation_interval_days = cfg.dkim_rotation_interval_days },
-        );
-        log.info("DKIM key rotation enabled (interval: {d} days)", .{cfg.dkim_rotation_interval_days});
+    // Code for these exists, but nothing in delivery or receiving calls it.
+    // Say so: a switch that reports "enabled" and does nothing is worse than
+    // no switch, because it is a protection someone is counting on.
+    for ([_]struct { bool, []const u8, []const u8 }{
+        .{ cfg.enable_dkim_rotation, "SMTP_ENABLE_DKIM_ROTATION", "DKIM keys are not rotated automatically" },
+        .{ cfg.enable_sieve, "SMTP_ENABLE_SIEVE", "personal Sieve scripts are not run on delivery" },
+        .{ cfg.enable_managesieve, "SMTP_ENABLE_MANAGESIEVE", "uploaded scripts could not be saved, so the listener is not started" },
+        .{ cfg.enable_dane, "SMTP_ENABLE_DANE", "TLSA records are not checked when sending" },
+        .{ cfg.enable_mta_sts, "SMTP_ENABLE_MTA_STS", "MTA-STS policies are not checked when sending" },
+        .{ cfg.enable_acme, "SMTP_ENABLE_ACME", "certificates are not requested or renewed; use certbot" },
+        .{ cfg.enable_tls_rpt, "SMTP_ENABLE_TLS_RPT", "TLS reports are not collected or sent" },
+        .{ cfg.enable_milter, "SMTP_ENABLE_MILTER", "no milter is called" },
+    }) |feature| {
+        if (feature[0]) log.warn("{s} is set but has no effect in this version: {s}", .{ feature[1], feature[2] });
     }
-    defer if (rotation_scheduler) |*rs| rs.deinit();
-    defer if (dkim_key_manager) |*km| km.deinit();
-
-    // Initialize Sieve filtering
-    var sieve_manager: ?sieve.SieveScriptManager = null;
-    if (cfg.enable_sieve) {
-        sieve_manager = sieve.SieveScriptManager.init(allocator);
-        log.info("Sieve filtering enabled", .{});
-    }
-    defer if (sieve_manager) |*sm| sm.deinit();
-
-    // Initialize DANE validator
-    var dane_validator: ?dane.DANEValidator = null;
-    if (cfg.enable_dane) {
-        dane_validator = dane.DANEValidator.init(allocator);
-        log.info("DANE (TLSA) validation enabled", .{});
-    }
-    defer if (dane_validator) |*dv| dv.deinit();
-
-    // Initialize MTA-STS validator
-    var mta_sts_validator: ?mta_sts.MTASTSValidator = null;
-    if (cfg.enable_mta_sts) {
-        mta_sts_validator = mta_sts.MTASTSValidator.init(allocator);
-        log.info("MTA-STS policy enforcement enabled", .{});
-    }
-    defer if (mta_sts_validator) |*mv| mv.deinit();
-
-    // Initialize ACME certificate manager
-    var cert_manager: ?acme.CertificateManager = null;
-    if (cfg.enable_acme) {
-        const acme_config = acme.ACMEConfig{
-            .email = cfg.acme_email orelse "",
-        };
-        cert_manager = acme.CertificateManager.init(allocator, acme_config);
-        log.info("ACME/Let's Encrypt auto-provisioning enabled", .{});
-    }
-    defer if (cert_manager) |*cm| cm.deinit();
-
-    // Initialize TLS-RPT aggregator
-    var tls_rpt_aggregator: ?tls_rpt.TLSReportAggregator = null;
-    if (cfg.enable_tls_rpt) {
-        tls_rpt_aggregator = tls_rpt.TLSReportAggregator.init(allocator);
-        log.info("TLS-RPT reporting enabled", .{});
-    }
-    defer if (tls_rpt_aggregator) |*ta| ta.deinit();
 
     // Initialize ARC validator
     var arc_validator: ?arc.ARCValidator = null;
@@ -585,28 +515,6 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     if (cfg.enable_autoconfig) {
         log.info("Email autoconfiguration enabled (Thunderbird/Outlook/Apple)", .{});
     }
-
-    // Initialize ManageSieve server
-    var managesieve_server: ?managesieve.ManageSieveServer = null;
-    var managesieve_auth: ?managesieve.ManageSieveServer.AuthBackendInterface = null;
-    var managesieve_thread: ?std.Thread = null;
-    if (cfg.enable_managesieve) {
-        if (auth_ptr) |backend| {
-            managesieve_auth = managesieve.ManageSieveServer.AuthBackendInterface.from(backend);
-        }
-        const ms_tls = cfg.enable_tls and cfg.tls_cert_path != null and cfg.tls_key_path != null;
-        const ms_config = managesieve.ManageSieveConfig{
-            .port = cfg.managesieve_port,
-            .enable_tls = ms_tls,
-            .cert_path = if (ms_tls) cfg.tls_cert_path else null,
-            .key_path = if (ms_tls) cfg.tls_key_path else null,
-            .hostname = cfg.hostname,
-        };
-        const ms_auth_ptr: ?*managesieve.ManageSieveServer.AuthBackendInterface = if (managesieve_auth) |*a| a else null;
-        managesieve_server = managesieve.ManageSieveServer.init(allocator, ms_config, ms_auth_ptr);
-        log.info("ManageSieve server configured on port {d} (STARTTLS={})", .{ cfg.managesieve_port, ms_tls });
-    }
-    defer if (managesieve_server) |*ms| ms.deinit();
 
     var content_scanner = if (cfg.clamav_scan) |scanner_config|
         try clamav.ClamAVScanner.init(allocator, scanner_config)
@@ -710,12 +618,6 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
                 listener.start() catch |err| std.log.err("Provisioning listener stopped: {}", .{err});
             }
         }.run, .{&provisioning_server.?});
-    }
-
-    // Initialize Milter support
-    _ = cfg.enable_milter; // Used by protocol.zig hooks
-    if (cfg.enable_milter) {
-        log.info("Milter protocol support enabled", .{});
     }
 
     // Create and start SMTP server
@@ -864,28 +766,6 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     defer if (caldav_server) |*cs| cs.deinit();
     defer if (caldav_store_inst) |*s| s.deinit();
 
-    // Start ManageSieve server in a separate thread
-    // Always stop and join every spawned server thread before local structs,
-    // `server`, `db`, `reload_manager`, `cfg`, or `log` are deinited (both on
-    // normal shutdown and on any startup/runtime error).
-    defer {
-        if (managesieve_server) |*ms| {
-            ms.stop();
-            log.info("ManageSieve server stopped", .{});
-        }
-        if (managesieve_thread) |t| t.join();
-    }
-    if (managesieve_server) |*ms| {
-        managesieve_thread = try std.Thread.spawn(.{}, struct {
-            fn run(ms_srv: *managesieve.ManageSieveServer) void {
-                ms_srv.start() catch |err| {
-                    std.log.err("ManageSieve server error: {}", .{err});
-                };
-            }
-        }.run, .{ms});
-        log.info("ManageSieve Server listening on 0.0.0.0:{d}", .{cfg.managesieve_port});
-    }
-
     // Start Webmail HTTP server in a separate thread.
     // Signal stop before joining so the accept loop exits before deinit()
     // closes the listening socket (avoiding concurrent close/accept races).
@@ -911,18 +791,11 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
     log.info("Starting SMTP server...", .{});
     log.info("  IMAP enabled: {}", .{imap_server != null});
     log.info("  CalDAV enabled: {}", .{caldav_server != null});
-    log.info("  ManageSieve enabled: {}", .{managesieve_server != null});
     log.info("  Webmail HTTP enabled: {}", .{webmail_server != null});
     log.info("  Cluster mode: {}", .{enable_cluster});
     log.info("  Multi-tenancy: {}", .{tenant_manager != null});
     log.info("  Metrics: {}", .{smtp_metrics != null});
     log.info("  Alerting: {}", .{alert_manager != null});
-    log.info("  DKIM rotation: {}", .{rotation_scheduler != null});
-    log.info("  Sieve: {}", .{sieve_manager != null});
-    log.info("  DANE: {}", .{dane_validator != null});
-    log.info("  MTA-STS: {}", .{mta_sts_validator != null});
-    log.info("  ACME: {}", .{cert_manager != null});
-    log.info("  TLS-RPT: {}", .{tls_rpt_aggregator != null});
     log.info("  ARC: {}", .{arc_validator != null});
     log.info("  BIMI: {}", .{bimi_validator != null});
 

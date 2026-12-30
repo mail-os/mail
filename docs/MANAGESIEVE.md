@@ -1,5 +1,8 @@
 # ManageSieve - Remote Sieve Script Management
 
+> **Not in effect yet.** Uploaded scripts cannot be saved yet, so the ManageSieve listener is not started. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 **RFC:** 5804
 **Source:** `src/protocol/managesieve.zig`
 

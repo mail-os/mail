@@ -1,5 +1,8 @@
 # TLS Reporting (TLS-RPT)
 
+> **Not in effect yet.** TLS reports are neither collected nor sent. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 SMTP TLS Reporting (RFC 8460) for aggregating and sending reports about TLS connection failures encountered during mail delivery.
 
 ## Purpose

@@ -1,5 +1,8 @@
 # MTA-STS
 
+> **Not in effect yet.** MTA-STS policies are not checked when mail is sent. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 Mail Transfer Agent Strict Transport Security (RFC 8461) for enforcing TLS on inbound SMTP connections via HTTPS-hosted policy files.
 
 ## Purpose

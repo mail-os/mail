@@ -1,5 +1,8 @@
 # DANE / TLSA
 
+> **Not in effect yet.** TLSA records are not checked when mail is sent. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 DNS-Based Authentication of Named Entities (DANE) for SMTP, providing certificate pinning via DNSSEC-secured TLSA DNS records.
 
 ## Purpose

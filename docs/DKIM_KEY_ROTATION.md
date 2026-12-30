@@ -1,5 +1,8 @@
 # DKIM Key Rotation
 
+> **Not in effect yet.** Keys are not rotated automatically. The server logs a warning at startup if it is
+> switched on. This page describes the code that exists and how it is meant to work.
+
 Automated DKIM key rotation scheduler for periodic key management with configurable intervals, overlap periods, and notification callbacks.
 
 ## Purpose
