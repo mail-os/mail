@@ -2003,12 +2003,17 @@ fn collectMail(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, limit: 
 }
 
 fn collectDir(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, dir_path: []const u8, limit: usize, out: *std.ArrayList(MailItem)) !void {
-    const files = fs_compat.listEmlFiles(a, dir_path) catch return;
+    // A folder that cannot be read must not look empty: the phone would drop
+    // its copy of everything in it.
+    const files = fs_compat.listEmlFiles(a, dir_path) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
     if (files.len > limit - out.items.len) return error.SearchLimit;
     for (files) |fname| {
         const base = maildirBaseName(fname);
         const uid = ctx.db.getUidForFile(ctx.username, mailbox, base) catch null orelse
-            ctx.db.assignUid(ctx.username, mailbox, base) catch continue;
+            try ctx.db.assignUid(ctx.username, mailbox, base);
         try out.append(a, .{
             .uid = uid,
             .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, fname }),
@@ -2118,8 +2123,11 @@ fn contentTypeName(value: []const u8) []const u8 {
 const ReadMessage = struct { raw: []const u8, detail: webmail_maildir.MessageDetail, attachments: []const webmail_maildir.AttachmentInfo };
 
 fn readMailItem(a: std.mem.Allocator, it: MailItem) !ReadMessage {
-    if (try fs_compat.getFileSize(it.path) > max_mail_bytes) return error.MessageTooLarge;
-    const raw = try fs_compat.readFileAlloc(a, it.path);
+    // Beyond this, the start of a message is sent rather than nothing at all.
+    const file = try fs_compat.cwd().openFile(it.path, .{});
+    defer file.close();
+    const buffer = try a.alloc(u8, @intCast(@min(try fs_compat.getFileSize(it.path), max_mail_bytes)));
+    const raw = buffer[0..try file.readAll(buffer)];
     const detail = webmail_maildir.parseMessage(a, "", it.uid, std.fs.path.basename(it.path), raw);
     return .{ .raw = raw, .detail = detail, .attachments = detail.attachments };
 }
