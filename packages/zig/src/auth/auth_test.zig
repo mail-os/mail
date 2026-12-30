@@ -11,7 +11,7 @@ test "AuthBackend init" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
-    _ = backend;
+    defer backend.deinit();
 }
 
 test "AuthBackend createUser" {
@@ -21,6 +21,7 @@ test "AuthBackend createUser" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     const user_id = try backend.createUser("testuser", "password123", "test@example.com");
     try testing.expect(user_id > 0);
@@ -40,6 +41,7 @@ test "AuthBackend verifyCredentials success" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user
     _ = try backend.createUser("testuser", "password123", "test@example.com");
@@ -125,6 +127,7 @@ test "AuthBackend verifyCredentials wrong password" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user
     _ = try backend.createUser("testuser", "password123", "test@example.com");
@@ -141,6 +144,7 @@ test "AuthBackend verifyCredentials non-existent user" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Verify non-existent user
     const valid = try backend.verifyCredentials("nonexistent", "password");
@@ -154,6 +158,7 @@ test "AuthBackend verifyCredentials disabled user" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user
     _ = try backend.createUser("testuser", "password123", "test@example.com");
@@ -173,6 +178,7 @@ test "AuthBackend changePassword" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user
     _ = try backend.createUser("testuser", "oldpassword", "test@example.com");
@@ -197,6 +203,7 @@ test "AuthBackend changePassword non-existent user" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Try to change password for non-existent user - should not error
     // (the database UPDATE will just affect 0 rows)
@@ -275,7 +282,7 @@ test "decodeBase64Auth invalid base64" {
     const allocator = testing.allocator;
 
     // Invalid base64 string
-    const invalid_base64 = "!!!invalid!!!";
+    const invalid_base64 = "!!!invalid!!";
 
     const result = auth.decodeBase64Auth(allocator, invalid_base64);
     try testing.expectError(error.InvalidCharacter, result);
@@ -326,6 +333,7 @@ test "AuthBackend multiple users" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create multiple users
     _ = try backend.createUser("user1", "pass1", "user1@example.com");
@@ -350,6 +358,7 @@ test "AuthBackend password hashing produces different hashes" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create two users with same password
     _ = try backend.createUser("user1", "samepassword", "user1@example.com");
@@ -372,6 +381,7 @@ test "AuthBackend empty username" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user with empty username should work (database will handle it)
     _ = try backend.createUser("", "password", "test@example.com");
@@ -387,9 +397,10 @@ test "AuthBackend long password" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user with very long password
-    const long_password = @as([1000]u8, @splat('a'));
+    const long_password: []const u8 = &@as([1000]u8, @splat('a'));
     _ = try backend.createUser("testuser", long_password, "test@example.com");
 
     // Verify long password works
@@ -407,6 +418,7 @@ test "AuthBackend unicode in username" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user with unicode username
     _ = try backend.createUser("user_名前", "password", "test@example.com");
@@ -422,6 +434,7 @@ test "AuthBackend unicode in password" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user with unicode password
     _ = try backend.createUser("testuser", "パスワード", "test@example.com");
@@ -440,6 +453,7 @@ test "AuthBackend case-sensitive usernames" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user with specific case
     _ = try backend.createUser("TestUser", "password", "test@example.com");
@@ -459,6 +473,7 @@ test "AuthBackend case-sensitive passwords" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user with specific case password
     _ = try backend.createUser("testuser", "PassWord", "test@example.com");
@@ -498,6 +513,7 @@ test "AuthBackend re-enable user after disable" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create user
     _ = try backend.createUser("testuser", "password", "test@example.com");
@@ -521,6 +537,7 @@ test "AuthBackend createUser duplicate username" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create first user
     _ = try backend.createUser("testuser", "pass1", "test1@example.com");
@@ -537,6 +554,7 @@ test "AuthBackend createUser duplicate email" {
     defer db.deinit();
 
     var backend = auth.AuthBackend.init(allocator, &db);
+    defer backend.deinit();
 
     // Create first user
     _ = try backend.createUser("user1", "pass1", "same@example.com");

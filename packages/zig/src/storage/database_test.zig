@@ -125,8 +125,9 @@ test "Database deleteUser non-existent" {
     var db = try database.Database.init(allocator, ":memory:");
     defer db.deinit();
 
-    // Try to delete non-existent user - should not error
-    try db.deleteUser("nonexistent");
+    // A mistyped name must not look like a finished deletion.
+    try testing.expectError(error.UserNotFound, db.deleteUser("nonexistent"));
+    try testing.expectError(error.UserNotFound, db.setUserEnabled("nonexistent", false));
 }
 
 test "Database setUserEnabled" {
@@ -250,7 +251,7 @@ test "Database prepare and bind text" {
     defer stmt.finalize();
 
     // Bind text value
-    try stmt.bind(1, "hello world");
+    try stmt.bind(1, @as([]const u8, "hello world"));
 
     // Execute
     try testing.expect(!try stmt.step());
@@ -426,7 +427,7 @@ test "Database updateUserPassword updates timestamp" {
     user1.deinit(allocator);
 
     // Wait a moment
-    std.time.sleep(1 * std.time.ns_per_ms);
+    time_compat.sleep(1 * std.time.ns_per_ms);
 
     // Update password
     try db.updateUserPassword("timeuser", "hash2");
@@ -453,7 +454,7 @@ test "Database setUserEnabled updates timestamp" {
     user1.deinit(allocator);
 
     // Wait a moment
-    std.time.sleep(1 * std.time.ns_per_ms);
+    time_compat.sleep(1 * std.time.ns_per_ms);
 
     // Update enabled status
     try db.setUserEnabled("timeuser", false);
@@ -592,8 +593,8 @@ test "Database long strings" {
     defer db.deinit();
 
     // Create long strings
-    const long_username = @as([255]u8, @splat('a'));
-    const long_email = @as([240]u8, @splat('b')) ++ "@example.com";
+    const long_username: []const u8 = &@as([255]u8, @splat('a'));
+    const long_email: []const u8 = &(@as([240]u8, @splat('b')) ++ "@example.com".*);
 
     _ = try db.createUser(long_username, "hash", long_email);
 
