@@ -4,7 +4,14 @@ const io_compat = @import("../core/io_compat.zig");
 
 const password_input = @import("password_input.zig");
 
-const USER_CLI_PATH = "/opt/mail/mail";
+/// Runs the installed binary against the running server's database. In
+/// `/opt/mail`, `mail` is normally the mailbox directory, not the program.
+const local_command =
+    "cd /opt/mail || exit 1; " ++
+    "database=$(sed -n 's/^SMTP_DB_PATH=//p' /etc/mail/mail.env 2>/dev/null | tail -n 1 | tr -d '\"'); " ++
+    "if [ -n \"$database\" ]; then export SMTP_DB_PATH=\"$database\"; fi; " ++
+    "if [ -f ./mail-server ] && [ -x ./mail-server ]; then binary=./mail-server; else binary=./mail; fi; " ++
+    "exec \"$binary\"";
 
 // ============================================================================
 // Helpers
@@ -167,7 +174,7 @@ fn buildRemoteParams(allocator: std.mem.Allocator, args: []const []const u8) ![]
     var cmd: std.ArrayList(u8) = .empty;
     defer cmd.deinit(allocator);
 
-    try appendShellSingleQuoted(allocator, &cmd, USER_CLI_PATH);
+    try cmd.appendSlice(allocator, local_command);
     for (args) |arg| {
         try cmd.append(allocator, ' ');
         try appendShellSingleQuoted(allocator, &cmd, arg);
@@ -200,7 +207,7 @@ fn deleteAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user delete <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
 
     const instance_id = try getInstanceId(ctx, allocator);
@@ -218,6 +225,7 @@ fn deleteAction(ctx: *cli.BaseCommand.ParseContext) !void {
         std.debug.print("Failed to delete user:\n", .{});
         if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
         if (result.stdout.len > 0) writeStdout(result.stdout);
+        return error.RemoteCommandFailed;
     }
 }
 
@@ -225,7 +233,7 @@ fn disableAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user disable <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
 
     const instance_id = try getInstanceId(ctx, allocator);
@@ -243,6 +251,7 @@ fn disableAction(ctx: *cli.BaseCommand.ParseContext) !void {
         std.debug.print("Failed to disable user:\n", .{});
         if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
         if (result.stdout.len > 0) writeStdout(result.stdout);
+        return error.RemoteCommandFailed;
     }
 }
 
@@ -250,7 +259,7 @@ fn enableAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user enable <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
 
     const instance_id = try getInstanceId(ctx, allocator);
@@ -268,6 +277,7 @@ fn enableAction(ctx: *cli.BaseCommand.ParseContext) !void {
         std.debug.print("Failed to enable user:\n", .{});
         if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
         if (result.stdout.len > 0) writeStdout(result.stdout);
+        return error.RemoteCommandFailed;
     }
 }
 
@@ -275,7 +285,7 @@ fn infoAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
     const username = ctx.getArgument(0) orelse {
         std.debug.print("Error: username is required\nUsage: mail user info <username>\n", .{});
-        return;
+        return error.MissingArgument;
     };
 
     const instance_id = try getInstanceId(ctx, allocator);
@@ -292,6 +302,7 @@ fn infoAction(ctx: *cli.BaseCommand.ParseContext) !void {
         std.debug.print("Failed to get user info:\n", .{});
         if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
         if (result.stdout.len > 0) writeStdout(result.stdout);
+        return error.RemoteCommandFailed;
     }
 }
 
@@ -520,7 +531,19 @@ test "buildRemoteParams shell-quotes and JSON-encodes untrusted arguments" {
     const cmds = parsed.value.object.get("commands").?.array.items;
     try testing.expectEqual(@as(usize, 1), cmds.len);
     try testing.expectEqualStrings(
-        "'/opt/mail/mail' 'user:local' 'create' 'alice@example.com' 'p'\\''a;s\"$(id)'",
+        local_command ++ " 'user:local' 'create' 'alice@example.com' 'p'\\''a;s\"$(id)'",
         cmds[0].string,
     );
+}
+
+test "remote account commands run the installed program on its own database" {
+    const a = std.testing.allocator;
+    const params = try buildRemoteParams(a, &.{ "user:local", "disable", "o'connor" });
+    defer a.free(params);
+    const parsed = try std.json.parseFromSlice(struct { commands: []const []const u8 }, a, params, .{});
+    defer parsed.deinit();
+    const command = parsed.value.commands[0];
+    try std.testing.expect(std.mem.indexOf(u8, command, "binary=./mail-server") != null);
+    try std.testing.expect(std.mem.indexOf(u8, command, "SMTP_DB_PATH") != null);
+    try std.testing.expect(std.mem.endsWith(u8, command, "exec \"$binary\" 'user:local' 'disable' 'o'\\''connor'"));
 }
