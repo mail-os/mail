@@ -777,6 +777,11 @@ pub const DataDecoder = struct {
 /// (RFC 5321 6.3 asks for at least 100 to be allowed).
 const max_received_headers = 100;
 
+/// Unknown local recipients one unauthenticated connection may name before
+/// each refusal is delayed, and before the connection is closed.
+const slow_after_unknown_recipients = 10;
+const max_unknown_recipients = 20;
+
 /// Why this server refuses a message for its header block alone, or null.
 /// Checked before anything reads the author or files a copy.
 fn malformedHeaders(message: []const u8) ?[]const u8 {
@@ -1219,6 +1224,9 @@ pub const Session = struct {
     // Per-command rate limiting
     command_count: u32,
     command_window_start: i64,
+    /// Local recipients this connection named that do not exist.
+    unknown_recipients: u32 = 0,
+    unknown_recipient_delay_ms: u64 = 1000,
     // Memoized DNSBL verdict for this connection's remote IP (null = not yet
     // checked). Avoids re-querying blocklists for the early RCPT reject and the
     // later DATA-time spam score within the same session.
@@ -1452,7 +1460,10 @@ pub const Session = struct {
             .HELO => try self.handleHelo(writer, line),
             .EHLO => try self.handleEhlo(writer, line),
             .MAIL => try self.handleMail(writer, line),
-            .RCPT => try self.handleRcpt(writer, line),
+            .RCPT => {
+                try self.handleRcpt(writer, line);
+                return self.unknown_recipients >= max_unknown_recipients;
+            },
             .DATA => try self.handleData(writer),
             .BDAT => {
                 if (try self.handleBDAT(writer, line)) return true;
@@ -1475,6 +1486,19 @@ pub const Session = struct {
         }
 
         return false;
+    }
+
+    /// Trying one name after another is how addresses are harvested. Someone
+    /// who mistyped a few never notices the limits; a client working through
+    /// a list is slowed down and then cut off.
+    fn refuseUnknownRecipient(self: *Session, writer: anytype) !void {
+        if (!self.authenticated) self.unknown_recipients += 1;
+        if (self.unknown_recipients >= max_unknown_recipients) {
+            self.logger.logSecurityEvent(self.remote_addr, "Disconnected after too many unknown recipients");
+            return self.sendResponse(writer, 421, "4.7.0 Too many unknown recipients, closing connection", null);
+        }
+        if (self.unknown_recipients > slow_after_unknown_recipients) time_compat.sleepMs(self.unknown_recipient_delay_ms);
+        return self.sendResponse(writer, 550, "5.1.1 Recipient address rejected: user unknown", null);
     }
 
     fn clientPasswordActive(self: *Session) bool {
@@ -1821,8 +1845,7 @@ pub const Session = struct {
                     } else {
                         const safe_addr = sanitizeForLog(addr);
                         self.logger.info("Rejected unknown recipient {s} from {s}", .{ sanitizedSlice(&safe_addr, addr.len), self.remote_addr });
-                        try self.sendResponse(writer, 550, "5.1.1 Recipient address rejected: user unknown", null);
-                        return;
+                        return self.refuseUnknownRecipient(writer);
                     }
                 }
             }
@@ -3492,4 +3515,44 @@ test "security: legacy sender names cannot claim an isolated mailbox" {
     h.session.authenticated_username = try a.dupe(u8, "info");
     try std.testing.expect(try h.session.maySendAs("info@test.local"));
     try std.testing.expect(!try h.session.maySendAs("info@tenant.local"));
+}
+
+test "SMTP session: forwarded senders with a slash or colon are accepted" {
+    const a = std.testing.allocator;
+    const h = try SmtpTestHarness.create(a, 4096);
+    defer h.destroy();
+    const replies = try h.converse("EHLO client.example\r\nMAIL FROM:<bounce/a:b=user@forwarder.example>\r\nRCPT TO:<../escape@" ++
+        SmtpTestHarness.domain ++ ">\r\nQUIT\r\n");
+    defer a.free(replies);
+    // Only an address that would name a directory here is held to path rules.
+    try std.testing.expect(std.mem.indexOf(u8, replies, "Invalid sender address") == null);
+    try std.testing.expect(std.mem.indexOf(u8, replies, "501 Invalid recipient address") != null);
+    // Not advertised, because addresses outside ASCII are not supported.
+    try std.testing.expect(std.mem.indexOf(u8, replies, "SMTPUTF8") == null);
+}
+
+test "security: a client guessing recipients is disconnected" {
+    const a = std.testing.allocator;
+    const h = try SmtpTestHarness.create(a, 4096);
+    defer h.destroy();
+    var db = try database.Database.init(a, ":memory:");
+    defer db.deinit();
+    _ = try db.createUser(SmtpTestHarness.user, "unused", SmtpTestHarness.user ++ "@" ++ SmtpTestHarness.domain);
+    var backend = auth.AuthBackend.init(a, &db);
+    defer backend.deinit();
+    h.session.auth_backend = &backend;
+    h.session.unknown_recipient_delay_ms = 0;
+
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(a);
+    try script.appendSlice(a, "EHLO client.example\r\nMAIL FROM:<sender@example.org>\r\n");
+    for (0..max_unknown_recipients + 5) |n| {
+        const line = try std.fmt.allocPrint(a, "RCPT TO:<guess{d}@" ++ SmtpTestHarness.domain ++ ">\r\n", .{n});
+        defer a.free(line);
+        try script.appendSlice(a, line);
+    }
+    const replies = try h.converse(script.items);
+    defer a.free(replies);
+    try std.testing.expectEqual(@as(usize, max_unknown_recipients - 1), std.mem.count(u8, replies, "550 5.1.1 "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, replies, "421 4.7.0 "));
 }
