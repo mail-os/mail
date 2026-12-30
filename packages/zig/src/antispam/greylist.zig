@@ -22,6 +22,7 @@ pub const Greylist = struct {
     retry_window: i64 = 14400, // 4 hours - window for retries
     auto_whitelist_after: i64 = 36 * 86400, // 36 days - permanent whitelist
     max_entries: usize = 100_000,
+    next_cleanup: i64 = 0,
 
     const GreylistEntry = struct {
         first_seen: i64,
@@ -87,6 +88,7 @@ pub const Greylist = struct {
                 \\SELECT triplet_key, first_seen, last_seen, allowed, retry_count
                 \\FROM greylist
                 \\WHERE last_seen > ?1
+                \\ORDER BY allowed DESC, last_seen DESC
             ;
 
             var stmt = try db.prepare(query);
@@ -136,14 +138,15 @@ pub const Greylist = struct {
     }
 
     /// Delete old entries from database
-    fn cleanupDB(self: *Greylist, cutoff_time: i64) !void {
+    fn cleanupDB(self: *Greylist, cutoff_time: i64, unproven_cutoff: i64) !void {
         if (self.db) |db| {
-            const sql = "DELETE FROM greylist WHERE last_seen < ?1";
+            const sql = "DELETE FROM greylist WHERE last_seen < ?1 OR (allowed = 0 AND last_seen < ?2)";
 
             var stmt = try db.prepare(sql);
             defer stmt.finalize();
 
             try stmt.bind(1, cutoff_time);
+            try stmt.bind(2, unproven_cutoff);
             _ = try stmt.step();
         }
     }
@@ -237,6 +240,7 @@ pub const Greylist = struct {
         defer self.allocator.free(key);
 
         const now = time_compat.timestamp();
+        self.cleanupWhenDue(now);
         var allowed_result = false;
         var persist_entry: ?GreylistEntry = null;
 
@@ -372,10 +376,24 @@ pub const Greylist = struct {
         return null;
     }
 
+    /// Forget expired senders once an hour. Anyone can add an entry by naming
+    /// a new sender address, so nothing else keeps the table small.
+    fn cleanupWhenDue(self: *Greylist, now: i64) void {
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (now < self.next_cleanup) return;
+            self.next_cleanup = now + 3600;
+        }
+        self.cleanup() catch |err| std.log.warn("greylist cleanup failed: {}", .{err});
+    }
+
     /// Clean up old entries to prevent memory growth
     pub fn cleanup(self: *Greylist) !void {
         const now = time_compat.timestamp();
         const cutoff = now - self.auto_whitelist_after - self.retry_window;
+        // A sender that never came back in time starts over anyway.
+        const unproven_cutoff = now - self.retry_window;
 
         {
             self.mutex.lock();
@@ -387,7 +405,7 @@ pub const Greylist = struct {
             // Find entries to remove
             var it = self.entries.iterator();
             while (it.next()) |kv| {
-                if (kv.value_ptr.last_seen < cutoff) {
+                if (kv.value_ptr.last_seen < cutoff or (!kv.value_ptr.allowed and kv.value_ptr.last_seen < unproven_cutoff)) {
                     try to_remove.append(self.allocator, kv.key_ptr.*);
                 }
             }
@@ -401,7 +419,7 @@ pub const Greylist = struct {
         }
 
         // Cleanup database outside the mutex
-        try self.cleanupDB(cutoff);
+        try self.cleanupDB(cutoff, unproven_cutoff);
     }
 
     /// Get statistics about the greylist
@@ -450,6 +468,29 @@ test "greylisting basic flow" {
 
     // Simulate time passage (we can't actually wait, so this tests the logic)
     // In production, the server would retry after the delay
+}
+
+test "senders that never came back are forgotten, proven ones are kept" {
+    const t = std.testing;
+    var db = try database.Database.init(t.allocator, ":memory:");
+    defer db.deinit();
+    var list = try Greylist.initWithDB(t.allocator, &db);
+    defer list.deinit();
+    try t.expect(!try list.checkTriplet("192.0.2.1", "once@spam.test", "me@test.local"));
+    try list.markAllowed("192.0.2.1", "friend@good.test", "me@test.local");
+    const day_ago = time_compat.timestamp() - 86400;
+    var it = list.entries.valueIterator();
+    while (it.next()) |entry| entry.last_seen = day_ago;
+    const age = try db.prepare("UPDATE greylist SET last_seen=?1");
+    defer age.finalize();
+    try age.bind(1, day_ago);
+    _ = try age.step();
+    list.next_cleanup = 0;
+    list.cleanupWhenDue(time_compat.timestamp());
+    try t.expectEqual(@as(usize, 1), list.entries.count());
+    var restarted = try Greylist.initWithDB(t.allocator, &db);
+    defer restarted.deinit();
+    try t.expectEqual(@as(usize, 1), restarted.entries.count());
 }
 
 test "greylisting keys by subnet so provider retries from sibling IPs share a triplet" {
