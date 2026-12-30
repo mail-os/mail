@@ -62,7 +62,8 @@ function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean,
       const local = /^cid:/i.test(raw) ? inline.get(cid(raw) || '') : raw
       const safeSource = local && local.length <= maxImageLength && dataImage.test(local)
         ? local
-        : loadRemote ? remote?.href : null
+        // The page only loads images over HTTPS, and most hosts offer both.
+        : loadRemote ? remote?.href.replace(/^http:/, 'https:') : null
       const alt = source.getAttribute('alt') || ''
       if (safeSource) {
         const image = inert.createElement('img')

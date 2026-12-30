@@ -28,6 +28,7 @@
 //! Phase 9 decision in WEBMAIL.md.
 
 const std = @import("std");
+const html_text = @import("../antispam/html_text.zig");
 const clamav = @import("../antispam/clamav.zig");
 const connection_limit = @import("../core/connection_limit.zig");
 const socket = @import("../core/socket_compat.zig");
@@ -3082,7 +3083,8 @@ fn stageSharedReply(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a: st
         }
     };
     try w.print("\n\nOn {s}, {s} wrote:\n", .{ msg.date, msg.from });
-    var lines = std.mem.splitScalar(u8, msg.text_body, '\n');
+    const quoted = if (std.mem.trim(u8, msg.text_body, " \t\r\n").len > 0) msg.text_body else try quotableHtml(a, msg.html_body);
+    var lines = std.mem.splitScalar(u8, quoted, '\n');
     while (lines.next()) |line| {
         if (line.len + text.items.len > 64 * 1024) break;
         try w.print("> {s}\n", .{line});
@@ -3099,6 +3101,27 @@ fn stageSharedReply(server: *WebmailHttpServer, conn: *webmail_tls.Stream, a: st
         .sharedReply = context,
     }) catch |err| return sharedInboxError(conn, a, err);
     return sendJson(conn, a, 200, try service_mod.json(a, ack), null);
+}
+
+/// The readable text of HTML-only mail, cut at a character when very long.
+fn quotableHtml(a: std.mem.Allocator, html: []const u8) ![]const u8 {
+    const text = html_text.extract(html, try a.alloc(u8, html.len));
+    var end = @min(text.len, 32 * 1024);
+    while (end > 0 and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+    return text[0..end];
+}
+
+test "a quoted HTML message is readable and never ends inside a character" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("Hello Ada & all", try quotableHtml(a, "<p>Hello <b>Ada</b> &amp; all</p>"));
+    const long = try a.alloc(u8, 60_001);
+    for (long[1..], 0..) |*byte, i| byte.* = "\u{20ac}"[i % 3];
+    long[0] = 'x';
+    const cut = try quotableHtml(a, long);
+    try std.testing.expect(cut.len > 32 * 1024 - 3 and cut.len <= 32 * 1024);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
 }
 
 fn writeSharedMessage(w: anytype, a: std.mem.Allocator, msg: maildir.MessageDetail, state: shared_inbox.Workflow, targets: []const shared_inbox.Target, downloads: bool, reply: ?shared_inbox.ReplyStatus, allowed: bool) !void {
