@@ -816,7 +816,7 @@ fn contains(value: []const u8, needle: []const u8) bool {
 }
 
 // Reconcile cached headers, text and attachment indexes after the MIME parser changes.
-const index_fingerprint_prefix = "mime-v2:";
+const index_fingerprint_prefix = "mime-v3:";
 
 fn indexFile(a: std.mem.Allocator, db: *database.Database, user: []const u8, folder: []const u8, basename: []const u8, path: []const u8, fingerprint: []const u8, query: []const u8) !?search_index.Document {
     const raw = fs_compat.readFileAlloc(a, path) catch |err| switch (err) {
@@ -1630,8 +1630,8 @@ pub fn deleteMessageLocked(allocator: std.mem.Allocator, db: *database.Database,
 // ── Minimal RFC 5322 / MIME parsing ──────────────────────────────────────────
 //
 // Intentionally small and defensive: enough to populate the inbox and reading
-// pane. Robust MIME (nested multipart, all transfer encodings, charsets) is
-// future work; everything here degrades to empty strings rather than erroring.
+// pane. Bodies and files are read by webmail_mime.zig. Everything here
+// degrades to empty strings rather than erroring.
 
 const HeaderSet = struct {
     from: []const u8 = "",

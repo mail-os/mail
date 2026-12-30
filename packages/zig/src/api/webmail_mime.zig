@@ -3,6 +3,7 @@ const std = @import("std");
 const mime = @import("../message/mime.zig");
 const mime_source = @import("../message/mime_source.zig");
 const calendar = @import("webmail_calendar_invite.zig");
+const charset = @import("../message/charset.zig");
 
 const Allocator = std.mem.Allocator;
 const Part = mime.lib.Part;
@@ -184,8 +185,8 @@ const Collector = struct {
                 try self.addCalendar(method, slot.bytes.items);
         }
         switch (slot.display) {
-            .text => self.output.text = slot.bytes.items,
-            .html => self.output.html = slot.bytes.items,
+            .text => self.output.text = try charset.toUtf8(self.a, slot.bytes.items, e.part.charset),
+            .html => self.output.html = try charset.toUtf8(self.a, slot.bytes.items, e.part.charset orelse charset.htmlCharset(slot.bytes.items)),
             .none => {},
         }
         if (slot.encoded_multipart and slot.bytes.items.len > 0) {
@@ -245,6 +246,19 @@ fn contentId(s: []const u8) []const u8 {
         if (!std.ascii.isPrint(byte) or byte == ' ' or byte == '<' or byte == '>') return "";
     }
     return id;
+}
+
+test "message text is shown in the character set it was written in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw = "Content-Type: multipart/alternative; boundary=b\r\n\r\n" ++
+        "--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9\r\n" ++
+        "--b\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<meta charset=koi8-r><p>\xf0\xd2\xc9\xd7\xc5\xd4</p>\r\n--b--\r\n";
+    for ([_]Mode{ .full, .preview, .metadata }) |mode| {
+        const body = try extract(arena.allocator(), raw, mode);
+        try std.testing.expectEqualStrings("Café", body.text);
+        try std.testing.expectEqualStrings("<meta charset=koi8-r><p>Привет</p>", body.html);
+    }
 }
 
 test "named multipart stays opaque at a closing delimiter without a final newline" {
