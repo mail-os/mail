@@ -604,7 +604,8 @@ test "fromHeaderDomain extracts the From domain" {
     try std.testing.expectEqualStrings("sexual-harassment-at-reveal.com", fromHeaderDomain("From: Reveal <info@sexual-harassment-at-reveal.com>\n").?);
     try std.testing.expect(fromHeaderDomain("To: a@b.com\r\n") == null);
     // RFC 5322 4.5: obsolete syntax allows space before the colon.
-    try std.testing.expectEqualStrings("b.com", fromHeaderDomain("From : a@b.com\r\n").?);
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("b.com", extractFromDomain("From : a@b.com\r\n", &buf).?);
 }
 
 test "security: a forged verdict cannot hide behind a folded Authentication-Results" {
