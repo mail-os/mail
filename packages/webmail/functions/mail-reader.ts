@@ -8,7 +8,8 @@ const styles = [
   'line-height', 'margin', 'margin-bottom', 'margin-top', 'max-width', 'padding', 'padding-bottom',
   'padding-top', 'text-align', 'text-decoration', 'vertical-align', 'white-space', 'width',
 ]
-const block = new Set('br caption dd div dt figcaption h1 h2 h3 h4 h5 h6 hr li p td th tr'.split(' '))
+const block = new Set('blockquote caption dd div dl dt figcaption h1 h2 h3 h4 h5 h6 hr li ol p pre table tr ul br'.split(' '))
+const paragraph = new Set('blockquote dl h1 h2 h3 h4 h5 h6 ol p pre table ul'.split(' '))
 const dataImage = /^data:image\/(?:avif|gif|jpeg|png|webp);base64,[\da-z+/]+={0,2}$/i
 const maxImageLength = 4 * 1024 * 1024
 
@@ -24,21 +25,26 @@ function cid(value: string): string | null {
   catch { return null }
 }
 
-function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean, preview: boolean) {
+function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean, textLimit = 0) {
+  const preview = textLimit > 0
   // Parse in an inert template and construct a fresh fragment. No input
   // elements or attributes are mounted in the top-level document.
   const input = document.createElement('template')
   const output = document.createElement('template')
   const inert = output.content.ownerDocument
-  input.innerHTML = html.slice(0, preview ? 32_768 : 4 * 1024 * 1024)
+  input.innerHTML = html.slice(0, textLimit || 4 * 1024 * 1024)
   const inline = new Map(images.map(image => [image.id, image.source]))
   let remoteImages = 0
   let budget = 40_000
 
-  function visit(source: Node, destination: Node, depth: number): void {
+  function breakLine(destination: Node, always = false): void {
+    if (always || !destination.lastChild?.textContent?.endsWith('\n')) destination.appendChild(inert.createTextNode('\n'))
+  }
+  function visit(source: Node, destination: Node, depth: number, verbatim = false): void {
     if (--budget < 0 || depth > 64) return
     if (source.nodeType === 3) {
-      destination.appendChild(inert.createTextNode(source.textContent || ''))
+      const text = source.textContent || ''
+      destination.appendChild(inert.createTextNode(preview && !verbatim ? text.replace(/\s+/g, ' ') : text))
       return
     }
     if (!(source instanceof Element) || source.namespaceURI !== 'http://www.w3.org/1999/xhtml') return
@@ -76,7 +82,10 @@ function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean,
     }
 
     const element = !preview && elements.has(tag) ? inert.createElement(tag) : null
+    if (preview && tag !== 'br' && block.has(tag)) breakLine(destination)
     if (element) {
+      const fill = source.getAttribute('bgcolor')?.trim() || ''
+      if (/^(?:#[\da-f]{3}(?:[\da-f]{3})?|[a-z]{3,24})$/i.test(fill)) element.style.setProperty('background-color', fill)
       for (const name of styles) {
         const value = style.getPropertyValue(name)
         const color = /^(?:rgba?|hsla?)\([\d .,/%+-]+\)$/i.test(value)
@@ -111,7 +120,7 @@ function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean,
       }
       destination.appendChild(element)
     }
-    for (const child of source.childNodes) visit(child, element || destination, depth + 1)
+    for (const child of source.childNodes) visit(child, element || destination, depth + 1, verbatim || tag === 'pre')
     if (element && tag === 'a') {
       const warnHost = element.getAttribute('data-phish-warning')
       if (warnHost) {
@@ -122,7 +131,9 @@ function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean,
         element.appendChild(badge)
       }
     }
-    if (preview && block.has(tag)) destination.appendChild(inert.createTextNode(' '))
+    if (preview && (tag === 'td' || tag === 'th')) destination.appendChild(inert.createTextNode(' '))
+    else if (preview && block.has(tag)) breakLine(destination, tag === 'br')
+    if (preview && paragraph.has(tag)) breakLine(destination, true)
   }
 
   for (const child of input.content.childNodes) visit(child, output.content, 0)
@@ -131,7 +142,7 @@ function copyMessage(html: string, images: EmbeddedImage[], loadRemote: boolean,
 
 export function renderMailReader(html: string, images: EmbeddedImage[] = [], loadRemote = false) {
   if (!html) return { source: '', remoteImages: 0 }
-  const { output, remoteImages } = copyMessage(html, images, loadRemote, false)
+  const { output, remoteImages } = copyMessage(html, images, loadRemote)
   const sources = loadRemote ? 'data: https: http:' : 'data:'
   const policy = "default-src 'none'; img-src " + sources + "; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
   const source = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
@@ -144,6 +155,13 @@ export function renderMailReader(html: string, images: EmbeddedImage[] = [], loa
 export function receiptExcerpt(text: string, html: string): string {
   const plain = text.trim()
   if (plain || !html) return plain.slice(0, 320)
-  const { output } = copyMessage(html, [], false, true)
+  const { output } = copyMessage(html, [], false, 32_768)
   return (output.content.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 320)
+}
+
+/** The text to quote in a reply or forward, including from HTML-only mail. */
+export function quotableText(text: string, html: string): string {
+  if (text.trim() || !html) return text
+  const { output } = copyMessage(html, [], false, 1024 * 1024)
+  return (output.content.textContent || '').replace(/[^\S\n]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, 128 * 1024)
 }

@@ -7,7 +7,7 @@ import type { Calendar } from './calendar-types'
 import { invitationRevision, rsvpPending } from './mail-invitations'
 import { attentionViews, deadlineLabel, localDateInput, localDeadline } from './mail-attention'
 import { captureListViewport, isShortcutEvent, messageIdentity, messagePageSize, restoreListViewport, triageShortcuts } from './mail-triage'
-import { receiptExcerpt, renderMailReader } from './mail-reader'
+import { quotableText, receiptExcerpt, renderMailReader } from './mail-reader'
 import { dateBoundary, folderName, fullDate, messageKey, rangeSelection, readableBytes, recipient, recipients, shortDate } from './mail-utils'
 import { useAttachments } from './use-attachments'
 import { useDraftAutosave } from './use-draft-autosave'
@@ -1505,9 +1505,11 @@ export function useWebmail(ports: WebmailPorts) {
   }
   async function compose(mode = 'new'): Promise<void> {
     if (mode === 'new' && hasComposition()) { showComposer(); return }
+    // The reader still shows the previous message while another one opens.
+    if (mode !== 'new' && readingLoading()) return
+    const original = selected()
     try { await settleDraft() }
     catch (cause) { composeError.set(errorMessage(cause)); showComposer(); return }
-    const original = selected()
     await writing.loadWritingLibrary()
     if (destroyed || !user() || authExpired()) return
     if (mode === 'new' && composing()) return
@@ -1522,7 +1524,7 @@ export function useWebmail(ports: WebmailPorts) {
       recipientEditor.restore({ to: targets.map(item => item.raw), cc: mode === 'all' ? cc.map(item => item.raw) : [], bcc: [] }, { to: '', cc: '', bcc: '' })
       subject.set(`${mode === 'forward' ? 'Fwd: ' : /^re:/i.test(original.subject) ? '' : 'Re: '}${original.subject}`)
       title.set(mode === 'forward' ? 'Forward' : mode === 'all' ? 'Reply all' : 'Reply')
-      body.set(`\n\nOn ${original.date}, ${original.from} wrote:\n${(original.text || '').split('\n').map(line => `> ${line}`).join('\n')}`)
+      body.set(`\n\nOn ${original.date}, ${original.from} wrote:\n${quotableText(original.text || '', original.html || '').split('\n').map(line => `> ${line}`).join('\n')}`)
       if (mode !== 'forward') {
         inReplyTo.set(original.message_id)
         references.set(`${original.references || ''} ${original.message_id}`.trim())
@@ -1687,6 +1689,7 @@ export function useWebmail(ports: WebmailPorts) {
       composeError.set('Choose a valid local send time in the next 365 days.')
       return
     }
+    let accepted = false
     sending.set(true)
     try {
       const review = externalSendReview()
@@ -1721,8 +1724,7 @@ export function useWebmail(ports: WebmailPorts) {
       now.set(Date.now() / 1000 + clockOffset)
       notice.set(queued.scheduled ? 'Message scheduled for ' + deadlineLabel(queued.dueAt) + '.' : queued.state === 'pending' && queued.dueAt > queued.serverTime ? `Message queued. Undo Send is available for ${queued.dueAt - queued.serverTime} seconds.` : 'Message queued for delivery.')
       resetComposition()
-      await refreshOutbox(true)
-      await refresh(true)
+      accepted = true
     }
     catch (cause) {
       if (cause instanceof MailApiError && cause.status < 500) lastQueuedPayload = null
@@ -1736,6 +1738,10 @@ export function useWebmail(ports: WebmailPorts) {
       else composeError.set(errorMessage(cause))
     }
     finally { sending.set(false) }
+    // Undo Send is already counting down, so it does not wait for the lists.
+    if (!accepted) return
+    await refreshOutbox(true)
+    await refresh(true)
   }
   function cancelExternalReview(): void {
     reviewedExternalSend.set(null)
@@ -2006,10 +2012,13 @@ export function useWebmail(ports: WebmailPorts) {
     try {
       if (confirmation() === 'purge') await performBulk('purge', confirmationRefs, 'Trash', true)
       else if (confirmation() === 'discard') {
+        // The message may already be queued; discarding it would not stop it.
+        if (sending() || sendUncertain()) throw new Error('Check whether this message was sent before discarding it.')
         draft.cancel()
         if (draft.saving()) await draft.flush()
         if (draft.uid()) {
           const result = await api<BulkResult>('/webmail/api/bulk', { method: 'POST', body: JSON.stringify({ action: 'trash', messages: [{ uid: draft.uid(), folder: 'Drafts' }] }) })
+          if (result.results.some(item => !item.ok)) throw new Error('The draft could not be moved to Trash. Refresh and try again.')
           undoAction.set(result.undoId && result.expiresAt ? { id: result.undoId, expiresAt: result.expiresAt } : null)
           notice.set('Draft moved to Trash.')
         }

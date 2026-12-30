@@ -666,9 +666,9 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
         <div :if="!senderReviewOpen" class="wm-read-toolbar wm-message-toolbar" role="group" aria-label="Message actions" :aria-busy="mutating">
           <div class="wm-tool-group wm-tool-reply" role="group" aria-label="Reply and forward">
             <button :if="selected?.folder === 'Drafts'" class="wm-action" @click="editDraft()" :disabled="mutating"><span class="mail-icon" data-icon="compose" aria-hidden="true"></span>Edit draft</button>
-            <button :if="selected?.folder !== 'Drafts'" class="wm-tool" @click="compose('reply')" :disabled="mutating" aria-label="Reply" title="Reply"><span class="mail-icon" data-icon="reply" aria-hidden="true"></span></button>
-            <button :if="selected?.folder !== 'Drafts'" class="wm-tool" @click="compose('all')" :disabled="mutating" aria-label="Reply all" title="Reply all"><span class="mail-icon" data-icon="reply-all" aria-hidden="true"></span></button>
-            <button :if="selected?.folder !== 'Drafts'" class="wm-tool" @click="compose('forward')" :disabled="mutating" aria-label="Forward" title="Forward"><span class="mail-icon" data-icon="forward" aria-hidden="true"></span></button>
+            <button :if="selected?.folder !== 'Drafts'" class="wm-tool" @click="compose('reply')" :disabled="mutating || readingLoading" aria-label="Reply" title="Reply"><span class="mail-icon" data-icon="reply" aria-hidden="true"></span></button>
+            <button :if="selected?.folder !== 'Drafts'" class="wm-tool" @click="compose('all')" :disabled="mutating || readingLoading" aria-label="Reply all" title="Reply all"><span class="mail-icon" data-icon="reply-all" aria-hidden="true"></span></button>
+            <button :if="selected?.folder !== 'Drafts'" class="wm-tool" @click="compose('forward')" :disabled="mutating || readingLoading" aria-label="Forward" title="Forward"><span class="mail-icon" data-icon="forward" aria-hidden="true"></span></button>
           </div>
           <div class="wm-tool-group wm-tool-organize" role="group" aria-label="Organize message">
             <button :if="selected?.folder !== 'Archive' && selected?.folder !== 'Drafts' && selected?.folder !== 'Trash' && !isJunkFolder(selected?.folder) && !readingBatch" class="wm-tool" @click="selectedAction('move', 'Archive')" :disabled="mutating" aria-label="Archive message" title="Archive message"><span class="mail-icon" data-icon="archive" aria-hidden="true"></span></button>
@@ -1007,7 +1007,7 @@ onUnmounted(() => { mail.destroy(); destroyReminders() })
       </PrimaryButton>
       <button :if="!scheduleOpen" class="wm-action" type="button" @click="chooseSendTime()" :disabled="sending || sendUncertain"><span class="mail-icon" data-icon="clock" aria-hidden="true"></span>Send later</button>
       <button class="wm-action" type="button" @click="saveDraft()" :disabled="sending || savingDraft || attachmentPending || fileLinkUploading"><span class="mail-icon" data-icon="document" aria-hidden="true"></span><span :text="savingDraft ? 'Saving…' : 'Save draft'"></span></button>
-      <button class="wm-action wm-action--danger" type="button" @click="showConfirmation('discard')" :disabled="sending || savingDraft || fileLinkUploading"><span class="mail-icon" data-icon="trash" aria-hidden="true"></span>Discard</button>
+      <button class="wm-action wm-action--danger" type="button" @click="showConfirmation('discard')" :disabled="sending || sendUncertain || savingDraft || fileLinkUploading"><span class="mail-icon" data-icon="trash" aria-hidden="true"></span>Discard</button>
       <label :if="!scheduleOpen" class="wm-send-delay"><span class="mail-icon" data-icon="clock" aria-hidden="true"></span>Undo Send<select aria-label="Undo Send delay" x-model.number="sendDelay" @change="saveSendPreference()" :disabled="sending || sendUncertain"><option :for="value in sendDelayOptions" :value="value" :text="value === 0 ? 'Off' : value + ' seconds'"></option></select></label>
     </footer>
   </form>
