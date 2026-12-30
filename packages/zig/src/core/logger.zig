@@ -42,6 +42,10 @@ pub const Logger = struct {
     use_colors: bool,
     log_file: ?std.Io.File,
     log_file_offset: u64,
+    /// Owned. Set together with `log_file`.
+    log_path: ?[]const u8 = null,
+    /// At this size the file becomes `<path>.1`, replacing the previous one.
+    max_file_size: u64 = 64 * 1024 * 1024,
     mutex: mutex_compat.Mutex,
     format: LogFormat,
     service_name: []const u8,
@@ -70,6 +74,7 @@ pub const Logger = struct {
             .use_colors = true,
             .log_file = log_file,
             .log_file_offset = log_file_offset,
+            .log_path = if (log_file_path) |path| try allocator.dupe(u8, path) else null,
             .mutex = mutex_compat.Mutex{},
             .format = .text, // Default to text format
             .service_name = try allocator.dupe(u8, "mail"),
@@ -88,6 +93,7 @@ pub const Logger = struct {
         if (self.log_file) |file| {
             file.close(io_compat.getIo());
         }
+        if (self.log_path) |path| self.allocator.free(path);
         self.allocator.free(self.service_name);
         self.allocator.free(self.hostname);
     }
@@ -131,10 +137,42 @@ pub const Logger = struct {
         _ = std.c.write(2, stderr_entry.ptr, stderr_entry.len);
 
         // Write to file if configured
-        if (self.log_file) |file| {
-            file.writePositionalAll(io_compat.getIo(), log_entry, self.log_file_offset) catch {};
-            self.log_file_offset += log_entry.len;
-        }
+        self.append(log_entry);
+    }
+
+    /// Runs with the mutex held.
+    fn append(self: *Logger, entry: []const u8) void {
+        const file = self.log_file orelse return;
+        file.writePositionalAll(io_compat.getIo(), entry, self.log_file_offset) catch {};
+        self.log_file_offset += entry.len;
+        if (self.log_file_offset >= self.max_file_size) self.rotate();
+    }
+
+    /// The log shares its disk with the mail, so it must not grow forever.
+    /// Where the file cannot be renamed, it starts over instead.
+    fn rotate(self: *Logger) void {
+        const io = io_compat.getIo();
+        const path = self.log_path orelse return;
+        const cwd = std.Io.Dir.cwd();
+        // A link points at another volume. Renaming it would leave the file
+        // there and put the next one here.
+        const linked = if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |stat| stat.kind == .sym_link else |_| true;
+        if (!linked and self.replaceFile(path)) return;
+        self.log_file.?.setLength(io, 0) catch return;
+        self.log_file_offset = 0;
+    }
+
+    fn replaceFile(self: *Logger, path: []const u8) bool {
+        const io = io_compat.getIo();
+        const cwd = std.Io.Dir.cwd();
+        var previous_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const previous = std.fmt.bufPrint(&previous_buf, "{s}.1", .{path}) catch return false;
+        cwd.rename(path, cwd, previous, io) catch return false;
+        const fresh = cwd.createFile(io, path, .{ .truncate = false }) catch return false;
+        self.log_file.?.close(io);
+        self.log_file = fresh;
+        self.log_file_offset = fresh.length(io) catch 0;
+        return true;
     }
 
     /// Format log entry as JSON
@@ -320,10 +358,7 @@ pub const Logger = struct {
         _ = std.c.write(2, stderr_entry.ptr, stderr_entry.len);
 
         // Write to file
-        if (self.log_file) |file| {
-            file.writePositionalAll(io_compat.getIo(), log_entry, self.log_file_offset) catch {};
-            self.log_file_offset += log_entry.len;
-        }
+        self.append(log_entry);
     }
 };
 
@@ -426,4 +461,29 @@ test "JSON escape special characters" {
 
     // Test logging message with special characters
     logger.info("Message with \"quotes\" and \n newlines \t tabs", .{});
+}
+
+test "a full log file is kept once and then replaced" {
+    const testing = std.testing;
+    const io = testing.io;
+    io_compat.initIo(io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/mail.log", .{root});
+    defer testing.allocator.free(path);
+    var logger = try Logger.init(testing.allocator, .info, path);
+    defer logger.deinit();
+    logger.max_file_size = 80;
+    for (0..9) |index| logger.info("entry number {d} of this test", .{index});
+
+    const current = try tmp.dir.readFileAlloc(io, "mail.log", testing.allocator, .limited(4096));
+    defer testing.allocator.free(current);
+    const previous = try tmp.dir.readFileAlloc(io, "mail.log.1", testing.allocator, .limited(4096));
+    defer testing.allocator.free(previous);
+    try testing.expect(previous.len >= 80 and previous.len < 160);
+    try testing.expect(std.mem.indexOf(u8, previous, "entry number 7") != null);
+    try testing.expect(std.mem.indexOf(u8, current, "entry number 8") != null);
+    try testing.expect(std.mem.indexOf(u8, current, "entry number 7") == null);
 }

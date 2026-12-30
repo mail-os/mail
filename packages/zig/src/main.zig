@@ -167,7 +167,8 @@ pub fn run(allocator: std.mem.Allocator, cli_args: args_parser.Args) !void {
 
     // Initialize logger with configuration settings
     const log_level = cli_args.log_level orelse .info;
-    const log_file = cli_args.log_file orelse "mail.log";
+    // systemd already keeps what goes to standard error, with its own limits.
+    const log_file: ?[]const u8 = cli_args.log_file orelse if (env.get("JOURNAL_STREAM") != null) null else "mail.log";
     const log_format: logger.LogFormat = if (cfg.enable_json_logging) .json else .text;
     var log = try logger.Logger.initWithFormat(allocator, log_level, log_file, log_format);
     defer log.deinit();

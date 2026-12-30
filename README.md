@@ -121,7 +121,7 @@ Options:
       --host <HOST>           Host to bind to (default: 0.0.0.0)
   -p, --port <PORT>           Port to listen on (default: 2525)
       --log-level <LEVEL>     Log level: debug|info|warn|error|critical
-      --log-file <FILE>       Path to log file (default: mail.log)
+      --log-file <FILE>       Path to log file (default: mail.log; none under systemd)
       --max-connections <N>   Maximum concurrent connections
       --validate-only         Validate configuration and exit
       --enable-tls            Enable TLS/STARTTLS support
