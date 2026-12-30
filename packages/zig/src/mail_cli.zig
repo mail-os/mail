@@ -6,7 +6,6 @@ const io_compat = @import("core/io_compat.zig");
 const serve = @import("cli/serve.zig");
 const user_remote = @import("cli/user_remote.zig");
 const user_local = @import("cli/user_local.zig");
-const migrate_mod = @import("cli/migrate.zig");
 const domain_mod = @import("cli/domain.zig");
 const team_mod = @import("cli/team.zig");
 const gdpr_mod = @import("cli/gdpr.zig");
@@ -62,7 +61,6 @@ pub fn main(init: std.process.Init) !void {
     _ = try root_cmd.addCommand(try serve.setup(allocator));
     _ = try root_cmd.addCommand(try user_remote.setup(allocator));
     _ = try root_cmd.addCommand(try user_local.setup(allocator));
-    _ = try root_cmd.addCommand(try migrate_mod.setup(allocator));
     _ = try root_cmd.addCommand(try domain_mod.setup(allocator));
     _ = try root_cmd.addCommand(try team_mod.setup(allocator));
     _ = try root_cmd.addCommand(try gdpr_mod.setup(allocator));

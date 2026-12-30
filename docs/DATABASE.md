@@ -154,45 +154,13 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 ## Database Migrations
 
-### Migration Framework
+The server owns its schema. Every start of the server or a command that opens
+the database creates missing tables and adds missing columns
+(`initSchema` in `src/storage/database.zig`). There is no separate migration
+command, and no automatic way back: take a backup before you upgrade.
 
-The server uses a custom migration framework (`src/storage/migrations.zig`) that supports:
-- Forward migrations (applying changes)
-- Rollback migrations (reverting changes)
-- Version tracking
-- Atomic transactions
-
-### Running Migrations
-
-Migrations run automatically on server startup. To run manually:
-
-```bash
-./zig-out/bin/migrate-cli up    # Apply pending migrations
-./zig-out/bin/migrate-cli down  # Rollback last migration
-./zig-out/bin/migrate-cli list  # List migration status
-```
-
-### Creating New Migrations
-
-1. Add migration to `src/storage/migrations.zig`:
-
-```zig
-pub const migrations = [_]Migration{
-    .{
-        .version = 4,
-        .name = "add_user_quota",
-        .up =
-            \\ALTER TABLE users ADD COLUMN quota_mb INTEGER DEFAULT 1024;
-        ,
-        .down =
-            \\ALTER TABLE users DROP COLUMN quota_mb;
-        ,
-    },
-};
-```
-
-2. Migrations must include both `up` (apply) and `down` (rollback) SQL
-3. Version numbers must be sequential and unique
+To change the schema, extend `initSchema` so that it works both on an empty
+database and on one from the previous release.
 
 ## Maintenance Procedures
 
@@ -455,4 +423,3 @@ For multi-tenant deployments, see `docs/MULTI_TENANCY.md`:
 - SQLite Documentation: https://www.sqlite.org/docs.html
 - WAL Mode: https://www.sqlite.org/wal.html
 - SQLite Best Practices: https://www.sqlite.org/bestpractice.html
-- Migration Framework: `src/storage/migrations.zig`

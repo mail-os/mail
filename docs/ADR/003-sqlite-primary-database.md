@@ -55,7 +55,7 @@ PostgreSQL is supported as an optional backend for high-availability deployments
 
 - Embedded library (linked into binary)
 - File locking for concurrent process access
-- Migration framework required (implemented in `src/storage/migrations.zig`)
+- Schema upgrades run when the database opens (`initSchema` in `src/storage/database.zig`)
 
 ## Performance Characteristics
 

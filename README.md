@@ -201,19 +201,6 @@ Pass `--force` to rotate an existing mailbox password. The rotation revokes
 browser sessions and pending reset links for that mailbox. The remote
 `mail user change-password` command passes `--force` on the selected host.
 
-### `mail migrate`
-
-Database migration management.
-
-```bash
-mail migrate up          # Apply all pending migrations
-mail migrate down        # Rollback the last migration
-mail migrate status      # Show current migration status
-mail migrate history     # Show migration history
-mail migrate validate    # Validate migration order
-mail migrate to <ver>    # Migrate to a specific version
-```
-
 ### `mail search`
 
 Search email messages.
