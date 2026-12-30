@@ -690,7 +690,7 @@ const AppendArgs = struct {
 /// `mailbox [(\Flag ...)] ["date-time"]`.
 fn parseAppendArgs(args_raw: []const u8) !AppendArgs {
     const args = std.mem.trim(u8, args_raw, " \t");
-    const mailbox = parseImapArg(args) orelse return .{ .mailbox = "INBOX" };
+    const mailbox = parseImapArg(args) orelse return error.InvalidAppendArgs;
     if (args[0] == '"' and mailbox.value.len + 1 >= args.len) return error.InvalidAppendArgs;
     var result: AppendArgs = .{ .mailbox = mailbox.value };
     var tail = mailbox.rest;
@@ -705,6 +705,34 @@ fn parseAppendArgs(args_raw: []const u8) !AppendArgs {
         result.internal_date = try parseAppendDate(tail[1 .. tail.len - 1]);
     }
     return result;
+}
+
+const LiteralArgument = struct {
+    /// Where the `{size}` marker starts in the line.
+    start: usize,
+    size: usize,
+    /// `{size+}`: the client sends the bytes without waiting for a reply.
+    waits: bool,
+};
+
+/// The literal announced at the end of a command line, unless it is the
+/// message that an APPEND carries: that one is stored, not parsed.
+fn trailingLiteral(line: []const u8) ?LiteralArgument {
+    if (line.len < 4 or line[line.len - 1] != '}') return null;
+    const start = std.mem.lastIndexOfScalar(u8, line, '{') orelse return null;
+    if (start == 0 or (line[start - 1] != ' ' and line[start - 1] != '(')) return null;
+    var digits = line[start + 1 .. line.len - 1];
+    const waits = !std.mem.endsWith(u8, digits, "+");
+    if (!waits) digits = digits[0 .. digits.len - 1];
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    const size = std.fmt.parseInt(usize, digits, 10) catch return null;
+
+    var words = std.mem.tokenizeScalar(u8, line[0..start], ' ');
+    _ = words.next();
+    if (words.next()) |command| {
+        if (std.ascii.eqlIgnoreCase(command, "APPEND") and words.next() != null) return null;
+    }
+    return .{ .start = start, .size = size, .waits = waits };
 }
 
 const imap_months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
@@ -1282,6 +1310,8 @@ pub const ImapSession = struct {
     username: ?[]const u8 = null,
     selected_mailbox: ?*Mailbox = null,
     tag: ?[]const u8 = null,
+    /// A command that is still arriving because an argument is a literal. The
+    /// literal is kept as a quoted string, which is what the parsers expect.
     command_buffer: std.ArrayList(u8),
     command_literal_left: ?usize = null,
     connected_at: i64,
@@ -4432,6 +4462,80 @@ pub const ImapSession = struct {
     }
 
     /// Process a single command
+    /// Room for a command and its literals. An APPEND message is not counted.
+    const max_command_size = 16 * 1024;
+
+    /// Handle a line of a command. One that ends in a literal is kept until
+    /// the literal and the rest of the command have arrived.
+    fn takeLine(self: *ImapSession, line: []const u8) void {
+        var whole = line;
+        if (self.command_buffer.items.len > 0) {
+            if (self.command_buffer.items.len + line.len > max_command_size) return self.refuseLiteral();
+            self.command_buffer.appendSlice(self.allocator, line) catch return self.refuseLiteral();
+            whole = self.command_buffer.items;
+        }
+        if (!self.idle_mode) {
+            if (trailingLiteral(whole)) |literal| return self.beginLiteral(whole, literal);
+        }
+
+        const tag = whole[0 .. std.mem.indexOfScalar(u8, whole, ' ') orelse whole.len];
+        self.replied = false;
+        self.processCommand(whole) catch |err| {
+            logger.err("IMAP command processing error: {}", .{err});
+            self.replyFailed(if (tag.len > 128) "*" else tag);
+        };
+        // It may have held a password.
+        std.crypto.secureZero(u8, self.command_buffer.items);
+        self.command_buffer.clearRetainingCapacity();
+    }
+
+    fn beginLiteral(self: *ImapSession, line: []const u8, literal: LiteralArgument) void {
+        // Every byte may need a backslash in front of it.
+        if (literal.size > max_command_size or literal.start + literal.size * 2 + 2 > max_command_size) return self.refuseLiteral();
+        self.command_buffer.ensureTotalCapacity(self.allocator, max_command_size) catch return self.refuseLiteral();
+        if (self.command_buffer.items.len == 0) self.command_buffer.appendSliceAssumeCapacity(line);
+        self.command_buffer.shrinkRetainingCapacity(literal.start);
+        self.command_buffer.appendAssumeCapacity('"');
+        self.command_literal_left = literal.size;
+        if (literal.waits) self.writeData("+ Ready for literal data\r\n") catch {};
+        if (literal.size == 0) _ = self.takeLiteral("");
+    }
+
+    /// Consume the bytes of `input` that belong to the literal.
+    fn takeLiteral(self: *ImapSession, input: []const u8) usize {
+        const left = self.command_literal_left orelse return 0;
+        const count = @min(left, input.len);
+        for (input[0..count]) |byte| {
+            // A quoted string cannot hold these, and no argument needs them.
+            if (byte == 0 or byte == '\r' or byte == '\n') {
+                self.refuseLiteral();
+                return count;
+            }
+            if (byte == '"' or byte == '\\') self.command_buffer.appendAssumeCapacity('\\');
+            self.command_buffer.appendAssumeCapacity(byte);
+        }
+        self.command_literal_left = left - count;
+        if (left == count) {
+            self.command_buffer.appendAssumeCapacity('"');
+            self.command_literal_left = null;
+        }
+        return count;
+    }
+
+    /// What follows an unusable literal cannot be told apart from commands,
+    /// so the connection ends here.
+    fn refuseLiteral(self: *ImapSession) void {
+        self.sendUntagged("BYE Unsupported literal") catch {};
+        self.command_literal_left = null;
+        self.state = .logout;
+    }
+
+    /// Every command gets an answer: a client that waits for one it never
+    /// receives hangs, and then repeats what may already have been done.
+    fn replyFailed(self: *ImapSession, tag: []const u8) void {
+        if (!self.replied) self.sendResponse(tag, "NO", "[SERVERBUG] Internal error") catch {};
+    }
+
     pub fn processCommand(self: *ImapSession, line: []const u8) !void {
         if (!try self.checkClientPassword()) return;
         const hosted = if (self.username) |user| try self.auth_backend.db.hostedLimits(user) else null;
@@ -5395,14 +5499,16 @@ pub const ImapServer = struct {
                 continue;
             }
 
+            if (session.command_literal_left != null) {
+                processed += session.takeLiteral(input[processed..]);
+                if (session.state == .logout) break;
+                continue;
+            }
+
             // Normal: find next \r\n delimited command line
             const remaining = input[processed..];
             const line_end = std.mem.indexOf(u8, remaining, "\r\n") orelse break;
-            if (line_end > 0) {
-                session.processCommand(remaining[0..line_end]) catch |err| {
-                    logger.err("IMAP command processing error: {}", .{err});
-                };
-            }
+            if (line_end > 0 or session.command_buffer.items.len > 0) session.takeLine(remaining[0..line_end]);
             processed += line_end + 2; // skip \r\n
             if (session.state == .logout or session.starttls_requested) break;
         }
@@ -6017,6 +6123,12 @@ const ImapTestHarness = struct {
         try f.writeAll(content);
     }
 
+    /// Send bytes the way a connection delivers them and return the replies.
+    fn send(h: *ImapTestHarness, input: []const u8) ![]u8 {
+        try std.testing.expectEqual(input.len, ImapServer.processInput(&h.session, input));
+        return h.run("");
+    }
+
     fn exists(h: *ImapTestHarness, rel: []const u8) bool {
         _ = h;
         fs_compat.cwd().access(rel, .{}) catch return false;
@@ -6025,7 +6137,7 @@ const ImapTestHarness = struct {
 
     /// Run one command line and return everything the server wrote for it.
     fn run(h: *ImapTestHarness, line: []const u8) ![]u8 {
-        try h.session.processCommand(line);
+        if (line.len > 0) try h.session.processCommand(line);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(h.allocator);
         var buf: [16384]u8 = undefined;
@@ -6717,6 +6829,54 @@ test "security: argumentless FETCH/UID/STORE/COPY/MOVE return BAD instead of cra
     defer a.free(idle_end);
     try ImapTestHarness.expectContains(idle_end, "i1 OK IDLE terminated");
 }
+test "arguments can be sent as literals" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    _ = try h.db.createUser(ImapTestHarness.user, "unused", ImapTestHarness.user);
+    const created = try h.send("a CREATE {7}\r\nPlans \"\r\nb NOOP\r\n");
+    defer a.free(created);
+    try ImapTestHarness.expectContains(created, "+ Ready for literal data\r\na ");
+    try ImapTestHarness.expectContains(created, "b OK");
+
+    a.free(try h.send("c CREATE Drafts\r\n"));
+    const appended = try h.send("d APPEND {6}\r\nDrafts (\\Seen) {20}\r\nSubject: hi\r\n\r\nbody!\r\n");
+    defer a.free(appended);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, appended, "+ Ready"));
+    try ImapTestHarness.expectContains(appended, "d OK");
+    const files = try fs_compat.listEmlFiles(a, "mail/" ++ ImapTestHarness.user ++ "/Drafts");
+    defer {
+        for (files) |name| a.free(name);
+        a.free(files);
+    }
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+
+    // A brace that belongs to a word is not a literal, and one too big or
+    // with a line break in it ends the connection.
+    try std.testing.expect(trailingLiteral("a LOGIN me pass{5}") == null);
+    try std.testing.expect(trailingLiteral("a APPEND INBOX {5}") == null);
+    try std.testing.expect(trailingLiteral("a LOGIN me {5+}").?.waits == false);
+    const refused = try h.send("e LOGIN {99999999}\r\n");
+    defer a.free(refused);
+    try ImapTestHarness.expectContains(refused, "* BYE");
+    try std.testing.expect(h.session.state == .logout);
+}
+
+test "a literal password is passed on exactly and not kept" {
+    const a = std.testing.allocator;
+    const h = try ImapTestHarness.create(a);
+    defer h.destroy();
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(a);
+    h.session.beginLiteral("a LOGIN me {6}", trailingLiteral("a LOGIN me {6}").?);
+    try std.testing.expectEqual(@as(usize, 6), h.session.takeLiteral("a\"b\\c "));
+    try line.appendSlice(a, h.session.command_buffer.items);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a\"b\\c ", parseUnescapedImapString(line.items["a LOGIN me ".len..], &buf).?.value);
+    h.session.takeLine("");
+    try std.testing.expectEqual(@as(usize, 0), h.session.command_buffer.items.len);
+}
+
 test "security: a client that does not sign in is disconnected" {
     const a = std.testing.allocator;
     const h = try ImapTestHarness.create(a);
