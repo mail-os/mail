@@ -5,7 +5,7 @@
 
 ## Overview
 
-The Mail Server now includes built-in IMAP4rev1 and POP3 support for complete mail retrieval functionality. Users can send mail via SMTP and retrieve it using either IMAP or POP3 clients.
+The Mail Server includes IMAP4rev1 for reading mail. The source also has a POP3 implementation, but `mail serve` does not start it, so ports 110 and 995 are closed. The POP3 sections below describe that library code only.
 
 ## Features
 

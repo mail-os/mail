@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Zig](https://img.shields.io/badge/Zig-0.16.0--dev-orange.svg)](https://ziglang.org/)
 
-A performant and secure mail server implementation written in Zig, designed for self-hosting email infrastructure. Supports SMTP, IMAP, POP3, CalDAV/CardDAV, ActiveSync, and more.
+A performant and secure mail server implementation written in Zig, designed for self-hosting email infrastructure. Supports SMTP, IMAP, CalDAV/CardDAV, ActiveSync, and more.
 
 ## Features
 
@@ -12,7 +12,6 @@ A performant and secure mail server implementation written in Zig, designed for 
 
 - **SMTP** (RFC 5321): Full ESMTP with SIZE, 8BITMIME, PIPELINING, AUTH (PLAIN, LOGIN), STARTTLS
 - **IMAP** (IMAP4rev1): 24 commands, folder management, search, flags
-- **POP3**: Standard mailbox retrieval
 - **CalDAV/CardDAV**: Calendar and contact sync
 - **ActiveSync**: Mobile device sync
 
@@ -30,7 +29,7 @@ A performant and secure mail server implementation written in Zig, designed for 
 - Per-IP and per-user rate limiting
 - Connection limits, in total and per client address, and max recipients enforcement
 - RFC-compliant email validation and input sanitization
-- TOML configuration with hot reload (SIGHUP)
+- TOML configuration, read at startup
 - Multi-level structured logging (file + console, JSON or text)
 - Distributed tracing (Jaeger, DataDog, Zipkin, OTLP)
 - Alerting (Slack, PagerDuty, OpsGenie, webhooks)
