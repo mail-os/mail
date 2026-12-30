@@ -305,54 +305,9 @@ function parseEmail(raw: string, envelopeFrom: string, envelopeTo: string[]): Pa
   const subject = decodeHeader(headers['subject'] || '(No Subject)')
 
   // Parse body - handle MIME
-  const contentType = headers['content-type'] || 'text/plain'
-  let text_body = ''
-  let html_body = ''
   const attachments: ParsedEmail['attachments'] = []
-
-  if (contentType.includes('multipart/')) {
-    const boundaryMatch = contentType.match(/boundary="?([^";\s]+)"?/)
-    if (boundaryMatch) {
-      const parts = parseMimeParts(bodySection, boundaryMatch[1])
-      for (const part of parts) {
-        const partCt = (part.headers['content-type'] || 'text/plain').toLowerCase()
-        const mimeType = partCt.split(';')[0].trim()
-        const disposition = (part.headers['content-disposition'] || '').toLowerCase()
-
-        if (disposition.includes('attachment') || (mimeType !== 'text/plain' && mimeType !== 'text/html' && !mimeType.startsWith('multipart/'))) {
-          const nameMatch = disposition.match(/filename="?([^";\n]+)"?/) || partCt.match(/name="?([^";\n]+)"?/)
-          attachments.push({
-            name: nameMatch?.[1] || 'attachment',
-            type: mimeType,
-            size: Buffer.byteLength(part.body, 'utf8'),
-            content: part.body,
-          })
-        } else if (mimeType === 'text/html') {
-          html_body = decodeBody(part.body, part.headers['content-transfer-encoding'])
-        } else if (mimeType === 'text/plain') {
-          text_body = decodeBody(part.body, part.headers['content-transfer-encoding'])
-        } else if (mimeType.startsWith('multipart/')) {
-          // Nested multipart
-          const nestedBoundary = partCt.match(/boundary="?([^";\s]+)"?/)
-          if (nestedBoundary) {
-            const nestedParts = parseMimeParts(part.body, nestedBoundary[1])
-            for (const np of nestedParts) {
-              const npMime = (np.headers['content-type'] || 'text/plain').toLowerCase().split(';')[0].trim()
-              if (npMime === 'text/html') {
-                html_body = decodeBody(np.body, np.headers['content-transfer-encoding'])
-              } else if (npMime === 'text/plain') {
-                text_body = decodeBody(np.body, np.headers['content-transfer-encoding'])
-              }
-            }
-          }
-        }
-      }
-    }
-  } else if (contentType.includes('text/html')) {
-    html_body = decodeBody(bodySection, headers['content-transfer-encoding'])
-  } else {
-    text_body = decodeBody(bodySection, headers['content-transfer-encoding'])
-  }
+  const bodies = { text: '', html: '' }
+  readPart(headers, bodySection, bodies, attachments)
 
   return {
     id,
@@ -362,13 +317,50 @@ function parseEmail(raw: string, envelopeFrom: string, envelopeTo: string[]): Pa
     cc_addrs,
     bcc_addrs: envelopeTo.filter(a => !to_addrs.includes(a) && !cc_addrs.includes(a)),
     subject,
-    text_body,
-    html_body,
+    text_body: bodies.text,
+    html_body: bodies.html,
     raw,
     size: Buffer.byteLength(raw, 'utf8'),
     attachments,
     headers,
   }
+}
+
+/** A Content-Type or Content-Disposition parameter, in its original case. */
+function headerParameter(value: string, name: string): string | undefined {
+  const match = value.match(new RegExp(`(?:^|;)\\s*${name}\\s*=\\s*(?:"([^"]*)"|([^";\\s]+))`, 'i'))
+  return match?.[1] ?? match?.[2]
+}
+
+function readPart(
+  headers: Record<string, string>,
+  body: string,
+  bodies: { text: string, html: string },
+  attachments: ParsedEmail['attachments'],
+  depth = 0,
+): void {
+  const contentType = headers['content-type'] || 'text/plain'
+  const mimeType = contentType.split(';')[0].trim().toLowerCase()
+  if (mimeType.startsWith('multipart/')) {
+    const boundary = headerParameter(contentType, 'boundary')
+    if (!boundary || depth >= 16) return
+    for (const part of parseMimeParts(body, boundary)) readPart(part.headers, part.body, bodies, attachments, depth + 1)
+    return
+  }
+  const disposition = headers['content-disposition'] || ''
+  const isText = mimeType === 'text/plain' || mimeType === 'text/html'
+  if (depth && (/^attachment\b/i.test(disposition) || !isText)) {
+    attachments.push({
+      name: decodeHeader(headerParameter(disposition, 'filename') ?? headerParameter(contentType, 'name') ?? 'attachment'),
+      type: mimeType,
+      size: Buffer.byteLength(body, 'utf8'),
+      content: body,
+    })
+    return
+  }
+  const text = decodeBody(body, headers['content-transfer-encoding'])
+  if (mimeType === 'text/html') bodies.html ||= text
+  else bodies.text ||= text
 }
 
 function parseAddressList(raw: string): string[] {

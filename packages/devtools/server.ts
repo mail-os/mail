@@ -150,17 +150,31 @@ function corsHeadersFor(req?: Request): Record<string, string> {
   if (ALLOWED_ORIGIN) {
     headers['Access-Control-Allow-Origin'] = ALLOWED_ORIGIN
   }
-  else if (origin) {
-    try {
-      const parsed = new URL(origin)
-      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]') {
-        headers['Access-Control-Allow-Origin'] = origin
-        headers['Vary'] = 'Origin'
-      }
-    }
-    catch {}
+  else if (origin && isLoopbackOrigin(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin
+    headers['Vary'] = 'Origin'
   }
   return headers
+}
+
+// Browsers send Origin with every WebSocket and cross-site write, but apply no
+// CORS check to either before the server has acted on it.
+function originAllowed(req: Request): boolean {
+  const origin = req.headers.get('origin')
+  if (!origin || origin === ALLOWED_ORIGIN || isLoopbackOrigin(origin)) return true
+  // Served to other devices on purpose: accept the page this server sent them.
+  return !isLoopbackOrigin(`http://${HOST}`) && origin === `http://${req.headers.get('host')}`
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(origin).hostname) }
+  catch { return false }
+}
+
+function upgradeSocket(req: Request, server: { upgrade: (req: Request) => boolean }): Response | undefined {
+  if (!originAllowed(req)) return new Response('Origin not allowed', { status: 403 })
+  if (server.upgrade(req)) return undefined
+  return new Response('WebSocket upgrade failed', { status: 400 })
 }
 
 // JSON helper
@@ -204,8 +218,7 @@ const server = serve({
     '/': () => new Response(appHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
 
     '/ws': (req, server) => {
-      if (server.upgrade(req)) return undefined
-      return new Response('WebSocket upgrade failed', { status: 400 })
+      return upgradeSocket(req, server)
     },
   },
 
@@ -215,8 +228,7 @@ const server = serve({
 
     // WebSocket upgrade
     if (url.pathname === '/ws') {
-      if (server.upgrade(req)) return undefined
-      return new Response('WebSocket upgrade failed', { status: 400 })
+      return upgradeSocket(req, server)
     }
 
     // Serve the app for non-API routes
@@ -230,6 +242,8 @@ const server = serve({
     if (method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders })
     }
+
+    if (method !== 'GET' && method !== 'HEAD' && !originAllowed(req)) return json({ error: 'Origin not allowed' }, 403, req)
 
     const path = parsePath(url.pathname)
     const params = getParams(url)
