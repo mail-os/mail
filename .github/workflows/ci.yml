@@ -186,96 +186,105 @@ jobs:
         for _ in $(seq 1 50); do nc -z 127.0.0.1 25825 && break; sleep 0.2; done
         MAIL_E2E_SMTP=127.0.0.1:25825 zig build test-e2e --summary all || { cat "$dir/server.log"; exit 1; }
 
+    # These run every script and then fail if any failed, so one run shows them all.
     - name: Run live webmail, CalDAV, and ownership migration tests
+      if: ${{ !cancelled() && hashFiles('packages/zig/zig-out/bin/mail') != '' }}
       run: |
-        python3 ../../scripts/test-webmail.py zig-out/bin/mail
-        python3 ../../scripts/test-message-refs.py zig-out/bin/mail
-        python3 ../../scripts/test-local-routing.py zig-out/bin/mail
-        python3 ../../scripts/test-sender-review.py zig-out/bin/mail
-        python3 ../../scripts/test-mail-categories.py zig-out/bin/mail
-        python3 ../../scripts/test-mail-attention.py zig-out/bin/mail
-        python3 ../../scripts/test-mail-notifications.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-index.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-private.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-teams.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-team-invitations.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-sign-in.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-mfa.py zig-out/bin/mail
-        python3 ../../scripts/test-first-mailbox-password.py zig-out/bin/mail
-        python3 ../../scripts/test-client-passwords.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-team-threads.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-shared-inbox.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-shared-replies.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-contacts.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-calendar-shares.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-calendar-day-labels.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-calendar-free-time.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-calendar-tasks.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-calendar-tools.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-snapshot-links.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-file-links.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-batch-replies.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-combined.py zig-out/bin/mail
-        python3 ../../scripts/test-mailbox-export.py zig-out/bin/mail
-        python3 ../../scripts/test-mail-import.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-cutover.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-domain-inventory.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-domain-retirement.py zig-out/bin/mail
-        python3 ../../scripts/test-imap-internaldate.py zig-out/bin/mail
-        python3 ../../scripts/test-imap-bodystructure.py zig-out/bin/mail
-        python3 ../../scripts/test-imap-keywords.py zig-out/bin/mail
-        python3 ../../scripts/test-imap-folder-renames.py zig-out/bin/mail
-        python3 ../../scripts/test-imap-index-search.py zig-out/bin/mail
-        python3 ../../scripts/test-imap-move-index.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-forwarding.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-retention.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-assistant-grants.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-vacation.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-junk.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-rules.py zig-out/bin/mail
-        python3 ../../scripts/test-dav-ownership.py
-        python3 ../../scripts/test-dav-https.py zig-out/bin/mail
-        python3 ../../scripts/test-ews-attachment-lifecycle.py zig-out/bin/mail
-        python3 ../../scripts/test-ews-sync.py zig-out/bin/mail
+        failed=0
+        check() { python3 "$@" || { echo "::error::$1 failed"; failed=1; }; }
+        check ../../scripts/test-webmail.py zig-out/bin/mail
+        check ../../scripts/test-message-refs.py zig-out/bin/mail
+        check ../../scripts/test-local-routing.py zig-out/bin/mail
+        check ../../scripts/test-sender-review.py zig-out/bin/mail
+        check ../../scripts/test-mail-categories.py zig-out/bin/mail
+        check ../../scripts/test-mail-attention.py zig-out/bin/mail
+        check ../../scripts/test-mail-notifications.py zig-out/bin/mail
+        check ../../scripts/test-webmail-index.py zig-out/bin/mail
+        check ../../scripts/test-webmail-private.py zig-out/bin/mail
+        check ../../scripts/test-webmail-teams.py zig-out/bin/mail
+        check ../../scripts/test-webmail-team-invitations.py zig-out/bin/mail
+        check ../../scripts/test-hosted-sign-in.py zig-out/bin/mail
+        check ../../scripts/test-webmail-mfa.py zig-out/bin/mail
+        check ../../scripts/test-first-mailbox-password.py zig-out/bin/mail
+        check ../../scripts/test-client-passwords.py zig-out/bin/mail
+        check ../../scripts/test-webmail-team-threads.py zig-out/bin/mail
+        check ../../scripts/test-webmail-shared-inbox.py zig-out/bin/mail
+        check ../../scripts/test-webmail-shared-replies.py zig-out/bin/mail
+        check ../../scripts/test-webmail-contacts.py zig-out/bin/mail
+        check ../../scripts/test-webmail-calendar-shares.py zig-out/bin/mail
+        check ../../scripts/test-webmail-calendar-day-labels.py zig-out/bin/mail
+        check ../../scripts/test-webmail-calendar-free-time.py zig-out/bin/mail
+        check ../../scripts/test-webmail-calendar-tasks.py zig-out/bin/mail
+        check ../../scripts/test-webmail-calendar-tools.py zig-out/bin/mail
+        check ../../scripts/test-webmail-snapshot-links.py zig-out/bin/mail
+        check ../../scripts/test-webmail-file-links.py zig-out/bin/mail
+        check ../../scripts/test-webmail-batch-replies.py zig-out/bin/mail
+        check ../../scripts/test-webmail-combined.py zig-out/bin/mail
+        check ../../scripts/test-mailbox-export.py zig-out/bin/mail
+        check ../../scripts/test-mail-import.py zig-out/bin/mail
+        check ../../scripts/test-hosted-cutover.py zig-out/bin/mail
+        check ../../scripts/test-hosted-domain-inventory.py zig-out/bin/mail
+        check ../../scripts/test-hosted-domain-retirement.py zig-out/bin/mail
+        check ../../scripts/test-imap-internaldate.py zig-out/bin/mail
+        check ../../scripts/test-imap-bodystructure.py zig-out/bin/mail
+        check ../../scripts/test-imap-keywords.py zig-out/bin/mail
+        check ../../scripts/test-imap-folder-renames.py zig-out/bin/mail
+        check ../../scripts/test-imap-index-search.py zig-out/bin/mail
+        check ../../scripts/test-imap-move-index.py zig-out/bin/mail
+        check ../../scripts/test-webmail-forwarding.py zig-out/bin/mail
+        check ../../scripts/test-webmail-retention.py zig-out/bin/mail
+        check ../../scripts/test-webmail-assistant-grants.py zig-out/bin/mail
+        check ../../scripts/test-webmail-vacation.py zig-out/bin/mail
+        check ../../scripts/test-webmail-junk.py zig-out/bin/mail
+        check ../../scripts/test-webmail-rules.py zig-out/bin/mail
+        check ../../scripts/test-dav-ownership.py
+        check ../../scripts/test-dav-https.py zig-out/bin/mail
+        check ../../scripts/test-ews-attachment-lifecycle.py zig-out/bin/mail
+        check ../../scripts/test-ews-sync.py zig-out/bin/mail
+        exit $failed
 
     - name: Verify hosted storage and sending limits
+      if: ${{ !cancelled() && hashFiles('packages/zig/zig-out/bin/mail') != '' }}
       run: |
-        python3 ../../scripts/test-hosted-limits.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-limits.py --staging zig-out/bin/mail
-        python3 ../../scripts/test-hosted-storage-alerts.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-access.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-domains.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-staging.py --fixture zig-out/bin/mail
-        python3 ../../scripts/test-hosted-operator.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-export.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-maildir.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-search.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-dav.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-sqlite.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-links.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-private-content.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-closeout.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-restore.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-replay.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-shared-release.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-calendar-copy.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-retained-threads.py zig-out/bin/mail
-        python3 ../../scripts/test-hosted-erasure-inventory.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-storage.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-outbox-recovery.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-scheduled-send.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-writing-tools.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-sender-identities.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-external-senders.py zig-out/bin/mail
-        python3 ../../scripts/test-webmail-outbox-pages.py zig-out/bin/mail
-        python3 ../../scripts/test-eas-search.py zig-out/bin/mail
-        python3 ../../scripts/test-eas-calendar-compose.py zig-out/bin/mail
-        python3 ../../scripts/test-eas-calendar-sync.py zig-out/bin/mail
-        python3 ../../scripts/test-eas-sync-state.py zig-out/bin/mail
-        python3 ../../scripts/test-eas-changes.py zig-out/bin/mail
-        python3 ../../scripts/test-eas-move-items.py zig-out/bin/mail
-        python3 ../../scripts/test-eas-folder-hierarchy.py zig-out/bin/mail
-        python3 ../../scripts/test-local-maildir-upgrade.py zig-out/bin/mail
+        failed=0
+        check() { python3 "$@" || { echo "::error::$1 failed"; failed=1; }; }
+        check ../../scripts/test-hosted-limits.py zig-out/bin/mail
+        check ../../scripts/test-hosted-limits.py --staging zig-out/bin/mail
+        check ../../scripts/test-hosted-storage-alerts.py zig-out/bin/mail
+        check ../../scripts/test-hosted-access.py zig-out/bin/mail
+        check ../../scripts/test-hosted-domains.py zig-out/bin/mail
+        check ../../scripts/test-hosted-staging.py --fixture zig-out/bin/mail
+        check ../../scripts/test-hosted-operator.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-export.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-maildir.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-search.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-dav.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-sqlite.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-links.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-private-content.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-closeout.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-restore.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-replay.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-shared-release.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-calendar-copy.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-retained-threads.py zig-out/bin/mail
+        check ../../scripts/test-hosted-erasure-inventory.py zig-out/bin/mail
+        check ../../scripts/test-webmail-storage.py zig-out/bin/mail
+        check ../../scripts/test-webmail-outbox-recovery.py zig-out/bin/mail
+        check ../../scripts/test-webmail-scheduled-send.py zig-out/bin/mail
+        check ../../scripts/test-webmail-writing-tools.py zig-out/bin/mail
+        check ../../scripts/test-webmail-sender-identities.py zig-out/bin/mail
+        check ../../scripts/test-webmail-external-senders.py zig-out/bin/mail
+        check ../../scripts/test-webmail-outbox-pages.py zig-out/bin/mail
+        check ../../scripts/test-eas-search.py zig-out/bin/mail
+        check ../../scripts/test-eas-calendar-compose.py zig-out/bin/mail
+        check ../../scripts/test-eas-calendar-sync.py zig-out/bin/mail
+        check ../../scripts/test-eas-sync-state.py zig-out/bin/mail
+        check ../../scripts/test-eas-changes.py zig-out/bin/mail
+        check ../../scripts/test-eas-move-items.py zig-out/bin/mail
+        check ../../scripts/test-eas-folder-hierarchy.py zig-out/bin/mail
+        check ../../scripts/test-local-maildir-upgrade.py zig-out/bin/mail
+        exit $failed
 
     - name: Verify hosted erasure against real Typesense
       if: runner.os == 'Linux'
@@ -292,25 +301,38 @@ jobs:
         python3 scripts/test-hosted-erasure-closeout.py packages/zig/zig-out/bin/mail --typesense-server "$fixture/typesense-server"
 
     - name: Verify outbound DKIM configuration and signing
+      if: ${{ !cancelled() && hashFiles('packages/zig/zig-out/bin/mail') != '' }}
       run: python3 ../../scripts/test-outbound-dkim.py zig-out/bin/mail
 
     - name: Verify user CLI password input and rotation
+      if: ${{ !cancelled() && hashFiles('packages/zig/zig-out/bin/mail') != '' }}
       run: |
-        python3 ../../scripts/test-user-cli.py zig-out/bin/mail
-        python3 ../../scripts/test-remote-user-cli.py zig-out/bin/mail
+        failed=0
+        check() { python3 "$@" || { echo "::error::$1 failed"; failed=1; }; }
+        check ../../scripts/test-user-cli.py zig-out/bin/mail
+        check ../../scripts/test-remote-user-cli.py zig-out/bin/mail
+        exit $failed
 
     - name: Verify malware scanning across mail and client intake
+      if: ${{ !cancelled() && hashFiles('packages/zig/zig-out/bin/mail') != '' }}
       run: |
-        python3 ../../scripts/test-smtp-clamav.py zig-out/bin/mail
-        python3 ../../scripts/test-client-intake-clamav.py zig-out/bin/mail
-        python3 ../../scripts/test-ews-clamav.py zig-out/bin/mail
+        failed=0
+        check() { python3 "$@" || { echo "::error::$1 failed"; failed=1; }; }
+        check ../../scripts/test-smtp-clamav.py zig-out/bin/mail
+        check ../../scripts/test-client-intake-clamav.py zig-out/bin/mail
+        check ../../scripts/test-ews-clamav.py zig-out/bin/mail
+        exit $failed
 
     - name: Verify health alerts, authenticated sync, and encrypted SMTP receipt
+      if: ${{ !cancelled() && hashFiles('packages/zig/zig-out/bin/mail') != '' }}
       run: |
-        python3 ../../scripts/test-mail-health-watch.py
-        python3 ../../scripts/test-mail-delivery-alerts.py zig-out/bin/mail
-        python3 ../../scripts/test-mail-sync-health.py zig-out/bin/mail
-        python3 ../../scripts/test-mail-tls.py zig-out/bin/mail
+        failed=0
+        check() { python3 "$@" || { echo "::error::$1 failed"; failed=1; }; }
+        check ../../scripts/test-mail-health-watch.py
+        check ../../scripts/test-mail-delivery-alerts.py zig-out/bin/mail
+        check ../../scripts/test-mail-sync-health.py zig-out/bin/mail
+        check ../../scripts/test-mail-tls.py zig-out/bin/mail
+        exit $failed
 
     - name: Check formatting
       run: zig fmt --check src/
