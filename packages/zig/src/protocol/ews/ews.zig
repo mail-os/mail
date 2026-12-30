@@ -2,6 +2,7 @@ const std = @import("std");
 const clamav = @import("../../antispam/clamav.zig");
 const xml = @import("xml.zig");
 const item_sync = @import("item_sync.zig");
+const calendar_events = @import("../../api/webmail_calendar_events.zig");
 const file_attachments = @import("attachments.zig");
 const metadata = @import("../../message/attachment_metadata.zig");
 const webmail_maildir = @import("../../api/webmail_maildir.zig");
@@ -412,9 +413,12 @@ fn itemSyncResponse(a: std.mem.Allocator, folder: FolderDef, key: []const u8, pa
     for (page.changes) |change| {
         const id = xmlEscape(a, change.item.id);
         switch (change.kind) {
-            .create => try buf.print(a,
-                \\<t:Create><t:{s}><t:ItemId Id="{s}" ChangeKey="ck0"/></t:{s}></t:Create>
-            , .{ tag, id, tag }),
+            .create, .update => {
+                const name = if (change.kind == .create) "Create" else "Update";
+                try buf.print(a,
+                    \\<t:{s}><t:{s}><t:ItemId Id="{s}" ChangeKey="{s}"/></t:{s}></t:{s}>
+                , .{ name, tag, id, itemChangeKey(change.item.revision), tag, name });
+            },
             .delete => try buf.print(a,
                 \\<t:Delete><t:ItemId Id="{s}"/></t:Delete>
             , .{id}),
@@ -425,6 +429,13 @@ fn itemSyncResponse(a: std.mem.Allocator, folder: FolderDef, key: []const u8, pa
     }
     try buf.appendSlice(a, "</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>");
     return envelope(a, buf.items);
+}
+
+/// The hexadecimal part of a stored ETag, which changes with every edit.
+fn itemChangeKey(etag: ?[]const u8) []const u8 {
+    const value = std.mem.trim(u8, etag orelse return "ck0", "\"");
+    for (value) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-') return "ck0";
+    return if (value.len == 0) "ck0" else value;
 }
 
 fn folderSyncItems(a: std.mem.Allocator, ctx: *Context, folder: FolderDef) ![]item_sync.Item {
@@ -439,7 +450,7 @@ fn folderSyncItems(a: std.mem.Allocator, ctx: *Context, folder: FolderDef) ![]it
                 const events = try store.getCalendarEvents(calendar.id);
                 defer store.allocator.free(events);
                 for (events) |event| {
-                    try items.append(a, .{ .id = try std.fmt.allocPrint(a, "calendar:{d}", .{event.id}) });
+                    try items.append(a, .{ .id = try std.fmt.allocPrint(a, "calendar:{d}", .{event.id}), .revision = try a.dupe(u8, event.etag) });
                 }
             }
         },
@@ -451,7 +462,7 @@ fn folderSyncItems(a: std.mem.Allocator, ctx: *Context, folder: FolderDef) ![]it
                 const contacts = try store.getAddressBookContacts(book.id);
                 defer store.allocator.free(contacts);
                 for (contacts) |contact| {
-                    try items.append(a, .{ .id = try std.fmt.allocPrint(a, "contacts:{d}", .{contact.id}) });
+                    try items.append(a, .{ .id = try std.fmt.allocPrint(a, "contacts:{d}", .{contact.id}), .revision = try a.dupe(u8, contact.etag) });
                 }
             }
         },
@@ -571,7 +582,7 @@ fn writeCalendarItemEl(buf: *std.ArrayList(u8), aa: std.mem.Allocator, a: std.me
     const end = ewsDate(aa, ev.dtend orelse (ev.dtstart + default_len));
 
     try buf.appendSlice(a, "<t:CalendarItem>");
-    try buf.print(a, "<t:ItemId Id=\"{s}\" ChangeKey=\"ck0\"/>", .{xmlEscape(aa, full_id)});
+    try buf.print(a, "<t:ItemId Id=\"{s}\" ChangeKey=\"{s}\"/>", .{ xmlEscape(aa, full_id), itemChangeKey(ev.etag) });
     try buf.appendSlice(a, "<t:ItemClass>IPM.Appointment</t:ItemClass>");
     try buf.print(a, "<t:Subject>{s}</t:Subject>", .{xmlEscape(aa, ev.summary)});
     try buf.print(a, "<t:Body BodyType=\"Text\">{s}</t:Body>", .{xmlEscape(aa, ev.description orelse "")});
@@ -595,7 +606,7 @@ fn writeCalendarItemEl(buf: *std.ArrayList(u8), aa: std.mem.Allocator, a: std.me
 /// Write a complete `<t:Contact>…</t:Contact>` element.
 fn writeContactEl(buf: *std.ArrayList(u8), aa: std.mem.Allocator, a: std.mem.Allocator, full_id: []const u8, c: caldav_store.Contact, emails: []caldav_store.EmailAddress, phones: []caldav_store.PhoneNumber) !void {
     try buf.appendSlice(a, "<t:Contact>");
-    try buf.print(a, "<t:ItemId Id=\"{s}\" ChangeKey=\"ck0\"/>", .{xmlEscape(aa, full_id)});
+    try buf.print(a, "<t:ItemId Id=\"{s}\" ChangeKey=\"{s}\"/>", .{ xmlEscape(aa, full_id), itemChangeKey(c.etag) });
     try buf.appendSlice(a, "<t:ItemClass>IPM.Contact</t:ItemClass>");
     try buf.print(a, "<t:Subject>{s}</t:Subject>", .{xmlEscape(aa, c.full_name)});
     try buf.appendSlice(a, "<t:HasAttachments>false</t:HasAttachments>");
@@ -1062,6 +1073,7 @@ fn appendMailResult(a: std.mem.Allocator, buf: *std.ArrayList(u8), comptime op: 
             error.UnsupportedOperation => .{ "ErrorInvalidOperation", "This server does not support this change." },
             error.UnsupportedProperty => .{ "ErrorInvalidPropertySet", "Only the read state of a message can be changed." },
             error.FolderNotFound => .{ "ErrorToFolderNotFound", "The destination folder could not be found." },
+            error.UnsupportedEvent => .{ "ErrorInvalidOperation", "Create repeating events and send invitations in webmail." },
             error.UnsupportedItem => .{ "ErrorInvalidOperation", "This operation does not support the requested item type." },
             error.StaleSource => .{ "ErrorIrresolvableConflict", "The original message changed. Retrieve its current change key and retry." },
             error.StaleDraft, error.Conflict => .{ "ErrorIrresolvableConflict", "The draft changed or is queued for sending. Retrieve its current change key and retry." },
@@ -1719,23 +1731,32 @@ fn createCalendarItem(ctx: *Context, el: []const u8) !Response {
     defer arena.deinit();
     const aa = arena.allocator();
 
+    // Saving only the first occurrence, or a meeting nobody hears about, would
+    // look like success.
+    for ([_][]const u8{ "Recurrence", "RequiredAttendees", "OptionalAttendees", "Resources" }) |name| {
+        if (elementText(el, name)) |value| if (value.len != 0) return mailResult(ctx, aa, "CreateItem", error.UnsupportedEvent);
+    }
+
     const subject = xmlUnescape(aa, elementText(el, "Subject") orelse "(no title)") catch return createItemError(ctx);
     const body = xmlUnescape(aa, elementText(el, "Body") orelse "") catch "";
     const location = xmlUnescape(aa, elementText(el, "Location") orelse "") catch "";
-    const start = parseEwsDate(elementText(el, "Start") orelse "");
-    const end_t = parseEwsDate(elementText(el, "End") orelse "");
+    var start = parseEwsDate(elementText(el, "Start") orelse "");
+    var end_t = parseEwsDate(elementText(el, "End") orelse "");
     const all_day = std.mem.eql(u8, elementText(el, "IsAllDayEvent") orelse "false", "true");
-    const uid = std.fmt.allocPrint(aa, "ews-{d}-{d}@{s}", .{ time_compat.timestamp(), send_seq.fetchAdd(1, .monotonic), ctx.hostname }) catch return createItemError(ctx);
-
-    const ev_id = store.createEvent(cal_id, .{
-        .uid = uid,
-        .summary = subject,
-        .description = if (body.len > 0) body else null,
-        .location = if (location.len > 0) location else null,
-        .dtstart = if (start > 0) start else time_compat.timestamp(),
-        .dtend = if (end_t > 0) end_t else null,
-        .all_day = all_day,
+    if (start <= 0) start = time_compat.timestamp();
+    if (all_day) {
+        // Local midnight arrives as UTC, so take the nearest date.
+        start = @divFloor(start + 12 * 3600, 86400) * 86400;
+        if (end_t > 0) end_t = @divFloor(end_t + 12 * 3600, 86400) * 86400;
+    }
+    const event = calendar_events.prepareCreate(aa, .{
+        .calendarId = cal_id,
+        .summary = if (subject.len > 0) subject else "(no title)",
+        .description = body,
+        .location = location,
+        .time = .{ .start = start, .end = if (end_t > start) end_t else null, .allDay = all_day },
     }) catch return createItemError(ctx);
+    const ev_id = store.createEvent(cal_id, event) catch return createItemError(ctx);
 
     logger.info("EWS CreateItem CalendarItem: id={d} cal={d} subj_len={d} start={d} end={d}", .{ ev_id, cal_id, subject.len, start, end_t });
 

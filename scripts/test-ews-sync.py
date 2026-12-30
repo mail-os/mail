@@ -15,6 +15,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 
 FIXTURE = runpy.run_path(str(Path(__file__).with_name("test-hosted-limits.py")))["Fixture"]
+DAV = runpy.run_path(str(Path(__file__).with_name("test-dav-https.py")))["DavClient"]
 INVALID_STATE = "ErrorInvalidSyncStateData"
 
 
@@ -196,6 +197,25 @@ def test_paging(test):
             assert count == 16, count
 
 
+def edited_elsewhere(test, owner, folder, item_id, cursor):
+    """An item made here is whole for DAV clients, and their edit comes back."""
+    client = DAV(test, owner)
+    home = f"/calendars/{owner}/Calendar/" if folder == "calendar" else f"/addressbooks/{owner}/Contacts/"
+    status, _, listing = client.request("PROPFIND", home, b"", {"Depth": "1"})
+    assert status == 207, (status, listing)
+    path, = {node.text for node in ET.fromstring(listing).iter("{DAV:}href") if not node.text.endswith("/")}
+    status, _, body = client.request("GET", path)
+    title = b"Sync event" if folder == "calendar" else b"Sync contact"
+    part = b"BEGIN:VEVENT" if folder == "calendar" else b"BEGIN:VCARD"
+    assert status == 200 and part in body and title in body, body
+    kind = "text/calendar" if folder == "calendar" else "text/vcard"
+    assert client.request("PUT", path, body.replace(title, b"Edited"), {"Content-Type": kind})[0] in (200, 204)
+    cursor, last, changes = sync(test, owner, cursor, folder=folder)
+    assert (last, changes) == (True, [("Update", item_id, None)]), changes
+    assert sync(test, owner, cursor, folder=folder)[1:] == (True, [])
+    return cursor
+
+
 def test_calendar_and_contacts(test):
     with test.daemon():
         owner = test.provision("ews-pim")
@@ -210,8 +230,16 @@ def test_calendar_and_contacts(test):
             assert item_id.startswith(folder + ":")
             cursor, last, creates = sync(test, owner, start[0], folder=folder)
             assert (last, creates) == (True, [("Create", item_id, None)])
+            cursor = edited_elsewhere(test, owner, folder, item_id, cursor)
             exchange(test, owner, "DeleteItem", f"<m:ItemIds><t:ItemId Id={quoteattr(item_id)}/></m:ItemIds>")
             assert sync(test, owner, cursor, folder=folder)[1:] == (True, [("Delete", item_id, None)])
+        repeating = ("<t:CalendarItem><t:Subject>Weekly</t:Subject><t:Recurrence><t:WeeklyRecurrence><t:Interval>1</t:Interval>"
+                     "</t:WeeklyRecurrence></t:Recurrence></t:CalendarItem>")
+        exchange(test, owner, "CreateItem", f"<m:Items>{repeating}</m:Items>", "ErrorInvalidOperation")
+        assert sync(test, owner, folder="calendar")[2] == []
+        task = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:task\r\nSUMMARY:Buy milk\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        status, _, reply = DAV(test, owner).request("PUT", f"/calendars/{owner}/Calendar/task.ics", task, {"Content-Type": "text/calendar"})
+        assert status == 403 and b"supported-calendar-component" in reply, (status, reply)
 
 
 def test_message_changes(test):

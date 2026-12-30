@@ -16,6 +16,13 @@ pub const Item = struct {
     id: []const u8,
     // Calendar and contact items have no read flag.
     seen: ?bool = null,
+    /// The stored ETag of a calendar or contact item. Mail content is fixed.
+    revision: ?[]const u8 = null,
+
+    fn sameRevision(left: Item, right: Item) bool {
+        const old = left.revision orelse return right.revision == null;
+        return std.mem.eql(u8, old, right.revision orelse return false);
+    }
 
     pub fn lessThan(_: void, left: Item, right: Item) bool {
         return std.mem.order(u8, left.id, right.id) == .lt;
@@ -23,7 +30,7 @@ pub const Item = struct {
 };
 
 pub const Change = struct {
-    kind: enum { create, delete, read_flag },
+    kind: enum { create, update, delete, read_flag },
     item: Item,
 };
 
@@ -45,7 +52,12 @@ pub fn page(a: std.mem.Allocator, known: []const Item, current: []const Item, li
         const change: ?Change = switch (order) {
             .lt => .{ .kind = .delete, .item = known[old] },
             .gt => .{ .kind = .create, .item = current[new] },
-            .eq => if (known[old].seen != current[new].seen) .{ .kind = .read_flag, .item = current[new] } else null,
+            .eq => if (!known[old].sameRevision(current[new]))
+                .{ .kind = .update, .item = current[new] }
+            else if (known[old].seen != current[new].seen)
+                .{ .kind = .read_flag, .item = current[new] }
+            else
+                null,
         };
         if (change) |entry| {
             if (changes.items.len == limit) {
