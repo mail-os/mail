@@ -221,13 +221,15 @@ pub const SessionManager = struct {
     }
 
     /// Build the Set-Cookie header value for a freshly minted session.
+    /// The cookie lasts as long as a session in use can: it is only sent at
+    /// sign-in, and the server ends an idle session by itself.
     /// Caller owns the returned slice.
     pub fn buildSetCookie(self: *SessionManager, session_id: []const u8) ![]u8 {
         const secure = if (self.secure_cookies) "; Secure" else "";
         return std.fmt.allocPrint(
             self.allocator,
             "{s}={s}; HttpOnly; SameSite=Lax; Path=/; Max-Age={d}{s}",
-            .{ cookie_name, session_id, self.idle_ttl_seconds, secure },
+            .{ cookie_name, session_id, @max(self.idle_ttl_seconds, max_absolute_lifetime_seconds), secure },
         );
     }
 
@@ -310,6 +312,18 @@ test "sessions preserve canonical full-address identities across hosted domains"
     try t.expect(!try auth.verifyCredentials("pawel@hq.training", "temporary-password"));
     try t.expect(try auth.verifyCredentials("pawel@hq.training", "replacement-password"));
     try t.expect(try auth.verifyCredentials("pawel@other.example", "other-password"));
+}
+
+test "the cookie outlives the idle limit, so daily use does not sign anyone out" {
+    const t = std.testing;
+    var db = try database.Database.init(t.allocator, ":memory:");
+    defer db.deinit();
+    var auth = auth_mod.AuthBackend.init(t.allocator, &db);
+    defer auth.deinit();
+    var manager = SessionManager.init(t.allocator, &db, &auth);
+    const cookie = try manager.buildSetCookie("token");
+    defer t.allocator.free(cookie);
+    try t.expect(std.mem.indexOf(u8, cookie, "; Max-Age=2592000") != null);
 }
 
 test "generateToken produces hex of expected length" {
