@@ -49,6 +49,10 @@ export interface MailTransactionalClientOptions {
   fetch?: typeof fetch
 }
 
+/**
+ * @deprecated The mail server does not serve these endpoints, so every call
+ * fails with 404. See https://github.com/mail-os/mail/issues/274.
+ */
 export class MailTransactionalClient {
   private readonly baseUrl: string
   private readonly apiKey: string

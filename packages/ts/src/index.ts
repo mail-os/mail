@@ -229,6 +229,10 @@ export class MailAdminError extends Error {
   }
 }
 
+/**
+ * @deprecated The mail server does not serve these endpoints, so every call
+ * fails with 404. See https://github.com/mail-os/mail/issues/274.
+ */
 export class MailAdminClient {
   private baseUrl: string
   private username?: string
