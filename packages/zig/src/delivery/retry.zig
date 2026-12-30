@@ -217,6 +217,7 @@ fn workerLoop(s: *State) void {
             s.ses_region,
         ) catch |err| {
             var err_buf: [128]u8 = undefined;
+            !msg.third_party,
             const err_msg = std.fmt.bufPrint(&err_buf, "delivery failed: {}", .{err}) catch "delivery failed";
             const refused_for_good = err == error.SmtpRecipientRejected;
 

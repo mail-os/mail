@@ -2828,7 +2828,7 @@ pub const Database = struct {
         const id = try std.fmt.allocPrint(self.allocator, "route-{s}-{d}", .{ envelope.id, ordinal });
         defer self.allocator.free(id);
         const insert = try self.prepareLocked(
-            "INSERT INTO message_queue(id,from_addr,to_addr,message_data,status,next_retry,created_at,updated_at,hosted_user_id) VALUES (?1,?2,?3,?4,?7,?5,?5,?5,?6)",
+            "INSERT INTO message_queue(id,from_addr,to_addr,message_data,status,next_retry,created_at,updated_at,hosted_user_id,third_party,max_attempts) VALUES (?1,?2,?3,?4,?7,?5,?5,?5,?6,?8,?9)",
         );
         defer insert.finalize();
         try insert.bind(1, id);
@@ -2843,6 +2843,12 @@ pub const Database = struct {
         try insert.bind(5, envelope.accepted_at);
         try insert.bind(6, owner);
         try insert.bind(7, @as([]const u8, if (target.forward_after == null) "pending" else "awaiting_local"));
+        // An outsider's message passed on as it arrived. Signing it would vouch
+        // for an author this server never checked, even one at a local domain.
+        const third_party = target.forward_after != null and target.reply == null and
+            target.outbound_from == null and envelope.sender == null;
+        try insert.bind(8, @as(i64, @intFromBool(third_party)));
+        try insert.bind(9, @as(i64, @import("../delivery/queue.zig").default_max_attempts));
         _ = try insert.step();
     }
 

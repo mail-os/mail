@@ -31,6 +31,16 @@ pub const MessageStatus = enum {
     }
 };
 
+/// Attempts before giving up on a delivery: with the waits below, about five
+/// days, as RFC 5321 4.5.4.1 asks. An outage over a weekend loses no mail.
+pub const default_max_attempts = 36;
+/// Attempts before giving up on a server that answers but refuses.
+pub const refused_max_attempts = 5;
+/// The attempt after which the sender hears that the message is late: about
+/// an hour after sending.
+pub const delay_notice_attempt = 6;
+const longest_wait_seconds = 4 * 60 * 60;
+
 /// Queued message
 pub const QueuedMessage = struct {
     id: []const u8,
@@ -45,6 +55,9 @@ pub const QueuedMessage = struct {
     updated_at: i64,
     error_message: ?[]const u8,
     hosted_user_id: i64 = 0,
+    /// Mail an outsider sent to a forwarded address, passed on unchanged.
+    /// This server never vouches for its author, so it is not DKIM-signed.
+    third_party: bool = false,
 
     pub fn deinit(self: *QueuedMessage, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -115,7 +128,8 @@ pub const MessageQueue = struct {
                 \\    created_at INTEGER NOT NULL,
                 \\    updated_at INTEGER NOT NULL,
                 \\    error_message TEXT,
-                \\    hosted_user_id INTEGER NOT NULL DEFAULT 0
+                \\    hosted_user_id INTEGER NOT NULL DEFAULT 0,
+                \\    third_party INTEGER NOT NULL DEFAULT 0
                 \\);
                 \\
                 \\CREATE INDEX IF NOT EXISTS idx_queue_status ON message_queue(status);
@@ -124,6 +138,7 @@ pub const MessageQueue = struct {
 
             try db.exec(schema);
             db.exec("ALTER TABLE message_queue ADD COLUMN hosted_user_id INTEGER NOT NULL DEFAULT 0") catch {};
+            db.exec("ALTER TABLE message_queue ADD COLUMN third_party INTEGER NOT NULL DEFAULT 0") catch {};
         }
     }
 
@@ -144,7 +159,7 @@ pub const MessageQueue = struct {
         }
     }
 
-    const queueColumns = "SELECT id,from_addr,to_addr,message_data,status,attempts,max_attempts,next_retry,created_at,updated_at,error_message,hosted_user_id FROM message_queue";
+    const queueColumns = "SELECT id,from_addr,to_addr,message_data,status,attempts,max_attempts,next_retry,created_at,updated_at,error_message,hosted_user_id,third_party FROM message_queue";
 
     fn appendFromDB(self: *MessageQueue, stmt: database.Statement) !void {
         const msg = try self.allocator.create(QueuedMessage);
@@ -174,6 +189,7 @@ pub const MessageQueue = struct {
             .updated_at = stmt.columnInt64(9),
             .error_message = previous_error,
             .hosted_user_id = stmt.columnInt64(11),
+            .third_party = stmt.columnInt64(12) != 0,
         };
         try self.messages.append(self.allocator, msg);
         errdefer _ = self.messages.pop();
@@ -196,8 +212,8 @@ pub const MessageQueue = struct {
             const sql =
                 \\INSERT OR REPLACE INTO message_queue
                 \\(id, from_addr, to_addr, message_data, status, attempts, max_attempts,
-                \\ next_retry, created_at, updated_at, error_message, hosted_user_id)
-                \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                \\ next_retry, created_at, updated_at, error_message, hosted_user_id, third_party)
+                \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ;
 
             var stmt = try db.prepare(sql);
@@ -215,6 +231,7 @@ pub const MessageQueue = struct {
             try stmt.bind(10, msg.updated_at);
             try stmt.bind(11, msg.error_message orelse "");
             try stmt.bind(12, msg.hosted_user_id);
+            try stmt.bind(13, @as(i64, @intFromBool(msg.third_party)));
 
             _ = try stmt.step();
         }
@@ -530,6 +547,8 @@ pub const MessageQueue = struct {
             built = i + 1;
         }
 
+                .hosted_user_id = msg.hosted_user_id,
+                .third_party = msg.third_party,
         return list;
     }
 };
@@ -684,3 +703,12 @@ test "security: queue reload releases every partial allocation" {
     }
     try std.testing.checkAllAllocationFailures(a, allocationFailureLoad, .{&db});
 }
+    try t.expectEqual(default_max_attempts, message.max_attempts);
+    // Nobody signed in to send this, so it must never be signed, and a
+    // restart must not forget that.
+    try t.expect(message.third_party);
+    {
+        var restarted = try MessageQueue.initWithDB(t.allocator, &db);
+        defer restarted.deinit();
+        try t.expect(restarted.messages.items[0].third_party);
+    }

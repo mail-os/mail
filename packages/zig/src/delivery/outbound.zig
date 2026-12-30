@@ -252,7 +252,7 @@ pub fn deliverToRemote(
     var signed: ?[]u8 = null;
     defer if (signed) |s| allocator.free(s);
     var msg = base;
-    if (selectDkimSigner(from)) |signer| {
+    if (if (sign) selectDkimSigner(from) else null) |signer| {
         if (signer.buildHeader(allocator, base, time_compat.timestamp())) |hdr| {
             defer allocator.free(hdr);
             if (std.mem.concat(allocator, u8, &.{ hdr, base })) |combined| {
@@ -288,6 +288,10 @@ fn deliverDirect(
 ) !void {
     // Extract domain from recipient address
     const at_pos = std.mem.indexOf(u8, to, "@") orelse return error.InvalidRecipient;
+    /// Whether this server vouches for the author. False for an outsider's
+    /// message passed on by a forwarding rule: whatever From it carries,
+    /// it must not leave with this server's DKIM signature.
+    sign: bool,
     const domain = to[at_pos + 1 ..];
 
     // Look up ordered MX hosts (RFC 5321 §5.1). Transient DNS failures return

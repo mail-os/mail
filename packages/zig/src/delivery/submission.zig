@@ -273,7 +273,7 @@ pub fn dispatch(a: std.mem.Allocator, cfg: Delivery, from: []const u8, recipient
     for (recipients, remote, errors) |recipient, deliver_remote, local_error| {
         const failure: ?anyerror = if (deliver_remote) blk: {
             if (options.interactive_id) |id| try cfg.db.?.checkpointInteractiveRecipient(id, recipient, .starting, false);
-            outbound.deliverToRemote(a, from, recipient, raw, cfg.hostname, cfg.delivery_method, cfg.ses_region) catch |err| break :blk err;
+            outbound.deliverToRemote(a, from, recipient, raw, cfg.hostname, cfg.delivery_method, cfg.ses_region, true) catch |err| break :blk err;
             if (!recorded_remote) if (hosted_sender) |limits| {
                 recordRemoteSend(cfg.db.?, options.sender.?, limits.user_id);
                 recorded_remote = true;
