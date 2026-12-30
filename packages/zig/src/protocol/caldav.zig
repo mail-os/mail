@@ -18,6 +18,7 @@ const recurrence = @import("icalendar_busy.zig");
 const autoconfig = @import("../api/autoconfig.zig");
 const eas = @import("eas.zig");
 const ews = @import("ews/ews.zig");
+const ascii_compat = @import("ascii-compat");
 const core_config = @import("../core/config.zig");
 const database = @import("../storage/database.zig");
 const client_passwords = @import("../storage/client_passwords.zig");
@@ -1242,9 +1243,7 @@ pub const CalDavSession = struct {
         switch (kind) {
             .event => {
                 try buf.appendSlice(a, "      <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>\n" ++
-                    "      <C:supported-calendar-component-set><C:comp name=\"VEVENT\"/>");
-                if (shared == null) try buf.appendSlice(a, "<C:comp name=\"VTODO\"/>");
-                try buf.appendSlice(a, "</C:supported-calendar-component-set>\n");
+                    "      <C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set>\n");
             },
             .contact => try buf.appendSlice(a, "      <D:resourcetype><D:collection/><CARD:addressbook/></D:resourcetype>\n" ++
                 "      <CARD:supported-address-data><CARD:address-data-type content-type=\"text/vcard\" version=\"3.0\"/></CARD:supported-address-data>\n"),
@@ -1398,6 +1397,9 @@ pub const CalDavSession = struct {
             return self.sendResourceError(err);
         const body = httpBody(request);
         if (std.mem.indexOf(u8, body, "BEGIN:VCALENDAR") == null) return self.sendError(400, "Invalid iCalendar format");
+        // Tasks and journals have no place in the store and would be listed as
+        // events that start when they were uploaded.
+        if (ascii_compat.indexOfIgnoreCase(body, "BEGIN:VEVENT") == null) return self.sendCalDavReportError("403 Forbidden", "supported-calendar-component");
         if (!try self.checkPutContent(config, body)) return;
 
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
