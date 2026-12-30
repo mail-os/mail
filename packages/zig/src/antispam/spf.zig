@@ -382,6 +382,12 @@ fn exchangeWithFallback(primary_server: []const u8, id: u16, query: []const u8, 
                 };
                 return tcp_len;
             }
+            // This server cannot answer (SERVFAIL, REFUSED); another may.
+            const rcode = flags & 0x000F;
+            if (resp_id == id and (rcode == 2 or rcode == 5)) {
+                last_err = error.DNSTemporaryFailure;
+                continue;
+            }
         }
         return rlen;
     }
@@ -420,7 +426,7 @@ fn dnsQuery(
     const rcode: u4 = @truncate(flags & 0x000F);
     switch (rcode) {
         0 => {},
-        2 => return error.DNSTemporaryFailure, // SERVFAIL
+        2, 5 => return error.DNSTemporaryFailure, // SERVFAIL, REFUSED
         3 => return error.DNSNameError, // NXDOMAIN
         else => return error.DNSFormatError,
     }
@@ -714,7 +720,10 @@ pub fn dnsQueryMxRecords(allocator: std.mem.Allocator, name: []const u8) DnsErro
 
 /// Query MX records and resolve each exchange host's A records, appending the
 /// IPv4 addresses to `out`.
-fn dnsQueryMxAddrs(name: []const u8, out: *std.ArrayList([4]u8), allocator: std.mem.Allocator) DnsError!void {
+///
+/// Returns false when some host could not be looked up just now, or time ran
+/// out: a sender missing from `out` may still be one of them.
+fn dnsQueryMxAddrs(name: []const u8, out: *std.ArrayList([4]u8), allocator: std.mem.Allocator, deadline_ms: i64) DnsError!bool {
     const Collector = struct {
         hosts: std.ArrayList([]const u8),
         allocator: std.mem.Allocator,
@@ -751,16 +760,21 @@ fn dnsQueryMxAddrs(name: []const u8, out: *std.ArrayList([4]u8), allocator: std.
     // address lookups; exceeding 10 MX records returns permerror.
     if (collector.hosts.items.len > 10) return error.LookupLimitExceeded;
 
+    var complete = true;
     for (collector.hosts.items) |host| {
-        dnsQueryA(host, out, allocator) catch continue;
+        if (time_compat.milliTimestamp() > deadline_ms) return false;
+        dnsQueryA(host, out, allocator) catch |err| {
+            if (err == error.DNSTimeout or err == error.DNSTemporaryFailure) complete = false;
+        };
     }
+    return complete;
 }
 
 /// Query MX records and resolve each exchange host's AAAA records (capped at 10
 /// exchanges per RFC 7208 §4.6.4).
-fn dnsQueryMxAddrs6(name: []const u8, out: *std.ArrayList([16]u8), allocator: std.mem.Allocator) DnsError!void {
+fn dnsQueryMxAddrs6(name: []const u8, out: *std.ArrayList([16]u8), allocator: std.mem.Allocator, deadline_ms: i64) DnsError!bool {
     const records = dnsQueryMxRecords(allocator, name) catch |err| switch (err) {
-        error.DNSNameError => return,
+        error.DNSNameError => return true,
         else => return err,
     };
     defer {
@@ -768,9 +782,14 @@ fn dnsQueryMxAddrs6(name: []const u8, out: *std.ArrayList([16]u8), allocator: st
         allocator.free(records);
     }
     if (records.len > 10) return error.LookupLimitExceeded;
+    var complete = true;
     for (records) |rec| {
-        dnsQueryAAAA(rec.host, out, allocator) catch continue;
+        if (time_compat.milliTimestamp() > deadline_ms) return false;
+        dnsQueryAAAA(rec.host, out, allocator) catch |err| {
+            if (err == error.DNSTimeout or err == error.DNSTemporaryFailure) complete = false;
+        };
     }
+    return complete;
 }
 
 // =============================================================================
@@ -859,13 +878,17 @@ pub const SPFResult = enum {
 /// SPF validator for incoming mail (RFC 7208)
 pub const SPFValidator = struct {
     allocator: std.mem.Allocator,
-    dns_timeout_ms: u32,
+    /// The sender being checked, for macros. Set by `validate`.
+    sender: []const u8 = "",
+    helo: []const u8 = "",
+    deadline_ms: i64 = std.math.maxInt(i64),
+
+    /// A record can ask for over a hundred lookups, each as slow as the
+    /// sender's name servers like. RFC 7208 §4.6.4 suggests 20 seconds.
+    const time_limit_ms = 20_000;
 
     pub fn init(allocator: std.mem.Allocator) SPFValidator {
-        return .{
-            .allocator = allocator,
-            .dns_timeout_ms = 5000,
-        };
+        return .{ .allocator = allocator };
     }
 
     /// Validate SPF for a given sender and IP
@@ -883,6 +906,10 @@ pub const SPFValidator = struct {
             break :blk helo_domain;
         };
 
+        self.sender = mail_from;
+        self.helo = helo_domain;
+        self.deadline_ms = time_compat.milliTimestamp() + time_limit_ms;
+
         // DNS lookup budget (RFC 7208 §4.6.4): max 10 mechanism lookups, max 2 void lookups.
         var lookups: u32 = 0;
         var void_lookups: u32 = 0;
@@ -895,6 +922,7 @@ pub const SPFValidator = struct {
     /// check_host() per RFC 7208 §4: query the SPF record for `domain` and
     /// evaluate its mechanisms against `ip_addr`.
     fn checkHost(self: *SPFValidator, domain: []const u8, ip_addr: []const u8, lookups: *u32, void_lookups: *u32) !SPFResult {
+        if (time_compat.milliTimestamp() > self.deadline_ms) return error.DNSTemporaryFailure;
         const spf_record = dnsQueryTxt(self.allocator, domain, "v=spf1") catch |err| switch (err) {
             // Genuine DNS transient failures => SPF temperror; multiple SPF
             // records => permerror (RFC 7208 §4.5); NXDOMAIN/no answer => none.
@@ -963,7 +991,9 @@ pub const SPFValidator = struct {
             if (redirect_target) |target| {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
-                const redir = try self.checkHost(target, ip_addr, lookups, void_lookups);
+                const name = try self.expand(target, ip_addr, domain);
+                defer self.allocator.free(name);
+                const redir = try self.checkHost(name, ip_addr, lookups, void_lookups);
                 // RFC 7208 §6.1: if the redirect target has no SPF record, return permerror.
                 return if (redir == .none) .permerror else redir;
             }
@@ -1016,7 +1046,8 @@ pub const SPFValidator = struct {
             } else if (std.ascii.startsWithIgnoreCase(mech, "include:")) {
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
-                const inc_domain = mech["include:".len..];
+                const inc_domain = try self.expand(mech["include:".len..], ip_addr, domain);
+                defer self.allocator.free(inc_domain);
                 const inc_result = try self.checkHost(inc_domain, ip_addr, lookups, void_lookups);
                 // RFC 7208 §5.2: propagate temperror/permerror/none; only pass matches.
                 switch (inc_result) {
@@ -1025,8 +1056,15 @@ pub const SPFValidator = struct {
                     .permerror, .none => return error.InvalidSPF,
                     .fail, .softfail, .neutral => break :blk false,
                 }
-            } else if (std.ascii.eqlIgnoreCase(mech, "ptr") or std.ascii.startsWithIgnoreCase(mech, "ptr:") or std.ascii.startsWithIgnoreCase(mech, "exists:")) {
-                // Recognized RFC 7208 mechanisms not supported locally (count toward lookup limit).
+            } else if (std.ascii.startsWithIgnoreCase(mech, "exists:")) {
+                lookups.* += 1;
+                if (lookups.* > 10) return error.LookupLimitExceeded;
+                if (time_compat.milliTimestamp() > self.deadline_ms) return error.DNSTemporaryFailure;
+                const name = try self.expand(mech["exists:".len..], ip_addr, domain);
+                defer self.allocator.free(name);
+                break :blk try self.nameExists(name, void_lookups);
+            } else if (std.ascii.eqlIgnoreCase(mech, "ptr") or std.ascii.startsWithIgnoreCase(mech, "ptr:")) {
+                // Deprecated (RFC 7208 §5.5) and never matched here; counts toward the lookup limit.
                 lookups.* += 1;
                 if (lookups.* > 10) return error.LookupLimitExceeded;
                 break :blk false;
@@ -1048,6 +1086,108 @@ pub const SPFValidator = struct {
             '?' => .neutral,
             else => .neutral,
         };
+    }
+
+    fn nameExists(self: *SPFValidator, name: []const u8, void_lookups: *u32) !bool {
+        // Always an A lookup, also for an IPv6 sender (RFC 7208 §5.7).
+        var found: std.ArrayList([4]u8) = .empty;
+        defer found.deinit(self.allocator);
+        dnsQueryA(name, &found, self.allocator) catch |err| switch (err) {
+            error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+        if (found.items.len != 0) return true;
+        void_lookups.* += 1;
+        if (void_lookups.* > 2) return error.LookupLimitExceeded;
+        return false;
+    }
+
+    /// Replace the macros in a domain name (RFC 7208 §7), such as the
+    /// `%{ir}.%{v}.%{d}` that large senders publish. Caller owns the result.
+    fn expand(self: *SPFValidator, spec: []const u8, ip_addr: []const u8, domain: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        var rest = spec;
+        while (std.mem.indexOfScalar(u8, rest, '%')) |percent| {
+            try out.appendSlice(self.allocator, rest[0..percent]);
+            rest = rest[percent + 1 ..];
+            if (rest.len == 0) return error.InvalidSPF;
+            switch (rest[0]) {
+                '%' => try out.append(self.allocator, '%'),
+                '_' => try out.append(self.allocator, ' '),
+                '-' => try out.appendSlice(self.allocator, "%20"),
+                '{' => {
+                    const close = std.mem.indexOfScalar(u8, rest, '}') orelse return error.InvalidSPF;
+                    if (close < 2) return error.InvalidSPF;
+                    try self.expandMacro(&out, rest[1..close], ip_addr, domain);
+                    rest = rest[close + 1 ..];
+                    continue;
+                },
+                else => return error.InvalidSPF,
+            }
+            rest = rest[1..];
+        }
+        try out.appendSlice(self.allocator, rest);
+        // A name that grew past the DNS limit loses labels from the left.
+        while (out.items.len > 253) {
+            const dot = std.mem.indexOfScalar(u8, out.items, '.') orelse return error.InvalidSPF;
+            out.replaceRangeAssumeCapacity(0, dot + 1, "");
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    fn expandMacro(self: *SPFValidator, out: *std.ArrayList(u8), macro: []const u8, ip_addr: []const u8, domain: []const u8) !void {
+        const at = std.mem.lastIndexOfScalar(u8, self.sender, '@');
+        const client6 = parseIp6(ip_addr);
+        // An IPv4 client on a dual-stack socket arrives as ::ffff:a.b.c.d.
+        const mapped = client6 != null and std.mem.eql(u8, client6.?[0..12], &(@as([10]u8, @splat(0)) ++ [_]u8{ 0xff, 0xff }));
+        var ip_buf: [64]u8 = undefined;
+        const ip: []const u8 = if (client6) |bytes| blk: {
+            if (mapped) break :blk try std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ bytes[12], bytes[13], bytes[14], bytes[15] });
+            const digits = std.fmt.bytesToHex(bytes, .lower);
+            for (digits, 0..) |digit, i| {
+                ip_buf[i * 2] = digit;
+                ip_buf[i * 2 + 1] = '.';
+            }
+            break :blk ip_buf[0..63];
+        } else ip_addr;
+        var sender_buf: [512]u8 = undefined;
+        const value: []const u8 = switch (std.ascii.toLower(macro[0])) {
+            's' => if (at != null) self.sender else try std.fmt.bufPrint(&sender_buf, "postmaster@{s}", .{self.helo}),
+            'l' => if (at) |i| self.sender[0..i] else "postmaster",
+            'o' => if (at) |i| self.sender[i + 1 ..] else self.helo,
+            'd' => domain,
+            'i' => ip,
+            'v' => if (client6 != null and !mapped) "ip6" else "in-addr",
+            'h' => self.helo,
+            // The validated name of the client. RFC 7208 §5.5 advises against
+            // looking it up, and names this as the answer when there is none.
+            'p' => "unknown",
+            else => return error.InvalidSPF,
+        };
+
+        // Transformers: how many labels to keep, whether to reverse, and
+        // which characters separate labels.
+        var i: usize = 1;
+        while (i < macro.len and std.ascii.isDigit(macro[i])) i += 1;
+        const keep: usize = if (i == 1) std.math.maxInt(usize) else std.fmt.parseInt(usize, macro[1..i], 10) catch return error.InvalidSPF;
+        if (keep == 0) return error.InvalidSPF;
+        const reverse = i < macro.len and std.ascii.toLower(macro[i]) == 'r';
+        if (reverse) i += 1;
+        const separators = if (i < macro.len) macro[i..] else ".";
+        for (separators) |c| if (std.mem.indexOfScalar(u8, ".-+,/_=", c) == null) return error.InvalidSPF;
+
+        var labels: std.ArrayList([]const u8) = .empty;
+        defer labels.deinit(self.allocator);
+        var parts = std.mem.splitAny(u8, value, separators);
+        while (parts.next()) |label| try labels.append(self.allocator, label);
+        if (reverse) std.mem.reverse([]const u8, labels.items);
+        const first = labels.items.len -| keep;
+        for (labels.items[first..], 0..) |label, n| {
+            if (n != 0) try out.append(self.allocator, '.');
+            try out.appendSlice(self.allocator, label);
+        }
     }
 
     /// Parse optional `/v4`, `//v6`, or `/v4//v6` dual-CIDR suffixes and target
@@ -1077,7 +1217,11 @@ pub const SPFValidator = struct {
     }
 
     fn matchA(self: *SPFValidator, mech: []const u8, ip_addr: []const u8, domain: []const u8, void_lookups: *u32) !bool {
-        const spec = try parseDomainSpec(mech, 1, domain); // "a".len == 1
+        if (time_compat.milliTimestamp() > self.deadline_ms) return error.DNSTemporaryFailure;
+        var spec = try parseDomainSpec(mech, 1, domain); // "a".len == 1
+        const target = try self.expand(spec.domain, ip_addr, domain);
+        defer self.allocator.free(target);
+        spec.domain = target;
         if (parseIp6(ip_addr)) |client6| {
             var addrs6: std.ArrayList([16]u8) = .empty;
             defer addrs6.deinit(self.allocator);
@@ -1107,35 +1251,41 @@ pub const SPFValidator = struct {
     }
 
     fn matchMX(self: *SPFValidator, mech: []const u8, ip_addr: []const u8, domain: []const u8, void_lookups: *u32) !bool {
-        const spec = try parseDomainSpec(mech, 2, domain); // "mx".len == 2
+        if (time_compat.milliTimestamp() > self.deadline_ms) return error.DNSTemporaryFailure;
+        var spec = try parseDomainSpec(mech, 2, domain); // "mx".len == 2
+        const target = try self.expand(spec.domain, ip_addr, domain);
+        defer self.allocator.free(target);
+        spec.domain = target;
         if (parseIp6(ip_addr)) |client6| {
             var addrs6: std.ArrayList([16]u8) = .empty;
             defer addrs6.deinit(self.allocator);
-            dnsQueryMxAddrs6(spec.domain, &addrs6, self.allocator) catch |err| switch (err) {
+            const complete = dnsQueryMxAddrs6(spec.domain, &addrs6, self.allocator, self.deadline_ms) catch |err| switch (err) {
                 error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
                 error.LookupLimitExceeded => return error.LookupLimitExceeded,
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return false,
             };
-            if (addrs6.items.len == 0) {
+            if (addrs6.items.len == 0 and complete) {
                 void_lookups.* += 1;
                 if (void_lookups.* > 2) return error.LookupLimitExceeded;
             }
-            return matchAnyAddr6(client6, addrs6.items, spec.prefix6);
+            if (matchAnyAddr6(client6, addrs6.items, spec.prefix6)) return true;
+            return if (complete) false else error.DNSTemporaryFailure;
         }
         var addrs: std.ArrayList([4]u8) = .empty;
         defer addrs.deinit(self.allocator);
-        dnsQueryMxAddrs(spec.domain, &addrs, self.allocator) catch |err| switch (err) {
+        const complete = dnsQueryMxAddrs(spec.domain, &addrs, self.allocator, self.deadline_ms) catch |err| switch (err) {
             error.DNSTimeout, error.DNSTemporaryFailure => return error.DNSTemporaryFailure,
             error.LookupLimitExceeded => return error.LookupLimitExceeded,
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
-        if (addrs.items.len == 0) {
+        if (addrs.items.len == 0 and complete) {
             void_lookups.* += 1;
             if (void_lookups.* > 2) return error.LookupLimitExceeded;
         }
-        return self.matchAnyAddr(ip_addr, addrs.items, spec.prefix4);
+        if (self.matchAnyAddr(ip_addr, addrs.items, spec.prefix4)) return true;
+        return if (complete) false else error.DNSTemporaryFailure;
     }
 
     fn matchAnyAddr6(addr_bytes: [16]u8, nets: []const [16]u8, prefix_len: u8) bool {
@@ -1291,6 +1441,47 @@ pub const SPFRecordBuilder = struct {
         return try record.toOwnedSlice(self.allocator);
     }
 };
+
+test "SPF macros expand as RFC 7208 section 7.4 shows" {
+    const t = std.testing;
+    var v = SPFValidator.init(t.allocator);
+    v.sender = "strong-bad@email.example.com";
+    v.helo = "mx.example.org";
+    const cases = [_][3][]const u8{
+        .{ "%{s}", "192.0.2.3", "strong-bad@email.example.com" },
+        .{ "%{o}", "192.0.2.3", "email.example.com" },
+        .{ "%{d4}", "192.0.2.3", "email.example.com" },
+        .{ "%{d2}", "192.0.2.3", "example.com" },
+        .{ "%{dr}", "192.0.2.3", "com.example.email" },
+        .{ "%{d2r}", "192.0.2.3", "example.email" },
+        .{ "%{l-}", "192.0.2.3", "strong.bad" },
+        .{ "%{lr-}", "192.0.2.3", "bad.strong" },
+        .{ "%{ir}.%{v}._spf.%{d2}", "192.0.2.3", "3.2.0.192.in-addr._spf.example.com" },
+        .{ "%{ir}.%{v}._spf.%{d2}", "::ffff:192.0.2.3", "3.2.0.192.in-addr._spf.example.com" },
+        .{ "%{ir}.%{v}._spf.%{d2}", "2001:db8::cb01", "1.0.b.c.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6._spf.example.com" },
+        .{ "spf.%{h}", "192.0.2.3", "spf.mx.example.org" },
+        .{ "plain.example.com", "192.0.2.3", "plain.example.com" },
+    };
+    for (cases) |case| {
+        const got = try v.expand(case[0], case[1], "email.example.com");
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(case[2], got);
+    }
+    for ([_][]const u8{ "%", "%{", "%{}", "%{x}", "%{d0}", "%{d2!}", "%a" }) |bad|
+        try t.expectError(error.InvalidSPF, v.expand(bad, "192.0.2.3", "example.com"));
+    const long = try v.expand("%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}.%{d}", "192.0.2.3", "email.example.com");
+    defer t.allocator.free(long);
+    try t.expect(long.len <= 253 and std.mem.endsWith(u8, long, ".email.example.com"));
+}
+
+test "SPF gives up as a temporary error once time runs out" {
+    var v = SPFValidator.init(std.testing.allocator);
+    v.deadline_ms = 0;
+    var lookups: u32 = 0;
+    var voids: u32 = 0;
+    try std.testing.expectError(error.DNSTemporaryFailure, v.checkHost("example.com", "192.0.2.3", &lookups, &voids));
+    try std.testing.expectError(error.DNSTemporaryFailure, v.evaluateSPF("v=spf1 mx -all", "192.0.2.3", "example.com", &lookups, &voids));
+}
 
 test "SPF result conversion" {
     const testing = std.testing;
