@@ -295,7 +295,9 @@ pub const Database = struct {
         const path_z = try allocator.dupeSentinel(u8, db_path, 0);
         defer allocator.free(path_z);
 
-        const rc = sqlite.sqlite3_open_v2(path_z.ptr, &db, flags, null);
+        // One connection serves every thread. The bundled SQLite allows that by
+        // default; the one that comes with macOS has to be asked.
+        const rc = sqlite.sqlite3_open_v2(path_z.ptr, &db, flags | sqlite.SQLITE_OPEN_FULLMUTEX, null);
         if (rc != sqlite.SQLITE_OK) {
             if (db) |d| {
                 _ = sqlite.sqlite3_close(d);
