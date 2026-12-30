@@ -18,8 +18,8 @@ FIXTURE = runpy.run_path(str(Path(__file__).with_name("test-hosted-limits.py")))
 INVALID_STATE = "ErrorInvalidSyncStateData"
 
 
-def exchange(test, owner, operation, body, expected="NoError"):
-    status, _, raw = test.ews(owner, f"<m:{operation}>{body}</m:{operation}>", full_login=True)
+def exchange(test, owner, operation, body, expected="NoError", attributes=""):
+    status, _, raw = test.ews(owner, f"<m:{operation}{attributes}>{body}</m:{operation}>", full_login=True)
     assert status == 200, (status, raw)
     reply = ET.fromstring(raw).find(f".//{{*}}{operation}ResponseMessage")
     assert reply is not None and reply.findtext("{*}ResponseCode") == expected, raw
@@ -214,6 +214,60 @@ def test_calendar_and_contacts(test):
             assert sync(test, owner, cursor, folder=folder)[1:] == (True, [("Delete", item_id, None)])
 
 
+def test_message_changes(test):
+    with test.daemon():
+        owner = test.provision("ews-changes")
+
+        def listed(folder):
+            _, last, changes = sync(test, owner, folder=folder)
+            assert last and all(kind == "Create" for kind, _, _ in changes), changes
+            return [item for _, item, _ in changes]
+
+        def ids(item):
+            return f"<m:ItemIds><t:ItemId Id={quoteattr(item)}/></m:ItemIds>"
+
+        def update(item, field, value, expected="NoError"):
+            return exchange(test, owner, "UpdateItem",
+                            f"<m:ItemChanges><t:ItemChange><t:ItemId Id={quoteattr(item)}/><t:Updates><t:SetItemField>"
+                            f'<t:FieldURI FieldURI="{field}"/><t:Message>{value}</t:Message>'
+                            "</t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>", expected,
+                            ' MessageDisposition="SaveOnly" ConflictResolution="AutoResolve"')
+
+        def move(item, folder, expected="NoError"):
+            return exchange(test, owner, "MoveItem",
+                            f'<m:ToFolderId><t:DistinguishedFolderId Id="{folder}"/></m:ToFolderId>{ids(item)}', expected)
+
+        def read(item):
+            return exchange(test, owner, "GetItem", ids(item)).findtext(".//{*}IsRead")
+
+        with test.imap(owner) as imap:
+            for subject in ("kept", "filed", "removed"):
+                append(imap, subject)
+        by_subject = {subject_for(test, owner, item): item for item in listed("inbox")}
+        kept = by_subject["kept"]
+
+        for value in ("true", "false", "true"):
+            assert update(kept, "message:IsRead", f"<t:IsRead>{value}</t:IsRead>").find(".//{*}ItemId").get("Id") == kept
+            assert read(kept) == value
+        # What cannot be changed is refused, not accepted and dropped.
+        update(kept, "item:Subject", "<t:Subject>Edited</t:Subject>", "ErrorInvalidPropertySet")
+        update("inbox:missing.eml", "message:IsRead", "<t:IsRead>true</t:IsRead>", "ErrorItemNotFound")
+        assert subject_for(test, owner, kept) == "kept" and read(kept) == "true"
+        exchange(test, owner, "CopyItem", ids(kept), "ErrorInvalidOperation")
+
+        # Deleting to Deleted Items keeps the message; deleting it there does not.
+        exchange(test, owner, "DeleteItem", ids(by_subject["filed"]), attributes=' DeleteType="MoveToDeletedItems"')
+        trashed, = listed("deleteditems")
+        assert subject_for(test, owner, trashed) == "filed" and by_subject["filed"] not in listed("inbox")
+        restored = move(trashed, "inbox").find(".//{*}ItemId").get("Id")
+        assert listed("deleteditems") == [] and subject_for(test, owner, restored) == "filed"
+        move(restored, "nowhere", "ErrorToFolderNotFound")
+        move(restored, "calendar", "ErrorInvalidOperation")
+        assert restored in listed("inbox")
+        exchange(test, owner, "DeleteItem", ids(by_subject["removed"]), attributes=' DeleteType="HardDelete"')
+        assert listed("deleteditems") == [] and len(listed("inbox")) == 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: Path(path).resolve())
@@ -223,7 +277,8 @@ def main():
         test_changes(test)
         test_paging(test)
         test_calendar_and_contacts(test)
-    print("EWS item sync: replacement, retry, restart, flags, move, isolation, 512-change paging, scan errors, cursor retention, calendar, and contacts passed over HTTPS")
+        test_message_changes(test)
+    print("EWS item sync: replacement, retry, restart, flags, move, isolation, 512-change paging, scan errors, cursor retention, calendar, contacts, read state, moves, and deletes passed over HTTPS")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ const snapshots = @import("../../api/webmail_snapshots.zig");
 const durable_maildir = @import("../../core/durable_maildir.zig");
 const ews_drafts = @import("../../delivery/ews_drafts.zig");
 const maildir_path = @import("../../core/maildir_path.zig");
+const maildir_keywords = @import("../../storage/maildir_keywords.zig");
+const imap = @import("../imap.zig");
 const maildir_index = @import("../../search/maildir_index.zig");
 const config = @import("../../core/config.zig");
 
@@ -149,11 +151,24 @@ pub fn handleSoap(ctx: *Context, soap: []const u8) !Response {
     if (std.mem.eql(u8, op, "DeleteAttachment")) return attachmentOperation(ctx, soap, "DeleteAttachment");
     if (std.mem.eql(u8, op, "SendItem")) return sendItem(ctx, soap);
     if (std.mem.eql(u8, op, "DeleteItem")) return deleteItem(ctx, soap);
+    if (std.mem.eql(u8, op, "UpdateItem")) return updateItem(ctx, soap);
+    if (std.mem.eql(u8, op, "MoveItem")) return moveItem(ctx, soap);
     if (std.mem.eql(u8, op, "FindFolder")) return findFolder(ctx, soap);
     if (std.mem.eql(u8, op, "FindItem")) return findItem(ctx, soap);
     if (std.mem.eql(u8, op, "GetUserConfiguration")) return userConfigurationFault(ctx);
     if (std.mem.eql(u8, op, "GetUserOofSettings")) return oofSettings(ctx);
     if (std.mem.eql(u8, op, "Subscribe")) return subscribe(ctx);
+
+    // A change that is not supported has to fail: a client told otherwise
+    // shows its user an edit the server never made.
+    inline for (.{
+        "CopyItem",           "CreateFolder",            "CreateFolderPath", "UpdateFolder",            "MoveFolder",
+        "CopyFolder",         "DeleteFolder",            "EmptyFolder",      "MarkAllItemsAsRead",      "MarkAsJunk",
+        "ArchiveItem",        "CreateManagedFolder",     "UploadItems",      "CreateUserConfiguration", "UpdateUserConfiguration",
+        "SetUserOofSettings", "DeleteUserConfiguration",
+    }) |write| {
+        if (std.mem.eql(u8, op, write)) return mailResult(ctx, ctx.allocator, write, error.UnsupportedOperation);
+    }
 
     // Unknown/unimplemented: a soft success keeps setup probing rather than
     // erroring the account, while the request log tells us what to implement.
@@ -1044,6 +1059,9 @@ fn appendMailResult(a: std.mem.Allocator, buf: *std.ArrayList(u8), comptime op: 
             error.InvalidAttachmentId => .{ "ErrorInvalidAttachmentId", "The attachment could not be found." },
             error.UnsupportedAttachment => .{ "ErrorInvalidOperation", "This operation supports file attachments on mail drafts." },
             error.ManagedDraft => .{ "ErrorInvalidOperation", "Open this webmail draft in webmail to change its attachments." },
+            error.UnsupportedOperation => .{ "ErrorInvalidOperation", "This server does not support this change." },
+            error.UnsupportedProperty => .{ "ErrorInvalidPropertySet", "Only the read state of a message can be changed." },
+            error.FolderNotFound => .{ "ErrorToFolderNotFound", "The destination folder could not be found." },
             error.UnsupportedItem => .{ "ErrorInvalidOperation", "This operation does not support the requested item type." },
             error.StaleSource => .{ "ErrorIrresolvableConflict", "The original message changed. Retrieve its current change key and retry." },
             error.StaleDraft, error.Conflict => .{ "ErrorIrresolvableConflict", "The draft changed or is queued for sending. Retrieve its current change key and retry." },
@@ -1804,8 +1822,147 @@ fn deleteMailFile(a: std.mem.Allocator, ctx: *Context, mailbox: []const u8, base
     return false;
 }
 
-/// Resolve one DeleteItem ItemId to the right backing store and delete it.
-fn deleteOne(ctx: *Context, a: std.mem.Allocator, id: []const u8) bool {
+const MailItem = struct { folder: FolderDef, mailbox: []const u8, base: []const u8 };
+
+fn mailItem(a: std.mem.Allocator, element: xml.Element) !MailItem {
+    const id = try xmlUnescape(a, element.attribute("Id") orelse return error.InvalidXml);
+    const colon = std.mem.indexOfScalar(u8, id, ':') orelse return error.ItemNotFound;
+    const folder = folderById(id[0..colon]) orelse return error.ItemNotFound;
+    const base = id[colon + 1 ..];
+    maildir_path.validate(base) catch return error.ItemNotFound;
+    return .{ .folder = folder, .mailbox = folder.mailbox orelse return error.UnsupportedItem, .base = base };
+}
+
+/// Called under the mailbox lock.
+fn locateMail(a: std.mem.Allocator, ctx: *Context, item: MailItem) !webmail_maildir.FileRef {
+    for (try mailboxDirs(a, ctx, item.mailbox)) |dir| {
+        const files = fs_compat.listEmlFiles(a, dir) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        for (files) |name| if (std.mem.eql(u8, maildirBaseName(name), item.base)) return .{ .dir = dir, .name = name };
+    }
+    return error.ItemNotFound;
+}
+
+/// Files the message in another folder and returns the item's new id.
+fn moveMail(a: std.mem.Allocator, ctx: *Context, item: MailItem, destination: FolderDef) ![]const u8 {
+    const mailbox = destination.mailbox orelse return error.UnsupportedItem;
+    ctx.db.lockMailboxes();
+    defer ctx.db.unlockMailboxes();
+    const file = try locateMail(a, ctx, item);
+    if (!std.mem.eql(u8, item.mailbox, mailbox)) {
+        const dirs = try mailboxDirs(a, ctx, mailbox);
+        _ = try ctx.db.getOrCreateMailbox(ctx.username, mailbox);
+        const short_root = !std.mem.eql(u8, ctx.local_part, ctx.username);
+        _ = try webmail_maildir.moveResolvedFileLocked(a, ctx.db, ctx.username, item.mailbox, file, mailbox, dirs, null, short_root);
+    }
+    return std.fmt.allocPrint(a, "{s}:{s}", .{ destination.id, item.base });
+}
+
+fn setMailRead(a: std.mem.Allocator, ctx: *Context, item: MailItem, read: bool) !void {
+    ctx.db.lockMailboxes();
+    defer ctx.db.unlockMailboxes();
+    const file = try locateMail(a, ctx, item);
+    var flags = imap.MaildirFlags.fromFilename(file.name);
+    if (flags.seen == read) return;
+    flags.seen = read;
+    var suffix: [maildir_keywords.suffix_capacity]u8 = undefined;
+    const from = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ file.dir, file.name }, 0);
+    const to = try std.fmt.allocPrintSentinel(a, "{s}/{s}{s}", .{ file.dir, item.base, flags.toSuffix(&suffix) }, 0);
+    if (std.c.rename(from.ptr, to.ptr) != 0) return error.WriteFailed;
+}
+
+/// UpdateItem: a message's read state. Anything else is refused, including
+/// when it comes together with a read state, so no change is half made.
+fn updateItem(ctx: *Context, soap: []const u8) !Response {
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = xml.operation(soap, "UpdateItem") catch |err| return mailResult(ctx, a, "UpdateItem", err);
+    const changes = (request.child("ItemChanges") catch |err| return mailResult(ctx, a, "UpdateItem", err)) orelse
+        return mailResult(ctx, a, "UpdateItem", error.InvalidXml);
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "<m:UpdateItemResponse><m:ResponseMessages>");
+    var children = changes.children();
+    var count: usize = 0;
+    while (children.next() catch |err| return mailResult(ctx, a, "UpdateItem", err)) |change| : (count += 1) {
+        const id = updateOne(a, ctx, change) catch |err| {
+            try appendMailResult(a, &buf, "UpdateItem", err);
+            continue;
+        };
+        try buf.print(a,
+            \\<m:UpdateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{s}" ChangeKey="ck0"/></t:Message></m:Items><m:ConflictResults><t:Count>0</t:Count></m:ConflictResults></m:UpdateItemResponseMessage>
+        , .{xmlEscape(a, id)});
+    }
+    if (count == 0) try appendMailResult(a, &buf, "UpdateItem", error.ItemNotFound);
+    try buf.appendSlice(a, "</m:ResponseMessages></m:UpdateItemResponse>");
+    return .{ .body = try envelope(ctx.allocator, buf.items) };
+}
+
+fn updateOne(a: std.mem.Allocator, ctx: *Context, change: xml.Element) ![]const u8 {
+    const element = (try change.child("ItemId")) orelse return error.InvalidXml;
+    const item = try mailItem(a, element);
+    const updates = (try change.child("Updates")) orelse return error.InvalidXml;
+    var read: ?bool = null;
+    var fields = updates.children();
+    while (try fields.next()) |field| {
+        const uri = ((try field.child("FieldURI")) orelse return error.UnsupportedProperty).attribute("FieldURI") orelse return error.InvalidXml;
+        if (!std.mem.eql(u8, field.name, "SetItemField") or !std.mem.eql(u8, uri, "message:IsRead")) return error.UnsupportedProperty;
+        const message = (try field.child("Message")) orelse return error.InvalidXml;
+        const value = std.mem.trim(u8, ((try message.child("IsRead")) orelse return error.InvalidXml).content, " \t\r\n");
+        read = if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "1"))
+            true
+        else if (std.mem.eql(u8, value, "false") or std.mem.eql(u8, value, "0"))
+            false
+        else
+            return error.InvalidXml;
+    }
+    try setMailRead(a, ctx, item, read orelse return error.InvalidXml);
+    return std.fmt.allocPrint(a, "{s}:{s}", .{ item.folder.id, item.base });
+}
+
+fn moveItem(ctx: *Context, soap: []const u8) !Response {
+    var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = xml.operation(soap, "MoveItem") catch |err| return mailResult(ctx, a, "MoveItem", err);
+    const destination = destinationFolder(a, request) catch |err| return mailResult(ctx, a, "MoveItem", err);
+    const items = (request.child("ItemIds") catch |err| return mailResult(ctx, a, "MoveItem", err)) orelse
+        return mailResult(ctx, a, "MoveItem", error.InvalidXml);
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "<m:MoveItemResponse><m:ResponseMessages>");
+    var children = items.children();
+    var count: usize = 0;
+    while (children.next() catch |err| return mailResult(ctx, a, "MoveItem", err)) |element| : (count += 1) {
+        const id = moveOne(a, ctx, element, destination) catch |err| {
+            try appendMailResult(a, &buf, "MoveItem", err);
+            continue;
+        };
+        try buf.print(a,
+            \\<m:MoveItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items><t:Message><t:ItemId Id="{s}" ChangeKey="ck0"/></t:Message></m:Items></m:MoveItemResponseMessage>
+        , .{xmlEscape(a, id)});
+    }
+    if (count == 0) try appendMailResult(a, &buf, "MoveItem", error.ItemNotFound);
+    try buf.appendSlice(a, "</m:ResponseMessages></m:MoveItemResponse>");
+    return .{ .body = try envelope(ctx.allocator, buf.items) };
+}
+
+fn moveOne(a: std.mem.Allocator, ctx: *Context, element: xml.Element, destination: FolderDef) ![]const u8 {
+    return moveMail(a, ctx, try mailItem(a, element), destination);
+}
+
+fn destinationFolder(a: std.mem.Allocator, request: xml.Element) !FolderDef {
+    const target = (try request.child("ToFolderId")) orelse return error.InvalidXml;
+    var children = target.children();
+    const folder = (try children.next()) orelse return error.InvalidXml;
+    const id = try xmlUnescape(a, folder.attribute("Id") orelse return error.InvalidXml);
+    return folderById(id) orelse error.FolderNotFound;
+}
+
+/// Resolve one DeleteItem ItemId to the right backing store and delete it, or
+/// file a message under Deleted Items when that is what was asked for.
+fn deleteOne(ctx: *Context, a: std.mem.Allocator, id: []const u8, keep: bool) bool {
     const colon = std.mem.indexOfScalar(u8, id, ':') orelse return false;
     const folder = folderById(id[0..colon]) orelse return false;
     const rest = id[colon + 1 ..];
@@ -1822,6 +1979,14 @@ fn deleteOne(ctx: *Context, a: std.mem.Allocator, id: []const u8) bool {
         },
         .mail => {
             const mailbox = folder.mailbox orelse return false;
+            if (keep and !std.mem.eql(u8, mailbox, "Trash")) {
+                maildir_path.validate(rest) catch return false;
+                _ = moveMail(a, ctx, .{ .folder = folder, .mailbox = mailbox, .base = rest }, folderById("deleteditems").?) catch |err| {
+                    logger.warn("EWS DeleteItem could not move a message to Deleted Items: {}", .{err});
+                    return false;
+                };
+                return true;
+            }
             return deleteMailFile(a, ctx, mailbox, rest);
         },
     }
@@ -1838,6 +2003,7 @@ fn deleteItem(ctx: *Context, soap: []const u8) !Response {
     const request = xml.operation(soap, "DeleteItem") catch |err| return mailResult(ctx, a, "DeleteItem", err);
     const items_el = (request.child("ItemIds") catch |err| return mailResult(ctx, a, "DeleteItem", err)) orelse
         return mailResult(ctx, a, "DeleteItem", error.InvalidXml);
+    const keep = std.mem.eql(u8, request.attribute("DeleteType") orelse "", "MoveToDeletedItems");
 
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(a);
@@ -1849,7 +2015,7 @@ fn deleteItem(ctx: *Context, soap: []const u8) !Response {
         const raw_id = item.attribute("Id") orelse continue;
         const id = xmlUnescape(aa, raw_id) catch continue;
         n += 1;
-        if (deleteOne(ctx, aa, id)) {
+        if (deleteOne(ctx, aa, id, keep)) {
             try buf.appendSlice(a, "<m:DeleteItemResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode></m:DeleteItemResponseMessage>");
         } else {
             try buf.appendSlice(a, "<m:DeleteItemResponseMessage ResponseClass=\"Error\"><m:MessageText>Item not found</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode></m:DeleteItemResponseMessage>");
