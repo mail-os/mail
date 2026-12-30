@@ -58,7 +58,7 @@ pub const Signer = struct {
         // --- signed headers (relaxed), in order, only those present ---
         // RFC 6376 §5.4: From MUST be signed.
         if (findHeaderValue(header_block, "from") == null) return error.MissingFromHeader;
-        const want = [_][]const u8{ "from", "to", "cc", "subject", "date", "message-id", "mime-version", "content-type" };
+        const want = [_][]const u8{ "from", "to", "cc", "subject", "date", "message-id", "mime-version", "content-type", "reply-to", "in-reply-to", "references", "list-unsubscribe", "list-unsubscribe-post" };
         var h_list = std.ArrayList(u8).empty;
         defer h_list.deinit(allocator);
         var signed_canon = std.ArrayList(u8).empty;
