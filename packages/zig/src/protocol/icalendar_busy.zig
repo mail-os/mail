@@ -96,6 +96,42 @@ test "combined busy periods preserve each calendar's floating time zone" {
     }, periods);
 }
 
+test "a series that began long ago costs no more than a new one" {
+    const t = std.testing;
+    const Case = struct { rule: []const u8, start: []const u8, hit: []const u8 };
+    for ([_]Case{
+        .{ .rule = "FREQ=YEARLY", .start = "16040229", .hit = "20280229" },
+        .{ .rule = "FREQ=YEARLY;INTERVAL=3", .start = "19500614", .hit = "20280614" },
+        .{ .rule = "FREQ=MONTHLY;BYDAY=2TU", .start = "19700113", .hit = "20281114" },
+        .{ .rule = "FREQ=MONTHLY;INTERVAL=5;BYMONTHDAY=-1", .start = "20200131", .hit = "20281031" },
+        .{ .rule = "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE", .start = "20180101", .hit = "20281108" },
+        .{ .rule = "FREQ=DAILY;INTERVAL=3", .start = "20000101", .hit = "20281108" },
+    }) |case| {
+        var text: [512]u8 = undefined;
+        const ics = try std.fmt.bufPrint(&text, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:old\r\n" ++
+            "DTSTART;VALUE=DATE:{s}\r\nDURATION:P1D\r\nRRULE:{s}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n", .{ case.start, case.rule });
+        const source: Source = .{ .icalendar = ics, .start = 0, .end = null, .all_day = true, .cancelled = false, .tentative = false };
+        var stamp: [32]u8 = undefined;
+        const hit = Date.parse(try std.fmt.bufPrint(&stamp, "{s}T000000Z", .{case.hit})).?.epoch();
+        // Exactly on the day it falls, and on neither side of it.
+        for ([_]i64{ -1, 0, 1 }) |offset| {
+            var budget: usize = 1000;
+            const start = hit + offset * day;
+            const found = try overlaps(t.allocator, source, .{ .start = start, .end = start + day }, "UTC", null, &budget);
+            t.expectEqual(offset == 0, found) catch |err| {
+                std.debug.print("{s} from {s}, day {d}\n", .{ case.rule, case.start, offset });
+                return err;
+            };
+        }
+    }
+    // A long event is found by its tail.
+    const trip = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:trip\r\nDTSTART;VALUE=DATE:19801215\r\n" ++
+        "DURATION:P40D\r\nRRULE:FREQ=YEARLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    var budget: usize = 1000;
+    const january = Date.parse("20280120T000000Z").?.epoch();
+    try t.expect(try overlaps(t.allocator, .{ .icalendar = trip, .start = 0, .end = null, .all_day = true, .cancelled = false, .tentative = false }, .{ .start = january, .end = january + day }, "UTC", null, &budget));
+}
+
 pub fn overlaps(a: Allocator, source: Source, window: Window, timezone: []const u8, query_zone: ?clock.Zone, budget: *usize) !bool {
     if (source.icalendar.len == 0) {
         const end = source.end orelse (source.start +| if (source.all_day) day else 0);
@@ -959,20 +995,8 @@ const Expansion = struct {
     fn firstPeriod(self: *Expansion, recur: Rule) i64 {
         const first = recur.firstPeriod(self.seed.date);
         const after = if (self.nominal) |search| search.after else if (self.output.instance) |selection| selection.stamp - 1 else null;
-        if (after) |stamp| {
-            if (recur.count != null) return first;
-            const threshold = Date.fromEpoch(stamp + earliestOffset(self.seed.zone), self.seed.date.kind);
-            const aligned = recur.firstPeriod(threshold);
-            const periods = if (recur.fixedPeriod()) |seconds|
-                @divFloor(aligned - first, seconds)
-            else blk: {
-                const seed_period = Date.fromEpoch(first, .date);
-                const months = (threshold.year - seed_period.year) * 12 + @as(i64, threshold.month) - @as(i64, seed_period.month);
-                break :blk if (recur.frequency == .yearly) @divFloor(months, 12) else months;
-            };
-            return recur.advance(first, @divFloor(@max(0, periods), recur.interval) * recur.interval);
-        }
-        if (recur.count != null or @backingInt(recur.frequency) >= @backingInt(Frequency.daily)) return first;
+        if (recur.count != null) return first;
+        if (after) |stamp| return self.periodAt(recur, first, stamp + earliestOffset(self.seed.zone));
 
         // With no COUNT to preserve, skip periods whose latest possible end
         // precedes the window. Keep the occurrence grid anchored to DTSTART.
@@ -983,9 +1007,21 @@ const Expansion = struct {
                     (replacement.length orelse self.length).wallSeconds() - earliestOffset(replacement.anchor.zone));
             }
         }
-        const first_wall = self.output.window.start - end_shift;
-        const stride = recur.fixedPeriod().? * recur.interval;
-        return first + @divFloor(@max(0, first_wall - first), stride) * stride;
+        return self.periodAt(recur, first, self.output.window.start - end_shift);
+    }
+
+    /// The last period of the rule that begins no later than `wall`.
+    fn periodAt(self: *Expansion, recur: Rule, first: i64, wall: i64) i64 {
+        if (wall <= first) return first;
+        const threshold = Date.fromEpoch(wall, self.seed.date.kind);
+        const periods = if (recur.fixedPeriod()) |seconds|
+            @divFloor(recur.firstPeriod(threshold) - first, seconds)
+        else blk: {
+            const seed_period = Date.fromEpoch(first, .date);
+            const months = (threshold.year - seed_period.year) * 12 + @as(i64, threshold.month) - @as(i64, seed_period.month);
+            break :blk if (recur.frequency == .yearly) @divFloor(months, 12) else months;
+        };
+        return recur.advance(first, @divFloor(@max(0, periods), recur.interval) * recur.interval);
     }
 
     fn rule(self: *Expansion, a: Allocator, recur: Rule) !void {
