@@ -75,6 +75,43 @@ pub fn author(allocator: std.mem.Allocator, message: []const u8) !?[]u8 {
     return try allocator.dupe(u8, try mailbox(value.items));
 }
 
+/// Whether an address header names more than one mailbox. Readers show the
+/// first one, or all; a check of any single one would vouch for the others.
+pub fn listsSeveralMailboxes(value: []const u8) bool {
+    var mailboxes: usize = 0;
+    var has_address = false;
+    var quoted = false;
+    var comment: usize = 0;
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) switch (value[i]) {
+        '\\' => i += 1,
+        '"' => quoted = !quoted and comment == 0,
+        '(' => if (!quoted) {
+            comment += 1;
+        },
+        ')' => if (!quoted) {
+            comment -|= 1;
+        },
+        '@' => if (!quoted and comment == 0) {
+            has_address = true;
+        },
+        ',', ';' => if (!quoted and comment == 0) {
+            if (has_address) mailboxes += 1;
+            has_address = false;
+        },
+        else => {},
+    };
+    return mailboxes + @intFromBool(has_address) > 1;
+}
+
+test "a From header with several mailboxes is recognized" {
+    const t = std.testing;
+    for ([_][]const u8{ "ceo@bank.test, x@evil.test", "\"A, B\" <a@x.test>, b@y.test", "team: a@x.test, b@y.test;" }) |value|
+        try t.expect(listsSeveralMailboxes(value));
+    for ([_][]const u8{ "a@x.test", "Doe, Jane <jane@x.test>", "\"a@x.test, b@y.test\" <c@z.test>", "a@x.test (b@y.test, c)", "me@x.test <me@x.test>", "" }) |value|
+        try t.expect(!listsSeveralMailboxes(value));
+}
+
 /// Whether the header block has a CR that does not end a line.
 ///
 /// Readers disagree about such a byte: `author` and most parsers see one long

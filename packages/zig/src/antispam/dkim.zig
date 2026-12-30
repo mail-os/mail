@@ -169,10 +169,15 @@ pub const DKIMValidator = struct {
         /// case-insensitively). Allows DMARC alignment to succeed on dual-signed
         /// ESP mail when the second signature aligns with Header-From.
         domains: [][]u8,
+        /// Signing domains whose key could not be looked up just now. Their
+        /// signatures may be good, so this is not proof of a forgery.
+        undecided: [][]u8 = &.{},
 
         pub fn deinit(self: *DKIMAllCheck, allocator: std.mem.Allocator) void {
-            for (self.domains) |d| allocator.free(d);
-            allocator.free(self.domains);
+            for ([_][][]u8{ self.domains, self.undecided }) |list| {
+                for (list) |d| allocator.free(d);
+                allocator.free(list);
+            }
         }
     };
 
@@ -192,9 +197,17 @@ pub const DKIMValidator = struct {
             for (passing_domains.items) |d| self.allocator.free(d);
             passing_domains.deinit(self.allocator);
         }
+        var undecided: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (undecided.items) |d| self.allocator.free(d);
+            undecided.deinit(self.allocator);
+        }
+        var checked: usize = 0;
 
         for (spans.items) |span| {
             if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, span.name, " \t"), "DKIM-Signature")) continue;
+            checked += 1;
+            if (checked > max_signatures) break;
 
             var signature = DKIMSignature.parse(self.allocator, span.value) catch {
                 best = strongerResult(best, .permerror);
@@ -219,6 +232,9 @@ pub const DKIMValidator = struct {
 
             const public_key = self.queryPublicKey(signature.domain, signature.selector) catch {
                 best = strongerResult(best, .temperror);
+                const domain = try self.allocator.dupe(u8, signature.domain);
+                errdefer self.allocator.free(domain);
+                try undecided.append(self.allocator, domain);
                 continue;
             };
             defer if (public_key) |key| self.allocator.free(key);
@@ -253,9 +269,15 @@ pub const DKIMValidator = struct {
             best = .pass;
         }
 
+        const unknown = try undecided.toOwnedSlice(self.allocator);
+        errdefer {
+            for (unknown) |d| self.allocator.free(d);
+            self.allocator.free(unknown);
+        }
         return .{
             .result = best,
             .domains = try passing_domains.toOwnedSlice(self.allocator),
+            .undecided = unknown,
         };
     }
 
@@ -269,6 +291,7 @@ pub const DKIMValidator = struct {
         defer spans.deinit(self.allocator);
 
         var best: DKIMResult = .neutral;
+        var checked: usize = 0;
         // Owned copy of the first signing domain seen — signature.domain is
         // freed when each iteration's `signature.deinit()` runs, so we cannot
         // hold a borrowed slice across the loop.
@@ -277,6 +300,8 @@ pub const DKIMValidator = struct {
 
         for (spans.items) |span| {
             if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, span.name, " \t"), "DKIM-Signature")) continue;
+            checked += 1;
+            if (checked > max_signatures) break;
 
             var signature = DKIMSignature.parse(self.allocator, span.value) catch {
                 best = strongerResult(best, .permerror);
@@ -512,6 +537,9 @@ pub const DKIMValidator = struct {
 
         // RSA-PKCS1-SHA256 verify via zig-tls (public_key is SPKI DER).
         const pub_key = tls.rsa.PublicKey.fromSpki(public_key) catch return false;
+        // The signature length alone does not show this: a short key's
+        // signature can be padded with zeros.
+        if (pub_key.modulus.bits() < 1024) return false;
         const Pkcs = tls.rsa.PKCS1v1_5(Sha256);
         const sig = Pkcs.Signature{ .bytes = sig_bytes };
         sig.verify(input.items, pub_key) catch return false;
@@ -520,6 +548,23 @@ pub const DKIMValidator = struct {
 };
 
 // ---- DKIM verification helpers ----
+
+/// Signatures checked per message. Each one costs a DNS lookup and a hash of
+/// the whole body, and a message can carry any number of them.
+const max_signatures = 10;
+
+test "security: a message cannot order unlimited signature checks" {
+    const a = std.testing.allocator;
+    var validator = DKIMValidator.init(a);
+    var headers: std.ArrayList(u8) = .empty;
+    defer headers.deinit(a);
+    // None of these reach DNS. The last one alone would report `fail`.
+    for (0..max_signatures) |_| try headers.appendSlice(a, "DKIM-Signature: v=1; a=rsa-sha1; d=x.test; s=s; h=from; bh=; b=\n");
+    try headers.appendSlice(a, "DKIM-Signature: v=1; a=rsa-sha256; d=x.test; s=s; x=1; h=from; bh=; b=\n");
+    var check = try validator.validateAllDomains(headers.items, "body\n");
+    defer check.deinit(a);
+    try std.testing.expectEqual(DKIMResult.permerror, check.result);
+}
 
 /// Value of a `key=value` tag in a DKIM TXT/Signature (`;`-separated). Trimmed.
 fn dkimTag(s: []const u8, key: []const u8) ?[]const u8 {
@@ -550,15 +595,16 @@ fn strongerResult(a: DKIMResult, b: DKIMResult) DKIMResult {
 }
 
 /// Reconstruct on-the-wire CRLF line endings from our LF-normalized in-memory
-/// form: drop any stray CR, then insert CR before every LF. DKIM signs the
-/// CRLF form, and *simple* canonicalization is byte-exact, so this is required
-/// for simple-canon signatures to verify. Idempotent on already-CRLF input.
+/// form: insert a CR before every LF that has none. DKIM signs the CRLF form,
+/// and *simple* canonicalization is byte-exact, so this is required for
+/// simple-canon signatures to verify. Idempotent on already-CRLF input. A CR
+/// that ends no line stays: removing it would join or split headers here and
+/// nowhere else, and a signature would vouch for text the reader never sees.
 fn crlfNormalize(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    for (s) |c| {
-        if (c == '\r') continue;
-        if (c == '\n') try out.append(allocator, '\r');
+    for (s, 0..) |c, i| {
+        if (c == '\n' and (i == 0 or s[i - 1] != '\r')) try out.append(allocator, '\r');
         try out.append(allocator, c);
     }
     return out.toOwnedSlice(allocator);
@@ -1689,8 +1735,11 @@ test "DKIM CLI help command" {
     try std.testing.expect(result.success);
 }
 
-test "crlfNormalize reconstructs wire CRLF from LF, idempotent, drops stray CR" {
+test "crlfNormalize reconstructs wire CRLF from LF, idempotent, keeps a stray CR" {
     const a = std.testing.allocator;
+    const stray = try crlfNormalize(a, "X: a\rFrom: b\n\r\n");
+    defer a.free(stray);
+    try std.testing.expectEqualStrings("X: a\rFrom: b\r\n\r\n", stray);
     const lf = try crlfNormalize(a, "a\nb\n\nc\n");
     defer a.free(lf);
     try std.testing.expectEqualStrings("a\r\nb\r\n\r\nc\r\n", lf);

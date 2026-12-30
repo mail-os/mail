@@ -1292,7 +1292,8 @@ pub fn countHeader(headers: []const u8, name: []const u8) u8 {
     while (it.next()) |line| {
         if (line.len < name.len + 1) continue;
         if (!std.ascii.eqlIgnoreCase(line[0..name.len], name)) continue;
-        if (line[name.len] != ':') continue;
+        // "From :" is a From header to most mail readers, so it counts.
+        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, line[name.len..], " \t"), ":")) continue;
         count +|= 1;
     }
     return count;

@@ -1,5 +1,6 @@
 const std = @import("std");
 const time_compat = @import("../core/time_compat.zig");
+const io_compat = @import("../core/io_compat.zig");
 const spf = @import("spf.zig");
 const dkim = @import("dkim.zig");
 
@@ -227,6 +228,7 @@ pub const DMARCValidator = struct {
             spf_domain,
             dkim_result,
             if (dkim_domain.len > 0) &single else &.{},
+            &.{},
         );
     }
 
@@ -241,6 +243,8 @@ pub const DMARCValidator = struct {
         spf_domain: []const u8,
         dkim_result: dkim.DKIMResult,
         dkim_domains: []const []const u8,
+        /// Signing domains whose key lookup failed for now.
+        dkim_undecided: []const []const u8,
     ) !DMARCEval {
         // Query DMARC record for the From domain; if none, fall back to the
         // organizational domain (RFC 7489 §6.6.3).
@@ -277,6 +281,25 @@ pub const DMARCValidator = struct {
         else
             record.policy;
 
+        var roll: [2]u8 = undefined;
+        io_compat.randomBytes(&roll);
+        return self.evaluate(&record, policy, from_domain, spf_result, spf_domain, dkim_result, dkim_domains, dkim_undecided, @intCast(std.mem.readInt(u16, &roll, .little) % 100));
+    }
+
+    /// The verdict once every lookup is done. `roll` (0-99) picks which
+    /// failing messages the domain's `pct=` applies to.
+    fn evaluate(
+        self: *DMARCValidator,
+        record: *const DMARCRecord,
+        policy: DMARCPolicy,
+        from_domain: []const u8,
+        spf_result: spf.SPFResult,
+        spf_domain: []const u8,
+        dkim_result: dkim.DKIMResult,
+        dkim_domains: []const []const u8,
+        dkim_undecided: []const []const u8,
+        roll: u8,
+    ) DMARCEval {
         // Check identifier alignment
         const spf_aligned = self.checkAlignment(from_domain, spf_domain, record.spf_alignment);
         var dkim_aligned = false;
@@ -295,10 +318,18 @@ pub const DMARCValidator = struct {
             return .{ .result = .pass, .policy = policy };
         }
 
-        // NOTE: record.percentage (pct=) is parsed and available to the policy
-        // enforcement layer for sampling of the published policy; it does not
-        // change the pass/fail evaluation itself (RFC 7489 §6.6.4).
-        return .{ .result = .fail, .policy = policy };
+        // A lookup that failed for now might have shown an aligned pass. Only
+        // aligned ones count, or a forger could add one to avoid the verdict.
+        var undecided = spf_result == .temperror and spf_aligned;
+        for (dkim_undecided) |dom| undecided = undecided or self.checkAlignment(from_domain, dom, record.dkim_alignment);
+        if (undecided) return .{ .result = .temperror, .policy = policy };
+
+        // Outside the published share, the next milder policy applies
+        // (RFC 7489 §6.6.4).
+        return .{ .result = .fail, .policy = if (roll < record.percentage) policy else switch (policy) {
+            .reject => .quarantine,
+            .quarantine, .none => .none,
+        } };
     }
 
     fn queryDMARCRecord(self: *DMARCValidator, domain: []const u8) !?DMARCRecord {
@@ -328,11 +359,12 @@ pub const DMARCValidator = struct {
         const clean_from = std.mem.trimEnd(u8, from_domain, ".");
         const clean_auth = std.mem.trimEnd(u8, auth_domain, ".");
         if (clean_from.len == 0 or clean_auth.len == 0) return false;
+        // The author's own domain, even one others can register names under:
+        // wordpress.com both hosts blogs and sends mail.
+        if (std.ascii.eqlIgnoreCase(clean_from, clean_auth)) return true;
         switch (mode) {
-            .strict => {
-                // Strict: domains must match exactly
-                return std.ascii.eqlIgnoreCase(clean_from, clean_auth);
-            },
+            // Strict: domains must match exactly
+            .strict => return false,
             .relaxed => {
                 // Relaxed: organizational domains must match (using public
                 // suffix boundaries so e.g. bank.co.uk and evil.co.uk never
@@ -371,6 +403,16 @@ pub const DMARCValidator = struct {
         };
         for (suffixes) |ps| {
             if (std.ascii.eqlIgnoreCase(suffix, ps)) return true;
+        }
+        // Country domains share a few names for their registries' second
+        // level (co.th, or.ke, com.gr). Treating a private name like these as
+        // a suffix only makes alignment stricter; missing a real one lets
+        // every company under it pass as any other.
+        const dot = std.mem.indexOfScalar(u8, suffix, '.') orelse return false;
+        if (suffix.len - dot - 1 != 2) return false;
+        const registries = [_][]const u8{ "co", "com", "or", "org", "go", "gov", "gob", "gouv", "gv", "ac", "edu", "net", "ne", "mil", "sch", "ltd", "plc", "nom", "web", "info" };
+        for (registries) |name| {
+            if (std.ascii.eqlIgnoreCase(suffix[0..dot], name)) return true;
         }
         return false;
     }
@@ -479,6 +521,29 @@ test "DMARC record parsing" {
     try testing.expectEqual(@as(u8, 100), dmarc.percentage);
 }
 
+test "a lookup that failed for now is not a DMARC failure" {
+    const t = std.testing;
+    var validator = DMARCValidator.init(t.allocator);
+    var record = try DMARCRecord.parse(t.allocator, "v=DMARC1; p=reject; pct=25");
+    defer record.deinit();
+    const none: []const []const u8 = &.{};
+    const own: []const []const u8 = &.{"mail.shop.test"};
+    const other: []const []const u8 = &.{"evil.test"};
+    const Case = struct { spf.SPFResult, []const u8, []const []const u8, DMARCResult };
+    for ([_]Case{
+        .{ .temperror, "shop.test", none, .temperror },
+        .{ .fail, "shop.test", own, .temperror },
+        // Someone else's failing lookup says nothing about this author.
+        .{ .temperror, "evil.test", other, .fail },
+        .{ .pass, "shop.test", other, .pass },
+    }) |case| {
+        const got = validator.evaluate(&record, .reject, "shop.test", case[0], case[1], .temperror, none, case[2], 0);
+        try t.expectEqual(case[3], got.result);
+    }
+    try t.expectEqual(DMARCPolicy.reject, validator.evaluate(&record, .reject, "shop.test", .fail, "", .fail, none, none, 24).policy);
+    try t.expectEqual(DMARCPolicy.quarantine, validator.evaluate(&record, .reject, "shop.test", .fail, "", .fail, none, none, 25).policy);
+}
+
 test "DMARC alignment checking" {
     const testing = std.testing;
     var validator = DMARCValidator.init(testing.allocator);
@@ -518,7 +583,13 @@ test "DMARC relaxed alignment respects multi-label public suffixes and rejects i
     try testing.expectEqualStrings("bank.co.uk", validator.getOrganizationalDomain("bank.co.uk"));
     try testing.expect(!validator.checkAlignment("bank.co.uk", "evil.co.uk", .relaxed));
     try testing.expect(validator.checkAlignment("bank.co.uk", "mail.bank.co.uk", .relaxed));
-    try testing.expect(!validator.checkAlignment("co.uk", "co.uk", .relaxed));
+    // A registry the list does not name, and a host that also sends mail.
+    try testing.expect(!validator.checkAlignment("bank.co.th", "evil.co.th", .relaxed));
+    try testing.expect(!validator.checkAlignment("kra.go.ke", "evil.go.ke", .relaxed));
+    try testing.expect(validator.checkAlignment("mail.bank.co.th", "bank.co.th", .relaxed));
+    try testing.expect(validator.checkAlignment("wordpress.com", "wordpress.com", .relaxed));
+    try testing.expect(!validator.checkAlignment("one.wordpress.com", "two.wordpress.com", .relaxed));
+    try testing.expect(validator.checkAlignment("news.shop.de", "shop.de", .relaxed));
 
     // Missing p=, invalid policy, pct > 100, and non-leading v= must be rejected.
     try testing.expectError(error.InvalidDMARCRecord, DMARCRecord.parse(testing.allocator, "v=DMARC1; rua=mailto:a@ex.com"));

@@ -81,10 +81,11 @@ fn removeUntrustedInboundHeaders(message: *std.ArrayList(u8), our_hostname: ?[]c
                         std.ascii.eqlIgnoreCase(name, "X-Spam-Score") or
                         std.ascii.eqlIgnoreCase(name, "X-Spam-Status")) break :blk true;
                     if (std.ascii.eqlIgnoreCase(name, "Authentication-Results")) {
-                        const val = std.mem.trimStart(u8, field[colon + 1 ..], " \t");
+                        // The server name may be folded onto the next line.
+                        const val = std.mem.trimStart(u8, bytes[read + colon + 1 ..], " \t\r\n");
                         if (std.ascii.startsWithIgnoreCase(val, our_hostname.?)) {
                             const after = val[our_hostname.?.len..];
-                            if (after.len == 0 or after[0] == ';' or after[0] == ' ' or after[0] == '\t') {
+                            if (after.len == 0 or after[0] == ';' or after[0] == ' ' or after[0] == '\t' or after[0] == '\r' or after[0] == '\n' or after[0] == '(') {
                                 break :blk true;
                             }
                         }
@@ -166,14 +167,20 @@ fn localRecipientKnown(users: anytype, rcpt: []const u8, hasAlias: *const fn ([]
 /// Extract the domain from the first unfolded `From:` header, ignoring
 /// RFC 5322 comments and quoted display names.
 fn extractFromDomain(headers: []const u8, out_buf: []u8) ?[]const u8 {
+    return spam_filter.domainOfHeaderValue(fromHeaderValue(headers, out_buf) orelse return null);
+}
+
+/// The unfolded value of the first From header, cut to fit `out_buf`.
+fn fromHeaderValue(headers: []const u8, out_buf: []u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, headers, '\n');
     var found = false;
     var len: usize = 0;
     while (it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (!found) {
-            if (line.len >= 5 and std.ascii.eqlIgnoreCase(line[0..5], "From:")) {
-                const value = std.mem.trim(u8, line[5..], " \t");
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..colon], " \t"), "From")) {
+                const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
                 const n = @min(value.len, out_buf.len);
                 @memcpy(out_buf[0..n], value[0..n]);
                 len = n;
@@ -192,8 +199,7 @@ fn extractFromDomain(headers: []const u8, out_buf: []u8) ?[]const u8 {
         @memcpy(out_buf[len .. len + n], cont[0..n]);
         len += n;
     }
-    if (!found) return null;
-    return spam_filter.domainOfHeaderValue(out_buf[0..len]);
+    return if (found) out_buf[0..len] else null;
 }
 
 fn mapDmarcPolicy(p: dmarc_mod.DMARCPolicy) spam_filter.DmarcPolicy {
@@ -597,6 +603,19 @@ test "fromHeaderDomain extracts the From domain" {
     try std.testing.expectEqualStrings("b.com", fromHeaderDomain("Subject: hi\nFrom: a@b.com\n").?);
     try std.testing.expectEqualStrings("sexual-harassment-at-reveal.com", fromHeaderDomain("From: Reveal <info@sexual-harassment-at-reveal.com>\n").?);
     try std.testing.expect(fromHeaderDomain("To: a@b.com\r\n") == null);
+    // RFC 5322 4.5: obsolete syntax allows space before the colon.
+    try std.testing.expectEqualStrings("b.com", fromHeaderDomain("From : a@b.com\r\n").?);
+}
+
+test "security: a forged verdict cannot hide behind a folded Authentication-Results" {
+    const a = std.testing.allocator;
+    var message: std.ArrayList(u8) = .empty;
+    defer message.deinit(a);
+    try message.appendSlice(a, "Authentication-Results:\r\n mx.test.local; dmarc=pass\r\n header.from=bank.example\r\n" ++
+        "Authentication-Results: mx.test.local(ours); spf=pass\r\n" ++
+        "Authentication-Results: mx.test.local.other.example; spf=fail\r\nSubject: hi\r\n\r\nAuthentication-Results: mx.test.local; body\r\n");
+    removeUntrustedInboundHeaders(&message, "mx.test.local");
+    try std.testing.expectEqualStrings("Authentication-Results: mx.test.local.other.example; spf=fail\r\nSubject: hi\r\n\r\nAuthentication-Results: mx.test.local; body\r\n", message.items);
 }
 
 /// True if a header line `<name>:` (case-insensitive) exists in the block.
@@ -2086,6 +2105,11 @@ pub const Session = struct {
             else
                 .{};
             verified_author = auth_res.verified_author;
+            if (auth_res.retry_later) {
+                try self.sendResponse(writer, 451, authentication_retry, null);
+                self.resetTransactionState();
+                return;
+            }
             if (self.config.antispam_check and auth_res.reject_policy) {
                 try self.sendResponse(writer, 550, "5.7.1 Message rejected by mail authentication policy", null);
                 // Reset WITHOUT a response — handleRset() answers the RSET
@@ -2145,7 +2169,12 @@ pub const Session = struct {
         /// True only when enforcement is on AND DMARC failed AND the From
         /// domain publishes p=reject.
         reject_policy: bool = false,
+        /// Enforcement is on and the domain asks to reject forgeries, but a
+        /// lookup that could clear this message failed for now.
+        retry_later: bool = false,
     };
+
+    const authentication_retry = "4.7.0 Sender authentication is temporarily unavailable, try again later";
 
     /// Run inbound SPF/DKIM/DMARC/ARC on a received message. Inserts an
     /// Authentication-Results header into `message_data`, logs the verdicts, and
@@ -2159,8 +2188,12 @@ pub const Session = struct {
 
         const mail_from = self.mail_from orelse "";
         const helo = self.client_hostname orelse "";
-        const spf_domain = domainOf(mail_from);
-        const from_count = spam_filter.countHeader(headers, "From");
+        // A bounce has no sender, so SPF judged the HELO name instead
+        // (RFC 7489 §3.1.2), and that is the name to compare the author to.
+        const spf_domain = if (mail_from.len == 0) helo else domainOf(mail_from);
+        var from_value_buf: [4096]u8 = undefined;
+        const several = if (fromHeaderValue(headers, &from_value_buf)) |value| submission_headers.listsSeveralMailboxes(value) else false;
+        const from_count = @max(spam_filter.countHeader(headers, "From"), @as(u8, if (several) 2 else 0));
         const author = submission_headers.author(self.allocator, message_data.items) catch null;
         defer if (author) |value| self.allocator.free(value);
         var unfolded_from_buf: [1024]u8 = undefined;
@@ -2189,7 +2222,7 @@ pub const Session = struct {
         const dmarc_eval: dmarc_mod.DMARCValidator.DMARCEval = if (from_count > 1)
             .{ .result = .fail, .policy = .none }
         else
-            dmarc_v.validateWithPolicyDomains(from_domain, spf_res, spf_domain, dkim_res, dkim_check.domains) catch
+            dmarc_v.validateWithPolicyDomains(from_domain, spf_res, spf_domain, dkim_res, dkim_check.domains, dkim_check.undecided) catch
                 dmarc_mod.DMARCValidator.DMARCEval{ .result = .temperror };
         const dmarc_res = dmarc_eval.result;
 
@@ -2203,10 +2236,11 @@ pub const Session = struct {
             .from_header_count = from_count,
             .verified_author = from_count == 1 and author != null and dmarc_res == .pass,
             .reject_policy = self.config.antispam_enforce and dmarc_res == .fail and dmarc_eval.policy == .reject,
+            .retry_later = self.config.antispam_enforce and dmarc_res == .temperror and dmarc_eval.policy == .reject,
         };
 
-        var ar_buf: [600]u8 = undefined;
-        const ar = std.fmt.bufPrint(&ar_buf, "Authentication-Results: {s}; spf={s} smtp.mailfrom={s}; dkim={s}; dmarc={s} header.from={s}; arc={s}\r\n", .{ self.config.hostname, spf_res.toString(), spf_domain, dkim_res.toString(), dmarc_res.toString(), from_domain, arc_res.toString() }) catch return result;
+        const ar = std.fmt.allocPrint(self.allocator, "Authentication-Results: {s}; spf={s} smtp.mailfrom={s}; dkim={s}; dmarc={s} header.from={s}; arc={s}\r\n", .{ self.config.hostname, spf_res.toString(), spf_domain, dkim_res.toString(), dmarc_res.toString(), from_domain, arc_res.toString() }) catch return result;
+        defer self.allocator.free(ar);
         message_data.insertSlice(self.allocator, 0, ar) catch {};
 
         return result;
@@ -2419,6 +2453,11 @@ pub const Session = struct {
                     else
                         .{};
                     verified_author = auth_res.verified_author;
+                    if (auth_res.retry_later) {
+                        try self.sendResponse(writer, 451, authentication_retry, null);
+                        self.resetTransactionState();
+                        return false;
+                    }
                     if (self.config.antispam_check and auth_res.reject_policy) {
                         try self.sendResponse(writer, 550, "5.7.1 Message rejected by mail authentication policy", null);
                         // Full transaction reset (frees the BDAT session and
