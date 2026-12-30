@@ -932,8 +932,15 @@ def verify_dav_recurrence_query(test, owner, viewer):
     ]
     assert guest_dav.request("PROPFIND", path, headers=headers)[0] == 207
     assert owner_dav.request("DELETE", hourly)[0] == 204
+    # However long ago a series began, only the days asked about are worked out.
+    ancient = store("ancient", *event(
+        "ancient", "DTSTART:10000101T000000Z", "DURATION:PT5M", "RRULE:FREQ=DAILY",
+    ))
+    assert set(report(guest_dav, True, "20261225T000000Z", "20261225T000500Z")) == {ancient}
+    assert owner_dav.request("DELETE", ancient)[0] == 204
+    # A COUNT has to be counted from the first occurrence, which has a limit.
     store("dense-history", *event(
-        "dense-history", "DTSTART:10000101T000000Z", "DURATION:PT5M", "RRULE:FREQ=DAILY",
+        "dense-history", "DTSTART:10000101T000000Z", "DURATION:PT5M", "RRULE:FREQ=DAILY;COUNT=400000",
     ))
     limited = report(guest_dav, True, "20261225T000000Z", "20261225T000500Z", expected=507)
     assert ET.fromstring(limited).find("{DAV:}number-of-matches-within-limits") is not None
