@@ -356,6 +356,13 @@ def run(binary, previous):
             smtp("Before local address reassignment", [guard])
             assert lookup(reusable, "Before local address reassignment")
             local_user("delete", reusable)
+            # Mail from the deleted account must not open for its successor.
+            try:
+                local_user("create", reusable)
+                raise AssertionError("an address with leftover mail was given out again")
+            except subprocess.CalledProcessError as error:
+                assert b"already holds mail" in error.stderr, error.stderr
+            (root / "mail" / reusable).rename(root / "earlier-mail")
             local_user("create", reusable)
             smtp("Reassigned local address", [guard])
             assert lookup(guard, "Reassigned local address") and not lookup(reusable, "Reassigned local address")
