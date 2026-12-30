@@ -9,10 +9,21 @@ const erasure_restore = @import("../storage/hosted_erasure_restore.zig");
 
 const MAIL_CLI_PATH = "/opt/mail/packages/zig/zig-out/bin/mail";
 
-// Default paths on the server
-const DATA_DIR = "/var/lib/mail";
-const MAIL_DIR = "/var/spool/mail";
-const CONFIG_DIR = "/etc/mail";
+/// Where the installed service keeps its data. It stores mail in `mail` below
+/// its working directory, and the databases there or where mail.env says.
+const locate_data =
+    \\directory=$(systemctl show mail -p WorkingDirectory --value 2>/dev/null || true)
+    \\case "$directory" in /?*) ;; *) echo 'The mail service has no working directory.' >&2; exit 1 ;; esac
+    \\configured() {
+    \\    path=$(sed -n "s/^$1=//p" /etc/mail/mail.env 2>/dev/null | tail -n 1 | tr -d '"')
+    \\    path=${path:-$2}
+    \\    case "$path" in /*) ;; *) path="$directory/${path#./}" ;; esac
+    \\    printf '%s' "$path"
+    \\}
+    \\database=$(configured SMTP_DB_PATH smtp.db)
+    \\calendars=$(configured CALDAV_DB_PATH caldav.db)
+    \\
+;
 
 // ============================================================================
 // Helpers (shared with user_remote.zig pattern)
@@ -251,6 +262,46 @@ fn findBucketByPrefix(allocator: std.mem.Allocator, env: []const u8) ![]const u8
 // Command Actions
 // ============================================================================
 
+/// Any step that fails ends the script with an error: an incomplete backup
+/// must never be reported as a good one.
+const create_script =
+    \\umask 077
+    \\[ -f "$database" ] || { echo "There is no mail database at $database." >&2; exit 1; }
+    \\[ -d "$directory/mail" ] || { echo "There are no mailboxes at $directory/mail." >&2; exit 1; }
+    \\TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+    \\WORK=$(mktemp -d /tmp/mail-backup.XXXXXXXX)
+    \\BACKUP_DIR="$WORK/mail-backup-$TIMESTAMP"
+    \\ARCHIVE="$WORK/mail-backup-$TIMESTAMP.tar.gz"
+    \\WAS_ACTIVE=no
+    \\cleanup() {
+    \\    rm -rf "$WORK"
+    \\    if [ "$WAS_ACTIVE" = yes ]; then systemctl start mail || true; fi
+    \\}
+    \\trap cleanup EXIT
+    \\mkdir -p "$BACKUP_DIR"
+    \\if systemctl is-active --quiet mail; then WAS_ACTIVE=yes; fi
+    \\echo 'Stopping mail service...'
+    \\systemctl stop mail
+    \\echo 'Backing up databases...'
+    \\copy_database() {
+    \\    if [ -s "$1-wal" ]; then sqlite3 "$1" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null; fi
+    \\    cp "$1" "$BACKUP_DIR/$2"
+    \\}
+    \\copy_database "$database" smtp.db
+    \\if [ -f "$calendars" ]; then copy_database "$calendars" caldav.db; else echo "No calendar database at $calendars."; fi
+    \\echo 'Backing up mailboxes...'
+    \\tar czf "$BACKUP_DIR/mailboxes.tar.gz" -C "$directory/mail" .
+    \\echo 'Backing up config...'
+    \\if [ -d /etc/mail ]; then tar czf "$BACKUP_DIR/config.tar.gz" -C /etc/mail .; fi
+    \\if [ "$WAS_ACTIVE" = yes ]; then echo 'Restarting mail service...'; systemctl start mail; WAS_ACTIVE=no; fi
+    \\echo 'Creating backup archive...'
+    \\tar czf "$ARCHIVE" -C "$WORK" "mail-backup-$TIMESTAMP"
+    \\echo 'Uploading to S3...'
+    \\aws s3 cp "$ARCHIVE" "s3://$bucket/backups/mail-backup-$TIMESTAMP.tar.gz"
+    \\echo "BACKUP_ID=mail-backup-$TIMESTAMP"
+    \\echo 'Backup complete!'
+;
+
 fn createAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
     const env = ctx.getOption("env") orelse "production";
@@ -266,45 +317,7 @@ fn createAction(ctx: *cli.BaseCommand.ParseContext) !void {
 
     // Build the backup shell script with EXIT trap so mail is always restarted
     // and temporary archives containing secrets are always cleaned up.
-    const script = try std.fmt.allocPrint(allocator,
-        \\set -eu
-        \\umask 077
-        \\TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-        \\WORK=$(mktemp -d /tmp/mail-backup.XXXXXXXX)
-        \\BACKUP_DIR="$WORK/mail-backup-$TIMESTAMP"
-        \\ARCHIVE="$WORK/mail-backup-$TIMESTAMP.tar.gz"
-        \\WAS_ACTIVE=no
-        \\cleanup() {{
-        \\    rm -rf "$WORK"
-        \\    if [ "$WAS_ACTIVE" = yes ]; then
-        \\        systemctl start mail 2>/dev/null || true
-        \\    fi
-        \\}}
-        \\trap cleanup EXIT
-        \\mkdir -p "$BACKUP_DIR"
-        \\if systemctl is-active --quiet mail 2>/dev/null; then WAS_ACTIVE=yes; fi
-        \\echo 'Stopping mail service...'
-        \\systemctl stop mail 2>/dev/null || true
-        \\sleep 2
-        \\echo 'Backing up database...'
-        \\if command -v sqlite3 >/dev/null 2>&1; then
-        \\    [ -f '{0s}/mail.db' ] && sqlite3 '{0s}/mail.db' 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
-        \\    [ -f '{0s}/smtp.db' ] && sqlite3 '{0s}/smtp.db' 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null 2>&1 || true
-        \\fi
-        \\cp -a '{0s}/mail.db' "$BACKUP_DIR/" 2>/dev/null || cp -a '{0s}/smtp.db' "$BACKUP_DIR/" 2>/dev/null || echo 'No database found'
-        \\echo 'Backing up mailboxes...'
-        \\tar czf "$BACKUP_DIR/mailboxes.tar.gz" -C '{1s}' . 2>/dev/null || echo 'No mailboxes found'
-        \\echo 'Backing up config...'
-        \\tar czf "$BACKUP_DIR/config.tar.gz" -C '{2s}' . 2>/dev/null || echo 'No config found'
-        \\echo 'Creating backup archive...'
-        \\tar czf "$ARCHIVE" -C "$WORK" "mail-backup-$TIMESTAMP"
-        \\echo 'Uploading to S3...'
-        \\aws s3 cp "$ARCHIVE" "s3://{3s}/backups/mail-backup-$TIMESTAMP.tar.gz"
-        \\echo 'Restarting mail service...'
-        \\if [ "$WAS_ACTIVE" = yes ]; then systemctl start mail 2>/dev/null || true; WAS_ACTIVE=no; fi
-        \\echo "BACKUP_ID=mail-backup-$TIMESTAMP"
-        \\echo 'Backup complete!'
-    , .{ DATA_DIR, MAIL_DIR, CONFIG_DIR, bucket });
+    const script = try std.mem.concat(allocator, u8, &.{ "set -eu\n", locate_data, "bucket='", bucket, "'\n", create_script });
     defer allocator.free(script);
 
     const backup_script = try std.json.Stringify.valueAlloc(allocator, .{ .commands = .{script} }, .{});
@@ -321,8 +334,58 @@ fn createAction(ctx: *cli.BaseCommand.ParseContext) !void {
         std.debug.print("Backup failed!\n", .{});
         if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
         if (result.stdout.len > 0) writeStdout(result.stdout);
+        return error.BackupFailed;
     }
 }
+
+const restore_script =
+    \\umask 077
+    \\work=$(mktemp -d /tmp/mail-restore.XXXXXXXX)
+    \\trap 'rm -rf "$work"' EXIT
+    \\aws s3 cp "s3://$bucket/backups/$backup_id.tar.gz" "$work/archive.tgz"
+    \\tar -xzf "$work/archive.tgz" -C "$work"
+    \\backup="$work/$backup_id"
+    \\test -d "$backup" && test ! -L "$backup"
+    \\snapshot="$backup/smtp.db"
+    \\if [ ! -f "$snapshot" ]; then snapshot="$backup/mail.db"; fi
+    \\test -f "$snapshot" && test ! -L "$snapshot"
+    \\mkdir "$work/mail"
+    \\if [ -f "$backup/mailboxes.tar.gz" ]; then tar -xzf "$backup/mailboxes.tar.gz" -C "$work/mail"; fi
+    \\binary=/opt/mail/mail-server
+    \\if [ ! -x "$binary" ]; then binary="$legacy_binary"; fi
+    \\test -x "$binary"
+    \\if [ -e /opt/mail/smtp.db ]; then
+    \\    echo 'Use the isolated Restic recovery procedure for this Mail installation.' >&2
+    \\    exit 1
+    \\fi
+    \\current=$(realpath -e "$database")
+    \\test -f "$current"
+    \\was_active=no
+    \\if systemctl is-active --quiet mail; then was_active=yes; fi
+    \\systemctl stop mail
+    \\if ! "$binary" backup verify-erasure-restore "$current" "$snapshot" "$work/mail" --legacy; then
+    \\    if [ "$was_active" = yes ]; then systemctl start mail; fi
+    \\    exit 1
+    \\fi
+    \\replace_database() {
+    \\    rm -f "$2-wal" "$2-shm"
+    \\    cp "$1" "$2"
+    \\    chown mail-server:mail-server "$2"
+    \\}
+    \\replace_database "$snapshot" "$current"
+    \\if [ -f "$backup/caldav.db" ] && [ ! -L "$backup/caldav.db" ]; then replace_database "$backup/caldav.db" "$calendars"; fi
+    \\if [ -f "$backup/mailboxes.tar.gz" ]; then
+    \\    mkdir -p "$directory/mail"
+    \\    cp -a "$work/mail/." "$directory/mail/"
+    \\    chown -R mail-server:mail-server "$directory/mail/"
+    \\fi
+    \\if [ -f "$backup/config.tar.gz" ]; then
+    \\    tar -xzf "$backup/config.tar.gz" -C /etc/mail
+    \\    chown -R mail-server:mail-server /etc/mail
+    \\fi
+    \\systemctl start mail
+    \\systemctl is-active --quiet mail
+;
 
 fn restoreAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
@@ -336,50 +399,13 @@ fn restoreAction(ctx: *cli.BaseCommand.ParseContext) !void {
     for (bucket) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '.') return error.InvalidBackupBucket;
 
     printStdout("Preparing backup {s} on instance {s} for verification.\n", .{ backup_id, instance_id });
-    const script = try std.fmt.allocPrint(allocator,
-        \\set -eu
-        \\umask 077
-        \\work=$(mktemp -d /tmp/mail-restore.XXXXXXXX)
-        \\trap 'rm -rf "$work"' EXIT
-        \\aws s3 cp 's3://{1s}/backups/{0s}.tar.gz' "$work/archive.tgz"
-        \\tar -xzf "$work/archive.tgz" -C "$work"
-        \\backup="$work/{0s}"
-        \\test -d "$backup" && test ! -L "$backup"
-        \\snapshot="$backup/mail.db"
-        \\if [ ! -f "$snapshot" ]; then snapshot="$backup/smtp.db"; fi
-        \\test -f "$snapshot" && test ! -L "$snapshot"
-        \\mkdir "$work/mail"
-        \\if [ -f "$backup/mailboxes.tar.gz" ]; then tar -xzf "$backup/mailboxes.tar.gz" -C "$work/mail"; fi
-        \\binary=/opt/mail/mail-server
-        \\if [ ! -x "$binary" ]; then binary='{5s}'; fi
-        \\test -x "$binary"
-        \\if [ -e /opt/mail/smtp.db ]; then
-        \\    echo 'Use the isolated Restic recovery procedure for this Mail installation.' >&2
-        \\    exit 1
-        \\fi
-        \\current=$(realpath -e '{2s}/mail.db')
-        \\test -f "$current"
-        \\was_active=no
-        \\if systemctl is-active --quiet mail; then was_active=yes; fi
-        \\systemctl stop mail
-        \\if ! "$binary" backup verify-erasure-restore "$current" "$snapshot" "$work/mail" --legacy; then
-        \\    if [ "$was_active" = yes ]; then systemctl start mail; fi
-        \\    exit 1
-        \\fi
-        \\rm -f '{2s}/mail.db-wal' '{2s}/mail.db-shm' '{2s}/smtp.db-wal' '{2s}/smtp.db-shm'
-        \\cp -a "$snapshot" '{2s}/mail.db'
-        \\chown mail-server:mail-server '{2s}/mail.db'
-        \\if [ -f "$backup/mailboxes.tar.gz" ]; then
-        \\    cp -a "$work/mail/." '{3s}/'
-        \\    chown -R mail-server:mail-server '{3s}'
-        \\fi
-        \\if [ -f "$backup/config.tar.gz" ]; then
-        \\    tar -xzf "$backup/config.tar.gz" -C '{4s}'
-        \\    chown -R mail-server:mail-server '{4s}'
-        \\fi
-        \\systemctl start mail
-        \\systemctl is-active --quiet mail
-    , .{ backup_id, bucket, DATA_DIR, MAIL_DIR, CONFIG_DIR, MAIL_CLI_PATH });
+    const script = try std.mem.concat(allocator, u8, &.{
+        "set -eu\n",          locate_data,
+        "bucket='",           bucket,
+        "'\nbackup_id='",     backup_id,
+        "'\nlegacy_binary='", MAIL_CLI_PATH,
+        "'\n",                restore_script,
+    });
     defer allocator.free(script);
     const parameters = try std.json.Stringify.valueAlloc(allocator, .{ .commands = .{script} }, .{});
     defer allocator.free(parameters);
@@ -419,9 +445,29 @@ fn listAction(ctx: *cli.BaseCommand.ParseContext) !void {
         }
     } else {
         std.debug.print("Failed to list backups: {s}\n", .{result.stderr});
+        allocator.free(result.stdout);
+        return error.BackupListFailed;
     }
     allocator.free(result.stdout);
 }
+
+const report_script =
+    \\echo '=== Service Status ==='
+    \\if systemctl is-active --quiet mail; then echo 'Mail service: RUNNING'; else echo 'Mail service: STOPPED'; fi
+    \\echo; echo '=== Disk Usage ==='
+    \\df -h "$directory/mail/" 2>/dev/null || df -h /
+    \\echo; echo '=== Database ==='
+    \\ls -lh "$database" 2>/dev/null || echo "No database at $database"
+    \\echo; echo '=== Mailbox Count ==='
+    \\echo "$(find "$directory/mail/" -type f 2>/dev/null | wc -l) messages"
+    \\echo; echo '=== Config ==='
+    \\ls -la /etc/mail/ 2>/dev/null || echo 'No config directory'
+    \\echo; echo '=== TLS Certificates ==='
+    \\ls -la /etc/mail/mail.crt /etc/mail/mail.key /etc/letsencrypt/live/*/fullchain.pem 2>/dev/null || echo 'No TLS certificates found'
+    \\echo; echo '=== Service Uptime ==='
+    \\systemctl show mail --property=ActiveEnterTimestamp 2>/dev/null || echo 'Unknown'
+    \\
+;
 
 fn statusAction(ctx: *cli.BaseCommand.ParseContext) !void {
     const allocator = ctx.allocator;
@@ -429,9 +475,8 @@ fn statusAction(ctx: *cli.BaseCommand.ParseContext) !void {
 
     printStdout("Checking mail server status on {s}...\n\n", .{instance_id});
 
-    const status_script =
-        \\commands=["echo '=== Service Status ==='; systemctl is-active mail 2>/dev/null && echo 'Mail service: RUNNING' || echo 'Mail service: STOPPED'; echo ''; echo '=== Disk Usage ==='; df -h /var/lib/mail /var/spool/mail 2>/dev/null || df -h /; echo ''; echo '=== Database ==='; ls -lh /var/lib/mail/mail.db 2>/dev/null || echo 'No database found'; echo ''; echo '=== Mailbox Count ==='; find /var/spool/mail -type f 2>/dev/null | wc -l | xargs -I{} echo '{} messages'; echo ''; echo '=== Config ==='; ls -la /etc/mail/ 2>/dev/null || echo 'No config directory'; echo ''; echo '=== TLS Certificates ==='; ls -la /etc/mail/mail.crt /etc/mail/mail.key /etc/letsencrypt/live/*/fullchain.pem 2>/dev/null || echo 'No TLS certificates found'; echo ''; echo '=== Service Uptime ==='; systemctl show mail --property=ActiveEnterTimestamp 2>/dev/null || echo 'Unknown'"]
-    ;
+    const status_script = try std.json.Stringify.valueAlloc(allocator, .{ .commands = .{locate_data ++ report_script} }, .{});
+    defer allocator.free(status_script);
 
     const result = try runRemoteCommandWithTimeout(allocator, instance_id, status_script, 30);
     defer allocator.free(result.stdout);
@@ -443,6 +488,7 @@ fn statusAction(ctx: *cli.BaseCommand.ParseContext) !void {
         std.debug.print("Failed to get status:\n", .{});
         if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
         if (result.stdout.len > 0) writeStdout(result.stdout);
+        return error.RemoteCommandFailed;
     }
 }
 

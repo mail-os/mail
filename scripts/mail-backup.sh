@@ -36,14 +36,35 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The databases can live outside MAIL_DIR. Prints where the server keeps one;
+# a relative path starts at MAIL_DIR, as it does for the server.
+configured_path() {
+  local value=""
+  if [[ -f "${MAIL_BACKUP_ENV_FILE}" ]]; then
+    value="$(sed -n "s/^$1=//p" "${MAIL_BACKUP_ENV_FILE}" | tail -n 1)"
+    value="${value%\"}"
+    value="${value#\"}"
+  fi
+  value="${value:-$2}"
+  if [[ "${value}" == /* ]]; then printf '%s' "${value}"; else printf '%s' "${MAIL_DIR}/${value#./}"; fi
+}
+
 declare -a snapshots=()
 for database in smtp.db caldav.db; do
-  if [[ -f "${MAIL_DIR}/${database}" ]]; then
-    sqlite3 -readonly "${MAIL_DIR}/${database}" ".backup '${work_dir}/${database}'"
-    sqlite3 -readonly "${work_dir}/${database}" "PRAGMA quick_check;" \
-      | grep -qx ok
-    snapshots+=("${database}")
+  if [[ "${database}" == smtp.db ]]; then name=SMTP_DB_PATH; else name=CALDAV_DB_PATH; fi
+  source="$(configured_path "${name}" "${database}")"
+  if [[ ! -f "${source}" ]]; then
+    if [[ "${database}" == smtp.db ]]; then
+      echo "mail-backup: there is no mail database at ${source}" >&2
+      exit 1
+    fi
+    echo "mail-backup: no calendar database at ${source}, so none is saved" >&2
+    continue
   fi
+  sqlite3 -readonly "${source}" ".backup '${work_dir}/${database}'"
+  sqlite3 -readonly "${work_dir}/${database}" "PRAGMA quick_check;" \
+    | grep -qx ok
+  snapshots+=("${database}")
 done
 
 if [[ -f "${work_dir}/smtp.db" && -d "${MAIL_DIR}/mail" ]]; then
@@ -71,10 +92,25 @@ if [[ "${#snapshots[@]}" -gt 0 ]]; then
   tar_args+=(-C "${work_dir}" "${snapshots[@]}")
 fi
 
-# BSD tar otherwise writes AppleDouble entries for extended attributes. A
-# portable extractor can restore those entries as extra Maildir messages.
-COPYFILE_DISABLE=1 tar --exclude='mail/*/._*' --exclude='mail/*/.DS_Store' -czf "${partial}" \
-  "${tar_args[@]}"
+# Reading a message renames it. GNU tar then exits with an error, and what it
+# wrote may lack that message, so read everything again. Any other complaint is
+# a real failure.
+moved='(file changed as we read it|File removed before we read it|Exiting with failure status due to previous errors)$'
+errors="${work_dir}/tar-errors"
+for attempt in 1 2 3 4 5; do
+  # BSD tar otherwise writes AppleDouble entries for extended attributes. A
+  # portable extractor can restore those entries as extra Maildir messages.
+  if LC_ALL=C COPYFILE_DISABLE=1 tar --exclude='mail/*/._*' --exclude='mail/*/.DS_Store' -czf "${partial}" \
+    "${tar_args[@]}" 2>"${errors}"; then
+    break
+  fi
+  if [[ "${attempt}" -eq 5 || ! -s "${errors}" ]] || grep -qvE "${moved}" "${errors}"; then
+    cat "${errors}" >&2
+    exit 1
+  fi
+  echo "mail-backup: mail moved while it was read, reading it again" >&2
+  sleep "${MAIL_BACKUP_RETRY_DELAY:-2}"
+done
 tar tzf "${partial}" >/dev/null
 chmod 0600 "${partial}"
 mv "${partial}" "${output}"

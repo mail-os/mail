@@ -146,6 +146,8 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         sudo apt-get install -y --no-install-recommends restic sqlite3
+        python3 ../../scripts/test-mail-backup-archive.py
+        python3 ../../scripts/test-remote-backup.py zig-out/bin/mail
         python3 ../../scripts/test-mail-backup-restore.py zig-out/bin/mail
 
     # tests/ sat at the repo root after packages/zig was split out, where
