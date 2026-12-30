@@ -187,7 +187,8 @@ pub const Issue = union(enum) {
 
 /// Issue a reset token for `username` (a canonical mailbox key), unless the
 /// mailbox is unknown, disabled, has no recovery address, or has had too many
-/// links recently. A new token voids the mailbox's earlier unused ones.
+/// links recently. Earlier links keep working until one is used: anyone can
+/// ask for a link, and must not be able to break the one the owner opens.
 pub fn issue(allocator: std.mem.Allocator, db: *database.Database, username: []const u8, ip: ?[]const u8, now: i64) !Issue {
     var tx = try db.beginTransaction(.write);
     defer tx.deinit();
@@ -226,13 +227,6 @@ pub fn issue(allocator: std.mem.Allocator, db: *database.Database, username: []c
                 return .throttled;
             }
         }
-    }
-    {
-        const s = try tx.prepare("UPDATE mailbox_reset_tokens SET used_at = ?2 WHERE username = ?1 AND used_at IS NULL");
-        defer s.finalize();
-        try s.bind(1, username);
-        try s.bind(2, now);
-        _ = try s.step();
     }
 
     var random: [32]u8 = undefined;
@@ -585,7 +579,7 @@ test "issue answers nothing for unknown, disabled and recovery-less mailboxes" {
     try testing.expect((try issue(a, &db, "off@hq.test", null, 1000)) == .disabled);
 }
 
-test "a reset link works once, expires, and the newest one voids the older" {
+test "a reset link works once, expires, and using one voids the others" {
     var db = try testDb();
     defer db.deinit();
     var auth = auth_mod.AuthBackend.init(testing.allocator, &db);
@@ -610,13 +604,17 @@ test "a reset link works once, expires, and the newest one voids the older" {
     try testing.expect((try lookup(a, &db, &t1, 1000 + token_ttl_seconds)) == null);
     try testing.expect((try complete(a, &db, &auth, &t1, "new-password-456", 1000 + token_ttl_seconds)) == null);
 
-    // A second request, after the minimum interval, voids the first link.
+    // A second request, after the minimum interval, leaves the first link usable.
     const second = try issue(a, &db, "chris@hq.test", null, 1000 + min_link_interval_seconds);
     try testing.expect(second == .issued);
     defer a.free(second.issued.recovery);
     const t2 = second.issued.token;
     try testing.expect(!std.mem.eql(u8, &t1, &t2));
-    try testing.expect((try lookup(a, &db, &t1, 1070)) == null);
+    {
+        const who = (try lookup(a, &db, &t1, 1070)).?;
+        defer a.free(who);
+        try testing.expectEqualStrings("chris@hq.test", who);
+    }
 
     // If either returned field cannot be copied, the owner can still retry.
     for (0..2) |fail_index| {
@@ -634,7 +632,9 @@ test "a reset link works once, expires, and the newest one voids the older" {
     try testing.expect(try auth.verifyCredentials("chris@hq.test", "new-password-456"));
     try testing.expect(!try auth.verifyCredentials("chris@hq.test", "old-password-123"));
 
-    // Used once; malformed tokens never reach the database.
+    // Used once, along with the link from the earlier request; malformed
+    // tokens never reach the database.
+    try testing.expect((try lookup(a, &db, &t1, 1071)) == null);
     try testing.expect((try complete(a, &db, &auth, &t2, "another-password-789", 1071)) == null);
     try testing.expect((try lookup(a, &db, "not-a-token", 1071)) == null);
     const uppercase: [64]u8 = @splat('A');
