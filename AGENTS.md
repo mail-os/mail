@@ -89,65 +89,39 @@ This project uses Zig 0.16.0-dev which has breaking changes from 0.15:
 
 ## Production Server
 
-- **Instance**: `i-0e365c6bd31da4678` (EC2, Amazon Linux 2023, us-east-1)
+- **Host**: Hetzner, Ubuntu, shared with many other apps. `mail.stacksjs.com` points to it. Reach it over SSH as root.
 - **Domain**: `mail.stacksjs.com`
 - **Binary**: `/opt/mail/mail-server` (renamed from `mail` to avoid conflict with `mail/` mailbox dir)
-- **Mailboxes**: `/opt/mail/mail/{username}/new/` (Maildir format)
-- **Database**: `/opt/mail/smtp.db` (SQLite)
+- **Mailboxes**: `/opt/mail/mail/{full address}/new/` (Maildir format)
+- **Databases**: `/opt/mail/smtp.db` and `/opt/mail/caldav.db` (SQLite)
+- **Storage**: the paths above link into an encrypted filesystem at `/var/lib/mail-storage`
 - **Config**: `/etc/mail/mail.env`
 - **TLS**: Let's Encrypt at `/etc/letsencrypt/live/mail.stacksjs.com/`
 - **Service**: `mail.service` (systemd, runs as `mail-server` user with `CAP_NET_BIND_SERVICE`)
-- **Delivery**: Amazon SES (`SMTP_DELIVERY_METHOD=ses`)
+- **Delivery**: straight to the recipient's mail server (`SMTP_DELIVERY_METHOD=direct`), DKIM-signed per domain
 - **Ports**: 25 (SMTP), 465 (SMTPS), 587 (Submission), 143 (IMAP), 993 (IMAPS)
+- **Backups**: `mail-restic-backup.timer` runs daily and stores encrypted copies on AWS and Hetzner. It and the other host jobs run `/usr/local/sbin/stacks-host-ops`, which is built from the Stacks repository. Do not run this repository's `setup-restic-backup.sh` there: it would replace them.
 
-## Deployment via AWS SSM
+## Deployment
 
-Deploy new builds without SSH. The server has SSM agent running and an IAM role with SSM permissions.
+Pushing to `main` never deploys. Run the **Deploy** workflow (`.github/workflows/deploy.yml`) with the full SHA of a commit that passed CI:
 
 ```bash
-# 1. Cross-compile for Linux
-cd packages/zig
-zig build -Dtarget=x86_64-linux
-
-# 2. Upload binary to S3
-aws s3 cp zig-out/bin/mail s3://stacks-production-s3-email/deploy/mail-server-new
-
-# 3. Deploy via SSM (stop service, swap binary, restart)
-aws ssm send-command \
-  --instance-ids i-0e365c6bd31da4678 \
-  --document-name "AWS-RunShellScript" \
-  --parameters 'commands=[
-    "aws s3 cp s3://stacks-production-s3-email/deploy/mail-server-new /tmp/mail-server-new",
-    "chmod +x /tmp/mail-server-new",
-    "systemctl stop mail",
-    "cp /opt/mail/mail-server /opt/mail/mail-server.bak",
-    "mv /tmp/mail-server-new /opt/mail/mail-server",
-    "chown mail-server:mail-server /opt/mail/mail-server",
-    "systemctl start mail",
-    "sleep 2",
-    "systemctl is-active mail"
-  ]'
-
-# 4. Check result
-aws ssm get-command-invocation \
-  --command-id <COMMAND_ID> \
-  --instance-id i-0e365c6bd31da4678
-
-# View logs
-aws ssm send-command \
-  --instance-ids i-0e365c6bd31da4678 \
-  --document-name "AWS-RunShellScript" \
-  --parameters 'commands=["journalctl -u mail --no-pager -n 100"]'
+gh workflow run deploy.yml --ref main -f revision="$(git rev-parse origin/main)"
 ```
 
-The old host key may need updating after instance rebuilds:
+It checks the settings with the new binary, swaps it in, restarts Mail, and puts the old binary back if the protocol checks fail. The previous one stays at `/opt/mail/mail-server.bak`. It then deploys webmail.
+
+`mail-upgrade.timer` also installs new releases daily. Set `MAIL_UPGRADE_ENABLED=false` in `/etc/mail/upgrade.env` to pause it.
+
 ```bash
-ssh-keygen -R mail.stacksjs.com
+ssh root@mail.stacksjs.com systemctl status mail
+ssh root@mail.stacksjs.com journalctl -u mail --no-pager -n 100
 ```
 
 ## Cloud Infrastructure (packages/cloud)
 
-Defined in `cloud.config.ts` using ts-cloud (CloudFormation wrapper):
+Defined in `cloud.config.ts` using ts-cloud (CloudFormation wrapper). This is the AWS setup for self-hosting; production runs on Hetzner:
 
 - **EC2**: t3 instance with security groups for mail ports
 - **SES**: Domain verification, DKIM signing
@@ -207,7 +181,7 @@ Test binaries link against `sqlite3` system library. The argon2 password tests u
 
 - **Add a user**: `mail-server user add <email> <password>` (on server)
 - **Recovery address** (where "Forgot password?" sends the reset link): `mail-server user:local recovery <mailbox> [<address>] [--policy initial|managed] [--clear]`; see WEBMAIL.md "Password recovery"
-- **Check service**: `systemctl status mail` (on server via SSM)
+- **Check service**: `systemctl status mail` (on the server)
 - **View IMAP logs**: `journalctl -u mail | grep IMAP`
 - **Backup**: `mail-server backup create` → S3 bucket `stacks-production-s3-backups`
 - **List domains**: `mail-server domain list`
