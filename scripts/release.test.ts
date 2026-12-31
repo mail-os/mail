@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, test } from 'bun:test'
 import { bumpxArgs, findVersionDrift, readManifestVersion, readManifestVersions, VERSIONED_MANIFESTS } from './release'
@@ -31,5 +32,17 @@ describe('mail release', () => {
 
   test('leaves the interactive level interactive', () => {
     expect(bumpxArgs('prompt', [])).not.toContain('--yes')
+  })
+
+  test('pins release workflow to Pantry v0.11.239 with checksums, changelog, and OIDC npm publish', () => {
+    const workflow = readFileSync(resolve(root, '.github/workflows/release.yml'), 'utf8')
+    expect(workflow).toContain('pantry-pm/pantry/packages/action@ef9d492ee366febb53b100ae6b69af84a805c7a0')
+    expect(workflow).toContain("version: '0.11.239'")
+    expect(workflow).toContain("release-checksums: 'true'")
+    expect(workflow).toContain('release-changelog: auto')
+    expect(workflow).toContain('release-attach-changelog: section')
+    expect(workflow).toContain('pantry publish --npm --access public')
+    expect(workflow).toContain('id-token: write')
+    expect(workflow).not.toContain('NPM_TOKEN:')
   })
 })

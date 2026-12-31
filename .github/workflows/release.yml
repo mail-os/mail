@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish (e.g. v0.3.27)
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,24 +17,57 @@ permissions:
   # though nothing in the workflow reads it directly.
   id-token: write
 
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Build & Release (all platforms)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
     - name: Checkout code
       uses: actions/checkout@v6
       with:
+        ref: ${{ github.event.inputs.tag || github.ref }}
         submodules: recursive
         fetch-depth: 0
 
+    - name: Resolve and verify release tag
+      id: resolve
+      shell: bash
+      env:
+        INPUT_TAG: ${{ github.event.inputs.tag }}
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        TAG="${INPUT_TAG:-$REF_NAME}"
+        if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+          echo "::error::Invalid release tag format: $TAG"
+          exit 1
+        fi
+        VERSION="${TAG#v}"
+        PKG_VER="$(node -p "require('./package.json').version")"
+        if [[ "$VERSION" != "$PKG_VER" ]]; then
+          echo "::error::Tag $TAG does not match package.json version $PKG_VER"
+          exit 1
+        fi
+        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
     - name: Setup project dependencies with Pantry
-      uses: pantry-pm/pantry/packages/action@v0.11.28
+      uses: pantry-pm/pantry/packages/action@ef9d492ee366febb53b100ae6b69af84a805c7a0 # v0.11.239
+      with:
+        version: '0.11.239'
 
     # Pantry provides the pinned native toolchain. The hoisted Bun install
     # provides each workspace's JavaScript dependencies and release builders.
     - name: Install workspace dependencies
       run: bun install --frozen-lockfile
+
+    - name: Verify release manifest lockstep
+      run: bun test scripts/release.test.ts
 
     - name: Build webmail frontend
       # The zig binaries @embedFile packages/zig/src/api/webmail_dist/* (generated,
@@ -38,34 +77,32 @@ jobs:
         bun run build
 
     - name: Cross-compile every platform
-      # build.zig vendors sqlite3.c + links only libc when cross-compiling, so one
-      # Linux box produces linux & macOS (x86_64 + arm64) binaries into
-      # packages/zig/zig-out/cross/<triple>/ — no macOS/ARM runners needed.
+      # build.zig vendors sqlite3.c and links only libc when cross-compiling, so one
+      # Linux box produces linux and macOS (x86_64 and arm64) binaries into
+      # packages/zig/zig-out/cross/<triple>/ without macOS or ARM runners.
       run: |
         cd packages/zig
         zig build -Dall-targets -Doptimize=ReleaseFast
 
     - name: Release via Pantry action
-      # The Pantry action auto-discovers packages/zig/zig-out/cross/<triple>/,
-      # packages each platform, extracts the changelog, and creates the GitHub
-      # release — the whole release flow lives in the action.
-      uses: pantry-pm/pantry/packages/action@v0.11.28
+      # Pantry auto-discovers packages/zig/zig-out/cross/<triple>/, packages each
+      # platform, computes SHA256 checksums, generates release notes via logsmith,
+      # attaches the section changelog, and creates the GitHub release.
+      uses: pantry-pm/pantry/packages/action@ef9d492ee366febb53b100ae6b69af84a805c7a0 # v0.11.239
       with:
+        version: '0.11.239'
         install: 'false'
         release: 'true'
         release-files: 'auto'
-        release-tag: ${{ github.ref_name }}
-        release-token: ${{ secrets.GITHUB_TOKEN }}
-        # "auto" runs logsmith over previous-tag → this-tag rather than trying to
-        # find this tag's heading inside CHANGELOG.md. The changelog logsmith
-        # writes during the version bump has no per-version heading to extract,
-        # so section extraction would come up empty and silently fall through to
-        # the generic notes below.
+        release-tag: ${{ steps.resolve.outputs.tag }}
+        release-checksums: 'true'
         release-changelog: auto
+        release-attach-changelog: section
+        release-token: ${{ secrets.GITHUB_TOKEN }}
         release-notes: |
-          ## mail ${{ github.ref_name }}
+          ## mail ${{ steps.resolve.outputs.tag }}
 
-          Prebuilt binaries for linux & macOS (x86_64 + arm64) are attached below.
+          Prebuilt binaries for Linux and macOS (x86_64 and arm64) and SHA256 checksums are attached below.
 
           Install via pantry:
 
