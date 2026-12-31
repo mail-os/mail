@@ -52,7 +52,9 @@ async function captureShareForm(page, name, height) {
     share.getByRole('combobox', { name: 'Access', exact: true }),
     button(share, 'Share calendar'),
   ]
-  const values = await Promise.all(fields.map(control => control.evaluate(node => {
+  const values = await Promise.all(fields.map(control => control.evaluate((node) => {
+    void getComputedStyle(node).borderColor
+    for (const animation of node.getAnimations()) animation.finish()
     const { height, top } = node.getBoundingClientRect()
     return { height, top, edge: getComputedStyle(node).borderColor }
   })))
@@ -113,7 +115,11 @@ async function phoneSchedule(page) {
       assert(Math.abs(freeTime.x - search.x - search.width - 8) < .5)
       assert(await searchLabelFits(), 'The full search placeholder fits in Day')
       const borders = await page.locator('.calendar-actions-toggle, .calendar-period-buttons .calendar-arrow').evaluateAll(nodes =>
-        nodes.map(node => getComputedStyle(node).border))
+        nodes.map((node) => {
+          void getComputedStyle(node).borderColor
+          for (const animation of node.getAnimations()) animation.finish()
+          return getComputedStyle(node).border
+        }))
       assert.equal(borders.length, 3)
       assert(borders.every(border => border === borders[0]), 'Calendar actions and arrows share one outline')
       await capture(page, `phone-${width}-day-${scheme}-first-viewport`)
@@ -218,6 +224,8 @@ async function renderDay(page, phone) {
   assert(await timeline(page).locator('.calendar-timeline-tick').count() === 24)
   const controls = await page.locator('.calendar-timeline-create').locator('select, button').evaluateAll(nodes =>
     nodes.map((node) => {
+      void getComputedStyle(node).borderColor
+      for (const animation of node.getAnimations()) animation.finish()
       const style = getComputedStyle(node)
       const token = node.matches('button:enabled') ? '--primary-button-border' : '--control-border'
       const color = style.getPropertyValue(token).trim().slice(1).match(/../g)

@@ -52,6 +52,8 @@ try {
     }))
     assert(await account.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth + 1))
     const controls = await passwords.locator('form').evaluate(form => Array.from(form.querySelectorAll('input, select, button')).map((control) => {
+      void getComputedStyle(control).borderColor
+      for (const animation of control.getAnimations()) animation.finish()
       const style = getComputedStyle(control)
       const token = control.matches('button[type=submit]:enabled') ? '--primary-button-border' : '--control-border'
       const color = style.getPropertyValue(token).trim().slice(1).match(/../g)

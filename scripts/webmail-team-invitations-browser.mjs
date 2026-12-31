@@ -40,6 +40,8 @@ async function signIn(account, phone = false) {
 
 async function alignedControls(group, selector, height, sameRow) {
   const controls = await group.locator(selector).evaluateAll(nodes => nodes.map((node) => {
+    void getComputedStyle(node).borderColor
+    for (const animation of node.getAnimations()) animation.finish()
     const { top, bottom, height } = node.getBoundingClientRect()
     const style = getComputedStyle(node)
     const token = node.matches('.wm-action--accent:not(:disabled)') ? '--accent-button-border' : '--control-border'

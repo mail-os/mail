@@ -17,6 +17,8 @@ async function signIn(page, name) {
 async function verifyForm(page, height) {
   const form = page.locator('.mailbox-operator-form')
   const controls = await form.locator('input, button').evaluateAll(elements => elements.map((element) => {
+    void getComputedStyle(element).borderColor
+    for (const animation of element.getAnimations()) animation.finish()
     const style = getComputedStyle(element)
     const token = element.matches('.wm-action--accent:not(:disabled)') ? '--accent-button-border' : '--control-border'
     const channels = style.getPropertyValue(token).trim().slice(1).match(/../g)
