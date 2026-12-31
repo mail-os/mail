@@ -2252,9 +2252,8 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  :is(.mail-primary-button, .calendar-primary, .wm-snapshot-primary, .wm-compose-btn, .wm-send-btn,
-      .login button:not(.wm-action), .wm-writing-settings .wm-writing-save, .wm-rules-primary.wm-action,
-      .wm-attach-chip, .wm-boot button):hover:not(:disabled, [aria-disabled="true"]) {
+  :is(.mail-primary-button:not(.wm-send-btn, .calendar-primary, .wm-snapshot-primary), .wm-compose-btn,
+      .login button:not(.wm-action), .wm-writing-settings .wm-writing-save, .wm-attach-chip, .wm-boot button):hover:not(:disabled, [aria-disabled="true"]) {
     translate: 0 -1px;
   }
   :is(.mail-primary-button, .calendar-primary, .wm-snapshot-primary, .wm-compose-btn, .wm-send-btn,
