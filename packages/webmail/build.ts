@@ -4,6 +4,17 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Script } from 'node:vm'
 import { calendarTimeZoneCatalog } from './build-calendar-timezones'
+import { INTERACTION_CSS } from './interaction-css'
+
+const resetMarker = '\n* { box-sizing: border-box; }'
+
+export function composeStylesheet(baseCss: string): Uint8Array {
+  const index = baseCss.indexOf(resetMarker)
+  const combined = index === -1
+    ? `${INTERACTION_CSS.trim()}\n\n${baseCss}`
+    : `${baseCss.slice(0, index)}\n${INTERACTION_CSS.trim()}\n${baseCss.slice(index)}`
+  return new TextEncoder().encode(combined)
+}
 
 export function stylesheetUrl(styles: Uint8Array): string {
   const hash = new Bun.CryptoHasher('sha256').update(styles).digest('hex').slice(0, 16)
@@ -38,7 +49,7 @@ function renderWebmailPage(page: typeof webmailPages[number]): Promise<string> {
 
 export async function buildWebmail(): Promise<void> {
   const dist = join(root, '../zig/src/api/webmail_dist')
-  const styles = await readFile(join(root, 'public/styles.css'))
+  const styles = composeStylesheet(await readFile(join(root, 'public/styles.css'), 'utf8'))
   const snapshotIconData = await readFile(join(root, 'public/mail-icon-192.png'), 'base64')
   const snapshotIcon = webmailIcon.replace('/mail-icon-192.png', `data:image/png;base64,${snapshotIconData}`)
   await mkdir(dist, { recursive: true })

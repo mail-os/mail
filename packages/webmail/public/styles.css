@@ -27,6 +27,7 @@
   --picker-end-padding: calc(var(--control-inline-padding) + var(--picker-icon-size) + var(--picker-icon-gap));
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Cpath d=%22m4 6 4 4 4-4%22 fill=%22none%22 stroke=%22%23515966%22 stroke-width=%221.5%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/%3E%3C/svg%3E");
   --accent: #0755ad;
+  --focus-ring: var(--accent);
   --accent-button-border: #407dc2;
   --primary: #0866d4;
   --primary-hover: #0756b4;
@@ -154,10 +155,23 @@ body {
   font-weight: 600;
   cursor: pointer;
 }
-.login-link { color: var(--accent); font-weight: 600; text-decoration: none; }
-.login-link:hover, .login-link:focus-visible { text-decoration: underline; }
+.login-link {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  text-decoration-color: transparent;
+}
+.login-link:hover, .login-link:focus-visible { text-decoration-color: currentColor; opacity: .86; }
 .login-forgot { margin: 14px 0 0; text-align: center; font-size: 13px; }
 .login .login-secondary { background: transparent; color: var(--accent); margin-top: 10px; }
+.login .login-secondary:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--accent-soft);
+  border-color: var(--accent-button-border);
+  box-shadow: 0 2px 8px -4px rgb(0 0 0 / .16);
+}
+.login .login-secondary:active:not(:disabled, [aria-disabled="true"]) { background: var(--selected); }
 .login-recovery { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border); }
 .login-recovery h2 { margin: 0 0 4px; font-size: 16px; }
 .login-error {
@@ -241,9 +255,9 @@ select:dir(rtl) { background-position: left var(--control-inline-padding) center
   select { background-image: none; padding-inline-end: var(--control-inline-padding); }
 }
 button { cursor: pointer; }
-button:disabled { opacity: .5; cursor: default; }
+button:disabled { opacity: .5; cursor: not-allowed; }
 :is(button, input, textarea, select, a):focus-visible,
-input:is([type=date], [type=time], [type=datetime-local]):focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+input:is([type=date], [type=time], [type=datetime-local]):focus-within { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: 2px; }
 .wm { display: grid; grid-template-columns: 210px minmax(0, 1fr); height: 100dvh; }
 .wm-folders { display: flex; flex-direction: column; gap: 16px; padding: 20px 12px; background: var(--sidebar); border-right: 1px solid var(--border); min-height: 0; }
 .wm-brand { padding: 0 12px; font-size: 20px; font-weight: 750; letter-spacing: -.5px; }
@@ -280,7 +294,20 @@ input:is([type=date], [type=time], [type=datetime-local]):focus-within { outline
 .wm-filter-checks { display: flex; flex-wrap: wrap; gap: 12px; }
 .wm-filter-checks label { flex-direction: row; align-items: center; color: var(--text); }
 input[type=checkbox] { accent-color: var(--accent); }
-.wm-clear-search { border: 0; padding: 4px 0; background: transparent; color: var(--accent); font-size: 12px; cursor: pointer; }
+.wm-clear-search {
+  border: 0;
+  border-radius: 5px;
+  padding: 4px 6px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: transparent;
+}
+.wm-clear-search:hover:not(:disabled, [aria-disabled="true"]) { background: var(--accent-soft); text-decoration-color: currentColor; }
 .wm-search-form > .wm-clear-search { margin-top: 8px; }
 .wm-list-options, .wm-selection-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; font-size: 12px; border-bottom: 1px solid var(--border); }
 .wm-list-options { color: var(--muted); }
@@ -360,7 +387,9 @@ input[type=checkbox] { accent-color: var(--accent); }
 .wm-thread-members .wm-msg { padding-block: 11px; }
 .wm-folder-badge { display: inline-block; align-self: flex-start; padding: 2px 6px; border-radius: 4px; color: var(--muted); background: var(--bg); font-size: 10px; }
 .wm-pagination { display: flex; justify-content: space-between; align-items: center; padding: 12px; gap: 8px; border-top: 1px solid var(--border); font-size: 12px; }
-.wm-pagination button { display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: var(--accent); padding: 5px; }
+.wm-pagination button { display: inline-flex; align-items: center; gap: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--accent); padding: 5px 8px; }
+.wm-pagination button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--accent-soft); }
+.wm-pagination button:active:not(:disabled, [aria-disabled="true"]) { background: var(--selected); }
 .wm-pagination .mail-icon { width: 13px; height: 13px; }
 .wm-read { background: var(--panel); display: flex; flex-direction: column; min-width: 0; overflow-y: auto; }
 .wm-back { display: none; }
@@ -498,7 +527,7 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 .wm-dropzone--active { border-color: var(--accent); background: var(--accent-soft); }
 .wm-dropzone small { margin-inline-start: auto; }
 .wm-dropzone label:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-.wm-dropzone label:has(input:disabled) { opacity: .55; cursor: default; }
+.wm-dropzone label:has(input:disabled) { opacity: .55; cursor: not-allowed; }
 .wm-file-input { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 .wm-compose-attachments { padding: 0 20px; list-style: none; margin: 10px 0; }
 .wm-compose-attachments li { display: flex; gap: 8px; align-items: center; margin-top: 8px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; }
@@ -1194,7 +1223,7 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 .wm-snapshot-form input { width: 100%; }
 .wm-team-thread-header { padding-block-end: 4px; border-block-end: 1px solid var(--border); }
 .wm-team-thread-header-title { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.wm-team-thread-header .mail-icon-button[aria-disabled=true] { color: var(--control-disabled-text); cursor: default; }
+.wm-team-thread-header .mail-icon-button[aria-disabled=true] { color: var(--control-disabled-text); cursor: not-allowed; }
 .wm-team-thread-header .mail-icon-button[aria-disabled=true]:hover { background: transparent; }
 .wm-team-thread-summary { display: grid; gap: 4px; overflow-wrap: anywhere; }
 .wm-team-thread-subject { margin: 0; font-size: 17px; font-weight: 650; line-height: 1.25; overflow-wrap: anywhere; }
@@ -1495,7 +1524,8 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 .wm-placement-info { display: flex; align-items: flex-start; gap: 6px; }
 .wm-placement-info .mail-icon { width: 14px; height: 14px; }
 .wm-back .mail-icon { width: 14px; height: 14px; }
-.wm-compose-btn:focus-visible, .wm-folder:focus-visible, .wm-msg:focus-visible { outline-offset: -2px; }
+.wm-folder:focus-visible, .wm-msg:focus-visible { outline-offset: -2px; }
+.wm-compose-btn:focus-visible { outline-offset: 2px; }
 
 .wm-composer { border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--app-shadow), 0 18px 65px rgb(0 0 0 / .20); }
 .wm-composer-head, .wm-composer-foot { background: var(--toolbar); }
@@ -1591,7 +1621,7 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 .wm-list-toggle:hover { background: var(--hover); color: var(--text); }
 .wm-list-toggle:has(input:checked, input[aria-checked=mixed]) { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .wm-list-toggle:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
-.wm-list-toggle:has(input:disabled) { opacity: .5; cursor: default; }
+.wm-list-toggle:has(input:disabled) { opacity: .5; cursor: not-allowed; }
 .wm-list-options .wm-select-all { display: none; }
 .wm-list--selecting .wm-list-options .wm-select-all { display: inline-flex; }
 .wm-list-body { padding: 6px 9px; }
@@ -1637,7 +1667,7 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 .wm-message-check:is(:checked, :indeterminate)::after { content: ''; grid-area: 1 / 1; box-sizing: border-box; border-color: var(--on-primary); border-style: solid; }
 .wm-message-check:checked:not(:indeterminate)::after { inline-size: 5px; block-size: 9px; border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); }
 .wm-message-check:indeterminate::after { inline-size: 8px; border-width: 2px 0 0; }
-.wm-message-check:disabled { cursor: default; }
+.wm-message-check:disabled { cursor: not-allowed; }
 .wm-list--selecting .wm-message-check { opacity: 1; }
 .wm-msg-from { font-weight: 560; }
 .wm-message-row--unread .wm-msg-from { font-weight: 670; }
@@ -1764,7 +1794,7 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 
 /* The highlight stays inside the blue outline, away from the label. */
 :is(.mail-primary-button, .calendar-primary, .wm-snapshot-primary, .wm-compose-btn, .wm-send-btn,
-    .login button:not(.login-secondary, .wm-action), .wm-writing-settings .wm-writing-save):enabled {
+    .login button:not(.login-secondary, .wm-action), .wm-writing-settings .wm-writing-save, .wm-rules-primary.wm-action):enabled:not([aria-disabled="true"]) {
   border-color: var(--primary-button-border);
   background-color: var(--primary);
   background-image: linear-gradient(180deg, var(--primary-button-top), var(--primary-button-bottom));
@@ -1773,9 +1803,14 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 
   &:hover {
     background-image: linear-gradient(180deg, var(--primary-button-hover-top), var(--primary-button-hover-bottom));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / .22), 0 6px 16px -8px color-mix(in srgb, var(--primary) 75%, transparent);
+    filter: brightness(1.04);
   }
 
-  &:active { box-shadow: inset 0 1px 2px rgb(0 0 0 / .22); }
+  &:active {
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / .22);
+    filter: brightness(.97);
+  }
 }
 
 .wm-action:disabled { opacity: 1; color: var(--control-disabled-text); }
@@ -2099,3 +2134,156 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 .mailbox-operator-pages { display: flex; gap: 8px; margin-block-end: 6px; }
 .mailbox-operator-grid .mailbox-operator-notice { margin-block-end: 0; color: var(--success); overflow-wrap: anywhere; }
 @media (max-width: 680px) { .mailbox-operator-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* Tactile hover, press, disclosure, link, and motion refinements. */
+:where(input:not([type=checkbox], [type=radio], [type=hidden], [hidden], .wm-file-input), select, textarea, .mail-search-field, .calendar-picker-field) {
+  transition: background-color var(--t-interactive), border-color var(--t-interactive), color var(--t-interactive), box-shadow var(--t-interactive);
+}
+.wm-list-toggle {
+  transition: color var(--t-interactive), background-color var(--t-interactive), border-color var(--t-interactive), opacity var(--t-interactive), scale var(--t-interactive);
+}
+.wm-message-check, .wm-message-check::before {
+  transition: background-color var(--t-interactive), border-color var(--t-interactive), opacity var(--t-interactive);
+}
+.wm-disclosure-indicator, .wm-install-chevron, .wm-mailboxes-indicator, .calendar-actions-toggle .mail-icon {
+  transition: transform var(--t-interactive), color var(--t-interactive);
+}
+.wm-action:hover:where(:not(:disabled, [aria-disabled="true"])) {
+  background-color: var(--control-hover);
+  box-shadow: 0 2px 8px -4px rgb(0 0 0 / .16);
+}
+.wm-action:active:where(:not(:disabled, [aria-disabled="true"])) {
+  background-color: var(--control-pressed);
+  box-shadow: none;
+}
+.wm-action--danger:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--control-border));
+  box-shadow: 0 2px 8px -4px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.wm-action--danger:active:not(:disabled, [aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--danger) 18%, var(--panel));
+}
+.wm-action--accent:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--selected);
+  box-shadow: 0 2px 8px -4px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.wm-action--accent:active:not(:disabled, [aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+}
+.wm-action--quiet:hover:not(:disabled, [aria-disabled="true"]),
+.wm-message-toolbar .wm-action:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--hover);
+  color: var(--text);
+  box-shadow: none;
+}
+.wm-file-link-settings .wm-action:hover:not(:disabled, [aria-disabled="true"]) { background: var(--control-hover); }
+.wm-file-link-settings .wm-action--danger:hover:not(:disabled, [aria-disabled="true"]) { background: var(--danger-soft); }
+.wm-writing-settings .wm-private-tabs .wm-action:hover:not(:disabled, [aria-disabled="true"], [aria-pressed=true]) { background: var(--hover); color: var(--text); }
+.wm-boot button {
+  padding: 7px 14px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--control-radius);
+  background: var(--control-fill);
+  color: var(--text);
+  font-weight: 550;
+}
+.wm-boot button:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--control-hover);
+  box-shadow: 0 2px 8px -4px rgb(0 0 0 / .16);
+}
+.wm-folder:hover:not([aria-current=page]) { background: var(--hover); color: var(--text); }
+.wm-folder:active:not([aria-current=page]) { background: var(--control-pressed); }
+.wm-msg { border-radius: inherit; }
+.wm-msg:hover { background: var(--hover); }
+.wm-message-row--active .wm-msg:hover { background: transparent; }
+.wm-library-message:hover { background: var(--hover); }
+.wm-back { border-radius: 6px; }
+.wm-back:hover:not(:disabled, [aria-disabled="true"]) { background: var(--hover); }
+.wm-collection-link {
+  border-radius: 6px;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: transparent;
+}
+.wm-collection-link:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--accent-soft);
+  text-decoration-color: currentColor;
+}
+.wm-recipient-chip button { border-radius: 4px; }
+.wm-recipient-chip button:hover:not(:disabled, [aria-disabled="true"]) { background: color-mix(in srgb, currentColor 14%, transparent); }
+.wm-attach-chip:hover { border-color: var(--accent-button-border); background: var(--hover); }
+.wm-team-thread-download {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: transparent;
+}
+.wm-team-thread-download:hover { background: var(--selected); text-decoration-color: currentColor; }
+.health-nav a, .calendar-nav a {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  text-decoration-color: transparent;
+}
+.health-nav a:hover, .calendar-nav a:hover { text-decoration-color: currentColor; opacity: .86; }
+:is(.wm-session, .wm-health-banner, .wm-library-row, .calendar-task-summary, .wm-invitation-calendar) a {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+:is(.wm-session, .wm-health-banner, .wm-library-row, .calendar-task-summary, .wm-invitation-calendar) a:hover {
+  text-decoration-color: currentColor;
+  opacity: .86;
+}
+.wm-nav-disclosure > summary:hover { background: var(--hover); color: var(--text); }
+.wm-team-panel summary:hover { background: var(--hover); color: var(--accent); }
+.wm-install-help summary { border-radius: var(--control-radius); padding-inline: 4px; }
+.wm-install-help summary:hover { background: var(--hover); color: var(--accent); }
+.wm-writing-insert summary { border-radius: 5px; padding: 2px 5px; }
+.wm-writing-insert summary:hover { background: var(--accent-soft); }
+:is(.wm-assistant-audit, .wm-assistant-subjects, .wm-invitation-source) summary:hover { color: var(--accent); }
+.calendar-day-today .calendar-day-link:hover { background: var(--primary-hover); color: var(--on-primary); }
+.calendar-picker-trigger:hover:not(:disabled, [aria-disabled="true"]) {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.mail-primary-button, .calendar-primary, .wm-snapshot-primary, .wm-compose-btn, .wm-send-btn,
+      .login button:not(.wm-action), .wm-writing-settings .wm-writing-save, .wm-rules-primary.wm-action,
+      .wm-action:not(.wm-action--quiet), .wm-attach-chip, .wm-boot button):hover:not(:disabled, [aria-disabled="true"]) {
+    translate: 0 -1px;
+  }
+  :is(.mail-primary-button, .calendar-primary, .wm-snapshot-primary, .wm-compose-btn, .wm-send-btn,
+      .login button:not(.wm-action), .wm-writing-settings .wm-writing-save, .wm-rules-primary.wm-action,
+      .wm-action:not(.wm-action--quiet), .wm-attach-chip, .wm-boot button):active:not(:disabled, [aria-disabled="true"]) {
+    translate: 0 0;
+    scale: 0.985;
+  }
+  :is(.wm-action--quiet, .wm-tool, .wm-refresh, .wm-logout, .wm-composer-close, .wm-search-submit,
+      .wm-back, .wm-pagination button, .wm-list-toggle, .calendar-day-link, .calendar-day-add,
+      .calendar-year-day):active:not(:disabled, [aria-disabled="true"]) {
+    scale: 0.97;
+  }
+  :is(.wm-folder, .wm-shared-row, .wm-contact-row, .calendar-entry, .calendar-result, .calendar-timeline-event):active:not([aria-current="page"], [aria-current="true"]) {
+    scale: 0.99;
+  }
+  :is(.health-nav, .calendar-nav) a:hover > .mail-icon[data-icon="back"]:first-child {
+    translate: -2px 0;
+  }
+  .mail-icon[data-icon="back"] {
+    transition: translate var(--t-interactive);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wm-list-toggle {
+    transition: color var(--t-interactive), background-color var(--t-interactive), border-color var(--t-interactive), opacity var(--t-interactive);
+  }
+  .wm-disclosure-indicator, .wm-install-chevron, .wm-mailboxes-indicator, .calendar-actions-toggle .mail-icon {
+    transition: color var(--t-interactive);
+  }
+}
