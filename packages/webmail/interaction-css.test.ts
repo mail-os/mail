@@ -64,10 +64,10 @@ describe('the interaction baseline', () => {
 })
 
 describe('webmail button, link, disclosure, and focus refinements', () => {
-  it('primary buttons brighten and glow on hover, press on active, and stay static while disabled', () => {
+  it('primary buttons shift gradient and glow on hover, press on active, and stay static while disabled', () => {
     expect(sheet).toContain('.wm-rules-primary.wm-action):enabled:not([aria-disabled="true"])')
-    expect(sheet).toContain('filter: brightness(1.04);')
-    expect(sheet).toContain('filter: brightness(.97);')
+    expect(sheet).toContain('0 6px 16px -8px color-mix(in srgb, var(--primary) 75%, transparent)')
+    expect(sheet).toContain('inset 0 1px 2px rgb(0 0 0 / .22)')
     expect(sheet).toContain('button:disabled { opacity: .5; cursor: not-allowed; }')
   })
 
