@@ -15,14 +15,11 @@ const config: DesktopConfig = {
     appName: 'Mail OS',
     bundleId: 'org.mail-os.app',
     teamId: envVars.APPLE_TEAM_ID || '3JJRNQW6B7',
-    version: envVars.MACOS_APP_VERSION || '0.3.26',
-    buildNumber: envVars.APPLE_BUILD_NUMBER || '1',
-    minimumSystemVersion: '13.0',
-    category: 'public.app-category.productivity',
+    ...(envVars.MACOS_APP_VERSION ? { version: envVars.MACOS_APP_VERSION } : {}),
+    ...(envVars.APPLE_BUILD_NUMBER ? { buildNumber: envVars.APPLE_BUILD_NUMBER } : {}),
     url: envVars.MAIL_WEBMAIL_URL || 'https://mail.stacksjs.com',
     nativeScreens: ['Main', 'Settings'],
     nativeScreensDir: 'resources/native/desktop',
-    initialScreen: 'Main',
     ...(envVars.DESKTOP_DISTRIBUTION === 'app-store' || envVars.MACOS_NATIVE_AGENT === '0'
       ? {}
       : {
@@ -42,10 +39,7 @@ const config: DesktopConfig = {
       trafficLights: [16, 16],
     },
     icon: 'resources/desktop/icon.png',
-    sandbox: true,
     privacy: {
-      tracking: false,
-      collectedDataTypes: [],
       accessedApiTypes: [
         {
           type: 'NSPrivacyAccessedAPICategoryUserDefaults',
@@ -57,13 +51,10 @@ const config: DesktopConfig = {
   webview: {
     appName: 'Mail OS',
     appId: 'org.mail-os.desktop',
-    version: '0.3.26',
     description: 'Native macOS mail client for Mail OS built with Stacks and Craft.',
     homepage: 'https://mail.stacksjs.com',
     icon: 'resources/desktop/icon.png',
     window: {
-      title: 'Mail OS',
-      width: 1280,
       height: 820,
       titlebarHidden: true,
       arguments: [
@@ -78,7 +69,6 @@ const config: DesktopConfig = {
     },
     agent: {
       entry: 'app/Desktop/NativeAgent.ts',
-      views: 'resources/desktop',
     },
     urlSchemes: ['mail-os', 'mailto'],
     macos: {

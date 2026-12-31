@@ -1,7 +1,8 @@
+import { loadMacosDesktop, loadWebviewDesktop, validateMacosDesktop } from '@stacksjs/desktop-build'
 import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   compressHomeAppBundleZstd,
   ensurePackagedApiUrl,
@@ -36,5 +37,27 @@ describe('desktop build pipeline helpers', () => {
     finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('infers desktop version and standard macOS defaults from package.json', async () => {
+    const pkgRoot = resolve(import.meta.dir, '..')
+    const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8')) as { version: string }
+    const macos = await loadMacosDesktop(pkgRoot, pkg.version)
+    const webview = await loadWebviewDesktop(pkgRoot, pkg.version)
+
+    expect(macos).not.toBeNull()
+    expect(macos!.version).toBe(pkg.version)
+    expect(macos!.buildNumber).toBe(pkg.version)
+    expect(macos!.minimumSystemVersion).toBe('13.0')
+    expect(macos!.category).toBe('public.app-category.productivity')
+    expect(macos!.initialScreen).toBe('Main')
+    expect(macos!.sandbox).toBe(true)
+    expect(validateMacosDesktop(macos!)).toEqual([])
+
+    expect(webview).not.toBeNull()
+    expect(webview!.version).toBe(pkg.version)
+    expect(webview!.window.title).toBe('Mail OS')
+    expect(webview!.window.width).toBe(1280)
+    expect(webview!.agent.views).toBe('resources/desktop')
   })
 })
