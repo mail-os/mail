@@ -21,6 +21,19 @@ const Transport = union(enum) {
         }
     }
 
+    /// Send a message body, giving up once `limit_ms` has passed. The socket
+    /// timeout alone never ends a server that keeps reading a little.
+    fn writeWithin(self: Transport, data: []const u8, limit_ms: i64) !void {
+        const started = time_compat.milliTimestamp();
+        var rest = data;
+        while (rest.len > 0) {
+            const piece = rest[0..@min(rest.len, 16 * 1024)];
+            try self.writeAll(piece);
+            rest = rest[piece.len..];
+            if (rest.len > 0 and time_compat.milliTimestamp() - started > limit_ms) return error.SocketWriteFailed;
+        }
+    }
+
     fn readChunk(self: Transport, buf: []u8) !usize {
         switch (self) {
             .plain => |fd| {
@@ -45,6 +58,13 @@ const Transport = union(enum) {
 };
 
 const reply_limit_ms = 60_000;
+/// How long a server may take over everything before the message itself.
+const setup_limit_ms = 240_000;
+/// How long it may take to read the message: two minutes, and as long as
+/// 32 KB a second needs.
+fn bodyLimitMs(len: usize) i64 {
+    return 120_000 + @as(i64, @intCast(len / 32));
+}
 /// How long to wait for the verdict on a whole message. Servers scan mail
 /// before answering, and hanging up early gets the message delivered twice.
 const final_reply_limit_s = 300;
@@ -116,8 +136,10 @@ const SmtpReply = struct {
 /// Read a complete (possibly multi-line) SMTP reply over a Transport.
 /// Enforces matching 3-digit codes across continuation lines, rejects replies
 /// that overflow `buf`, and rejects unexpected pipelined trailing bytes.
-fn readReply(t: Transport, buf: []u8) !SmtpReply {
-    return readReplyWithin(t, buf, reply_limit_ms);
+///
+/// `ends_ms` is when the server's time for the whole exchange is up.
+fn readReply(t: Transport, buf: []u8, ends_ms: i64) !SmtpReply {
+    return readReplyWithin(t, buf, @min(reply_limit_ms, ends_ms - time_compat.milliTimestamp()));
 }
 
 /// The socket timeout restarts with every byte, so a server that sends its
@@ -454,9 +476,7 @@ test "security: a bare CR in a header never becomes a new header line" {
 /// IPv4 addresses for outbound direct SMTP to prevent SSRF and self-delivery
 /// loops when recipient domains publish hostile MX/A records.
 fn isBlockedOutboundIpv4(ip: [4]u8) bool {
-    if (std.c.getenv("SMTP_ALLOW_PRIVATE_MX")) |v| {
-        if (std.mem.eql(u8, std.mem.sliceTo(v, 0), "1")) return false;
-    }
+    if (privateMxAllowed()) return false;
     return ip[0] == 0 or // 0.0.0.0/8 unspecified
         ip[0] == 10 or // 10.0.0.0/8 RFC 1918
         ip[0] == 127 or // 127.0.0.0/8 loopback
@@ -467,18 +487,80 @@ fn isBlockedOutboundIpv4(ip: [4]u8) bool {
         ip[0] >= 224; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
 }
 
+fn privateMxAllowed() bool {
+    const v = std.c.getenv("SMTP_ALLOW_PRIVATE_MX") orelse return false;
+    return std.mem.eql(u8, std.mem.sliceTo(v, 0), "1");
+}
+
+/// The same for IPv6: only global unicast addresses (2000::/3), without the
+/// ranges in it that are for documentation or carry an IPv4 address inside.
+fn isBlockedOutboundIpv6(ip: [16]u8) bool {
+    if (privateMxAllowed()) return false;
+    return (ip[0] & 0xE0) != 0x20 or
+        std.mem.startsWith(u8, &ip, &.{ 0x20, 0x01, 0x0d, 0xb8 }) or // 2001:db8::/32 documentation
+        std.mem.startsWith(u8, &ip, &.{ 0x20, 0x01, 0, 0 }) or // 2001::/32 Teredo
+        std.mem.startsWith(u8, &ip, &.{ 0x20, 0x02 }); // 2002::/16 6to4
+}
+
+test "security: mail never goes to a private IPv6 address" {
+    const t = std.testing;
+    for ([_][]const u8{ "::", "::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "fe80::1", "fd00::1", "ff02::1", "2001:db8::1", "2001::1", "2002:a00:1::1" }) |text| {
+        const address = try socket_compat.Address.parseIp(text, 25);
+        try t.expect(address.family == .ipv4 or isBlockedOutboundIpv6(address.addr.ipv6));
+    }
+    const public = try socket_compat.Address.parseIp("2a00:1450:4001:80b::200e", 25);
+    try t.expect(!isBlockedOutboundIpv6(public.addr.ipv6));
+}
+
+/// Connect to a receiving server. IPv6 is used only when the server has no
+/// IPv4 address at all: many receivers refuse mail over IPv6 from a sender
+/// whose reverse DNS or SPF record covers only IPv4.
 fn connectOutboundMx(mx_host_z: [:0]const u8, mx_host: []const u8) !std.posix.socket_t {
+    return connectOver(.ipv4, mx_host_z, mx_host) catch |err| connectFailure(
+        if (err == error.NoAddress) connectOver(.ipv6, mx_host_z, mx_host) else err,
+        mx_host,
+    );
+}
+
+/// Say why no server could be reached, and give the error the queue knows.
+fn connectFailure(result: anyerror!std.posix.socket_t, mx_host: []const u8) !std.posix.socket_t {
+    return result catch |err| switch (err) {
+        error.NoAddress => {
+            std.log.err("Failed to resolve MX host {s}", .{mx_host});
+            return error.MxResolutionFailed;
+        },
+        error.PrivateAddress => {
+            std.log.err("Refusing delivery to {s}: all resolved MX addresses are private or loopback", .{mx_host});
+            return error.MxResolutionFailed;
+        },
+        else => err,
+    };
+}
+
+test "a server without an IPv4 address is looked up over IPv6" {
+    const t = std.testing;
+    try t.expectError(error.NoAddress, connectOver(.ipv4, "::1", "::1"));
+    // Found, and refused as an address of this machine.
+    try t.expectError(error.PrivateAddress, connectOver(.ipv6, "::1", "::1"));
+    try t.expectError(error.PrivateAddress, connectOver(.ipv4, "127.0.0.1", "127.0.0.1"));
+}
+
+/// error.NoAddress means the name has no address of this family. A lookup
+/// that could not be answered is a failure of its own.
+fn connectOver(family: socket_compat.AddressFamily, mx_host_z: [:0]const u8, mx_host: []const u8) !std.posix.socket_t {
+    const af: @FieldType(std.c.addrinfo, "family") = if (family == .ipv4) std.posix.AF.INET else std.posix.AF.INET6;
     const hints = std.mem.zeroInit(std.c.addrinfo, .{
-        .family = std.posix.AF.INET,
+        .family = af,
         .socktype = std.posix.SOCK.STREAM,
     });
 
     var result: ?*std.c.addrinfo = null;
     const gai_ret = std.c.getaddrinfo(mx_host_z.ptr, "25", &hints, &result);
-    if (@backingInt(gai_ret) != 0 or result == null) {
-        std.log.err("Failed to resolve MX host {s}", .{mx_host});
+    if (gai_ret == .AGAIN) {
+        std.log.warn("Could not look up MX host {s} for now", .{mx_host});
         return error.MxResolutionFailed;
     }
+    if (@backingInt(gai_ret) != 0 or result == null) return error.NoAddress;
     defer std.c.freeaddrinfo(result.?);
 
     var saw_address = false;
@@ -486,17 +568,34 @@ fn connectOutboundMx(mx_host_z: [:0]const u8, mx_host: []const u8) !std.posix.so
     var cur = result;
     while (cur) |entry| : (cur = entry.next) {
         const addr = entry.addr orelse continue;
-        if (entry.family != std.posix.AF.INET or entry.addrlen < @sizeOf(std.posix.sockaddr.in)) continue;
-        saw_address = true;
-        const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(addr));
-        const ip: [4]u8 = @bitCast(sin.addr);
-        if (isBlockedOutboundIpv4(ip)) {
-            std.log.warn("Skipping private/loopback MX IP {d}.{d}.{d}.{d} for {s}", .{ ip[0], ip[1], ip[2], ip[3], mx_host });
-            continue;
+        switch (family) {
+            .ipv4 => {
+                if (entry.family != std.posix.AF.INET or entry.addrlen < @sizeOf(std.posix.sockaddr.in)) continue;
+                saw_address = true;
+                const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(addr));
+                const ip: [4]u8 = @bitCast(sin.addr);
+                if (isBlockedOutboundIpv4(ip)) {
+                    std.log.warn("Skipping private/loopback MX IP {d}.{d}.{d}.{d} for {s}", .{ ip[0], ip[1], ip[2], ip[3], mx_host });
+                    continue;
+                }
+            },
+            .ipv6 => {
+                if (entry.family != std.posix.AF.INET6 or entry.addrlen < @sizeOf(std.posix.sockaddr.in6)) continue;
+                saw_address = true;
+                const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(addr));
+                if (isBlockedOutboundIpv6(sin6.addr)) {
+                    std.log.warn("Skipping a private IPv6 address of MX host {s}", .{mx_host});
+                    continue;
+                }
+            },
         }
         saw_allowed = true;
 
-        const sock = try socket_compat.openOutboundIpv4();
+        const sock = socket_compat.openOutbound(family) catch |err| {
+            // This machine may have no IPv6 at all.
+            if (family == .ipv6) break;
+            return err;
+        };
         const tv: std.posix.timeval = .{ .sec = 30, .usec = 0 };
         socket_compat.setOption(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
         socket_compat.setOption(sock, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
@@ -507,10 +606,7 @@ fn connectOutboundMx(mx_host_z: [:0]const u8, mx_host: []const u8) !std.posix.so
         _ = std.c.close(sock);
     }
 
-    if (saw_address and !saw_allowed) {
-        std.log.err("Refusing delivery to {s}: all resolved MX addresses are private or loopback", .{mx_host});
-        return error.MxResolutionFailed;
-    }
+    if (saw_address and !saw_allowed) return error.PrivateAddress;
     std.log.err("Failed to connect to MX host {s}:25", .{mx_host});
     return error.MxConnectFailed;
 }
@@ -534,7 +630,7 @@ fn deliverOnce(
 
     const sock = try connectOutboundMx(mx_host_z, mx_host);
     defer _ = std.c.close(sock);
-    return deliverOver(allocator, sock, from, to, raw_message, our_hostname, mx_host, attempt_tls);
+    return deliverOver(allocator, sock, from, to, raw_message, our_hostname, mx_host, attempt_tls, setup_limit_ms);
 }
 
 /// The SMTP conversation of one delivery attempt, over a connected socket.
@@ -547,10 +643,12 @@ fn deliverOver(
     our_hostname: []const u8,
     mx_host: []const u8,
     attempt_tls: bool,
+    setup_ms: i64,
 ) !void {
     if (!isSafeEnvelopeFrom(from) or !isSafeAddress(to) or !isSafeHostname(our_hostname)) {
         return error.InvalidAddress;
     }
+    const ends = time_compat.milliTimestamp() + setup_ms;
 
     // SMTP conversation
     var recv_buf: [4096]u8 = undefined;
@@ -559,20 +657,20 @@ fn deliverOver(
     var used_tls = false;
 
     // Read greeting (220)
-    const greeting = readReply(transport, &recv_buf) catch return error.SmtpGreetingFailed;
+    const greeting = readReply(transport, &recv_buf, ends) catch return error.SmtpGreetingFailed;
     if (greeting.code != 220) {
         std.log.warn("MX server {s} greeting not 220: {s}", .{ mx_host, recv_buf[0..@min(greeting.len, 100)] });
         return error.SmtpGreetingFailed;
     }
 
     // EHLO (cleartext) — note whether STARTTLS is on offer.
-    const ehlo_len = try ehlo(allocator, transport, our_hostname, &recv_buf);
+    const ehlo_len = try ehlo(allocator, transport, our_hostname, &recv_buf, ends);
     const starttls_offered = containsIgnoreCase(recv_buf[0..ehlo_len], "STARTTLS");
 
     // STARTTLS upgrade (RFC 3207).
     if (attempt_tls and starttls_offered) {
         try transport.writeAll("STARTTLS\r\n");
-        const st = readReply(transport, &recv_buf) catch return error.SmtpStartTlsFailed;
+        const st = readReply(transport, &recv_buf, ends) catch return error.SmtpStartTlsFailed;
         if (st.code == 220) {
             tls_stream = smtp_tls.clientHandshake(socket_compat.Connection{ .fd = sock }, mx_host) catch {
                 // We already sent STARTTLS; this socket can't fall back to
@@ -582,7 +680,7 @@ fn deliverOver(
             transport = .{ .tls = &tls_stream };
             used_tls = true;
             // Re-EHLO over the encrypted channel (the prior EHLO is discarded).
-            _ = try ehlo(allocator, transport, our_hostname, &recv_buf);
+            _ = try ehlo(allocator, transport, our_hostname, &recv_buf, ends);
         } else {
             std.log.warn("STARTTLS refused by {s} after advertising it: {s}", .{ mx_host, recv_buf[0..@min(st.len, 100)] });
             // Continue cleartext on the same connection.
@@ -594,7 +692,7 @@ fn deliverOver(
         const cmd = try std.fmt.allocPrint(allocator, "MAIL FROM:<{s}>\r\n", .{from});
         defer allocator.free(cmd);
         try transport.writeAll(cmd);
-        const reply = readReply(transport, &recv_buf) catch return error.SmtpMailFromFailed;
+        const reply = readReply(transport, &recv_buf, ends) catch return error.SmtpMailFromFailed;
         if (reply.code != 250) {
             std.log.warn("MAIL FROM rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             return unexpectedReply(reply.code, error.SmtpMailFromFailed);
@@ -606,7 +704,7 @@ fn deliverOver(
         const cmd = try std.fmt.allocPrint(allocator, "RCPT TO:<{s}>\r\n", .{to});
         defer allocator.free(cmd);
         try transport.writeAll(cmd);
-        const reply = readReply(transport, &recv_buf) catch return error.SmtpRcptToFailed;
+        const reply = readReply(transport, &recv_buf, ends) catch return error.SmtpRcptToFailed;
         if (reply.code != 250 and reply.code != 251) {
             std.log.warn("RCPT TO rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             // The address does not exist: no later attempt can change that.
@@ -618,7 +716,7 @@ fn deliverOver(
     // DATA
     try transport.writeAll("DATA\r\n");
     {
-        const reply = readReply(transport, &recv_buf) catch return error.SmtpDataFailed;
+        const reply = readReply(transport, &recv_buf, ends) catch return error.SmtpDataFailed;
         if (reply.code != 354) {
             std.log.warn("DATA rejected by {s}: {s}", .{ mx_host, recv_buf[0..@min(reply.len, 100)] });
             return unexpectedReply(reply.code, error.SmtpDataFailed);
@@ -631,7 +729,7 @@ fn deliverOver(
     const smtp_body = try normalizeForSmtp(allocator, raw_message);
     defer allocator.free(smtp_body);
 
-    try transport.writeAll(smtp_body);
+    try transport.writeWithin(smtp_body, bodyLimitMs(smtp_body.len));
 
     // Ensure message ends with \r\n.\r\n (normalizeForSmtp guarantees CRLF
     // line endings, so we only need to add the terminator when missing).
@@ -665,6 +763,7 @@ fn deliverOver(
 const ScriptedServer = struct {
     fd: std.posix.socket_t,
     replies: []const []const u8,
+    delay_ms: u64 = 0,
 
     fn run(self: ScriptedServer) void {
         defer _ = std.c.close(self.fd);
@@ -680,6 +779,7 @@ const ScriptedServer = struct {
                 used += @intCast(n);
             }
             used = 0;
+            if (self.delay_ms > 0) time_compat.sleepMs(self.delay_ms);
             sendAll(self.fd, reply) catch return;
         }
         if (self.replies.len == 4) while (std.mem.indexOf(u8, buf[0..used], "\r\n.\r\n") == null) {
@@ -691,12 +791,52 @@ const ScriptedServer = struct {
 };
 
 fn deliverToScript(replies: []const []const u8) !void {
+    return deliverToSlowScript(replies, 0, setup_limit_ms);
+}
+
+fn deliverToSlowScript(replies: []const []const u8, delay_ms: u64, setup_ms: i64) !void {
     var pair: [2]std.posix.socket_t = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPairFailed;
-    const server = try std.Thread.spawn(.{}, ScriptedServer.run, .{ScriptedServer{ .fd = pair[1], .replies = replies }});
+    const server = try std.Thread.spawn(.{}, ScriptedServer.run, .{ScriptedServer{ .fd = pair[1], .replies = replies, .delay_ms = delay_ms }});
     defer server.join();
     defer _ = std.c.close(pair[0]);
-    return deliverOver(std.testing.allocator, pair[0], "me@test.local", "you@test.local", "Subject: hi\r\n\r\nbody\r\n", "test.local", "mx.test.local", false);
+    return deliverOver(std.testing.allocator, pair[0], "me@test.local", "you@test.local", "Subject: hi\r\n\r\nbody\r\n", "test.local", "mx.test.local", false, setup_ms);
+}
+
+test "a server that answers slowly every time is left for later" {
+    const ok = "250 ok\r\n";
+    if (deliverToSlowScript(&.{ ok, ok, ok, "354 go\r\n", ok }, 50, 80)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(mayTryNextServer(err));
+    }
+}
+
+test "a server that reads a message too slowly is given up on" {
+    const SlowReader = struct {
+        fn run(fd: std.posix.socket_t) void {
+            defer _ = std.c.close(fd);
+            var buf: [2048]u8 = undefined;
+            while (std.c.read(fd, &buf, buf.len) > 0) time_compat.sleepMs(10);
+        }
+    };
+    const t = std.testing;
+    var pair: [2]std.posix.socket_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPairFailed;
+    const reader = try std.Thread.spawn(.{}, SlowReader.run, .{pair[1]});
+    defer reader.join();
+    defer {
+        _ = std.c.shutdown(pair[0], std.c.SHUT.RDWR);
+        _ = std.c.close(pair[0]);
+    }
+    const transport: Transport = .{ .plain = pair[0] };
+    const body = try t.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer t.allocator.free(body);
+    @memset(body, 'x');
+    // At this pace the whole of it would take 20 seconds.
+    try t.expectError(error.SocketWriteFailed, transport.writeWithin(body, 200));
+    try t.expectEqual(@as(i64, 120_000), bodyLimitMs(0));
+    try t.expect(bodyLimitMs(32 * 1024 * 1024) < 20 * 60_000);
 }
 
 test "a server that hangs up after taking the message leaves the outcome unknown" {
@@ -714,18 +854,18 @@ test "a server that hangs up after taking the message leaves the outcome unknown
 
 /// Send EHLO (with a HELO fallback) and require a 250. Returns the byte length
 /// of the reply left in `recv_buf` so the caller can scan it for capabilities.
-fn ehlo(allocator: std.mem.Allocator, transport: Transport, our_hostname: []const u8, recv_buf: []u8) !usize {
+fn ehlo(allocator: std.mem.Allocator, transport: Transport, our_hostname: []const u8, recv_buf: []u8, ends_ms: i64) !usize {
     const ehlo_cmd = try std.fmt.allocPrint(allocator, "EHLO {s}\r\n", .{our_hostname});
     defer allocator.free(ehlo_cmd);
     try transport.writeAll(ehlo_cmd);
-    const ehlo_reply = readReply(transport, recv_buf) catch return error.SmtpEhloFailed;
+    const ehlo_reply = readReply(transport, recv_buf, ends_ms) catch return error.SmtpEhloFailed;
     if (ehlo_reply.code == 250) return ehlo_reply.len;
 
     // HELO fallback for non-ESMTP servers.
     const helo_cmd = try std.fmt.allocPrint(allocator, "HELO {s}\r\n", .{our_hostname});
     defer allocator.free(helo_cmd);
     try transport.writeAll(helo_cmd);
-    const helo_reply = readReply(transport, recv_buf) catch return error.SmtpHeloFailed;
+    const helo_reply = readReply(transport, recv_buf, ends_ms) catch return error.SmtpHeloFailed;
     if (helo_reply.code != 250) return error.SmtpHeloFailed;
     return helo_reply.len;
 }

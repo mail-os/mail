@@ -15,6 +15,11 @@ const std = @import("std");
 const socket = @import("../core/socket_compat.zig");
 const tls = @import("tls");
 const webmail_tls = @import("../api/webmail_tls.zig");
+const time_compat = @import("../core/time_compat.zig");
+
+/// The socket timeout restarts with every byte, so the handshake as a whole
+/// needs a limit too.
+const handshake_limit_ms = 60_000;
 
 /// Reuse the plain/TLS read/writeAll stream from the webmail TLS plumbing — the
 /// cipher state is identical whether it came from a server or client handshake.
@@ -46,8 +51,10 @@ fn handshake(conn: socket.Connection, options: tls.config.Client) !Stream {
     var recv_buf: [tls.input_buffer_len]u8 = undefined;
     var send_buf: [tls.output_buffer_len]u8 = undefined;
     var recv_len: usize = 0;
+    const started = time_compat.milliTimestamp();
 
     while (!client.done()) {
+        if (time_compat.milliTimestamp() - started > handshake_limit_ms) return ClientTlsError.HandshakeFailed;
         const result = client.run(recv_buf[0..recv_len], &send_buf) catch {
             return ClientTlsError.HandshakeFailed;
         };
