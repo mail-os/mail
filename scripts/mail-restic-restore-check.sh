@@ -39,10 +39,10 @@ cleanup() {
 trap cleanup EXIT
 
 install -d -m 0700 "${archive_dir}" "${unpack_dir}"
-restic restore latest --tag mail --target "${archive_dir}"
+restic --retry-lock 5m restore latest --tag mail --target "${archive_dir}" --verify
 
 archive="$(find "${archive_dir}" -type f -name 'mail-backup-*.tgz' \
-  -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)"
+  -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')"
 [[ -n "${archive}" && -f "${archive}" ]] || die "restored snapshot has no mail archive"
 tar -tzf "${archive}" >/dev/null
 tar -xzf "${archive}" -C "${unpack_dir}"
