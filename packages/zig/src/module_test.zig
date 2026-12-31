@@ -5,6 +5,7 @@ test {
     _ = @import("core/protocol_test.zig");
     _ = @import("core/logger.zig");
     _ = @import("cli/user_remote.zig");
+    _ = @import("delivery/retry.zig");
     _ = @import("observability/discord.zig");
     _ = @import("storage/database_test.zig");
 }

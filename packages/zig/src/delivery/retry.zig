@@ -332,7 +332,7 @@ fn deliverBounceLocally(s: *State, from_addr: []const u8, failed_to: []const u8,
     const path = std.fmt.allocPrint(s.allocator, "{s}/{d}.{d}.eml", .{ dir, ts, nonce }) catch return;
     defer s.allocator.free(path);
 
-    hosted_limits.write(s.db, s.allocator, mailbox, path, dsn) catch |err| {
+    hosted_limits.writeNotice(s.db, s.allocator, mailbox, path, dsn) catch |err| {
         std.log.err("failed to write DSN for {s}: {}", .{ from_addr, err });
         return;
     };
@@ -388,4 +388,68 @@ test "security: a bounce sender cannot escape the Maildir root" {
     // Any vulnerable write stays inside this owned scratch directory.
     deliverBounceLocally(&s, "../escape@test.local", "recipient@external.test", "permanent failure", "Subject: test\n\nbody", status_gave_up);
     try std.testing.expectError(error.FileNotFound, fs_compat.cwd().access("escape", .{}));
+}
+
+test "a sender with a full mailbox still gets the bounce" {
+    const a = std.testing.allocator;
+    var rnd: [8]u8 = undefined;
+    io_compat.randomBytes(&rnd);
+    const root = try std.fmt.allocPrint(a, "/tmp/mail-bounce-full-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    defer a.free(root);
+    try fs_compat.cwd().makePath(root);
+    defer fs_compat.cwd().deleteTree(root) catch {};
+    var prev: [4096]u8 = undefined;
+    _ = std.c.getcwd(&prev, prev.len) orelse return error.GetCwdFailed;
+    const root_z = try a.dupeSentinel(u8, root, 0);
+    defer a.free(root_z);
+    if (std.c.chdir(root_z.ptr) != 0) return error.ChdirFailed;
+    defer _ = std.c.chdir(@ptrCast(&prev));
+    var db = try database.Database.init(a, ":memory:");
+    defer db.deinit();
+    var change: database.Database.ProvisioningChange = .{
+        .actor = "tenant",
+        .operation_id = "create",
+        .mailbox = "full@test.local",
+        .revision = 1,
+        .quota_bytes = 10,
+        .send_recipients_per_day = 0,
+        .enabled = true,
+        .initial_password_hash = "x",
+        .initial_recovery = "owner@example.net",
+    };
+    _ = try db.applyProvisioning(change);
+    var s = State{
+        .allocator = a,
+        .db = &db,
+        .queue = queue_mod.MessageQueue.init(a),
+        .hostname = "test.local",
+        .extra_local_domains = null,
+        .delivery_method = .ses,
+        .ses_region = "us-east-1",
+        .running = std.atomic.Value(bool).init(false),
+    };
+    defer s.queue.deinit();
+
+    try fs_compat.cwd().makePath("mail/full@test.local/new");
+    try std.testing.expectError(error.HostedStorageFull, hosted_limits.write(&db, a, "full@test.local", "mail/full@test.local/new/1.eml", "Subject: more than ten bytes"));
+    deliverBounceLocally(&s, "full@test.local", "recipient@external.test", "no such user", "Subject: test\n\nbody", status_gave_up);
+    try std.testing.expectEqual(@as(usize, 1), try countFiles("mail/full@test.local/new"));
+
+    // A closed account gets nothing more.
+    change.operation_id = "close";
+    change.revision = 2;
+    change.enabled = false;
+    _ = try db.applyProvisioning(change);
+    try std.testing.expectError(error.HostedRecipientDisabled, hosted_limits.writeNotice(&db, a, "full@test.local", "mail/full@test.local/new/2.eml", "Subject: test"));
+    try std.testing.expectEqual(@as(usize, 1), try countFiles("mail/full@test.local/new"));
+}
+
+fn countFiles(path: [:0]const u8) !usize {
+    const dir = std.c.opendir(path) orelse return error.OpenDirFailed;
+    defer _ = std.c.closedir(dir);
+    var count: usize = 0;
+    while (std.c.readdir(dir)) |entry| {
+        if (entry.name[0] != '.') count += 1;
+    }
+    return count;
 }

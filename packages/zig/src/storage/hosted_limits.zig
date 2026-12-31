@@ -124,6 +124,15 @@ pub fn write(db: ?*db_mod.Database, allocator: std.mem.Allocator, user: []const 
     try writeWithMtime(db, allocator, user, path, data, null);
 }
 
+/// Save a notice from this server even when the mailbox is full. Someone out
+/// of space still has to learn that their mail did not arrive.
+pub fn writeNotice(db: *db_mod.Database, allocator: std.mem.Allocator, user: []const u8, path: []const u8, data: []const u8) !void {
+    db.lockMailboxes();
+    defer db.unlockMailboxes();
+    checkStorage(db, user, data.len, null) catch |err| if (err != error.HostedStorageFull) return err;
+    try durable_maildir.write(allocator, path, data);
+}
+
 pub fn writeWithMtime(db: ?*db_mod.Database, allocator: std.mem.Allocator, user: []const u8, path: []const u8, data: []const u8, mtime: ?i64) !void {
     if (db) |database| database.lockMailboxes();
     defer if (db) |database| database.unlockMailboxes();
