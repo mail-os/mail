@@ -26,6 +26,7 @@
     "build": "cd packages/zig && zig build -Doptimize=ReleaseFast",
     "test": "cd packages/zig && zig build test",
     "test:scripts": "bun test scripts",
+    "interactions:validate": "bun scripts/validate-interactions.ts",
     "fmt": "cd packages/zig && zig fmt src/",
     "fmt:check": "cd packages/zig && zig fmt --check src/",
     "lint": "bunx --bun pickier .",
