@@ -668,9 +668,14 @@ async function verifyMessageSelection(message, child) {
     document.body.append(sample)
     const expected = getComputedStyle(sample)
     const row = node.closest('.wm-message-row') ?? node
+    const target = node.querySelector(selector)
+    for (const element of [row, node, target].filter(Boolean)) {
+      void getComputedStyle(element).color
+      for (const animation of element.getAnimations()) animation.finish()
+    }
     const colors = {
       backgroundMatches: getComputedStyle(row).backgroundColor === expected.backgroundColor,
-      textMatches: getComputedStyle(node.querySelector(selector)).color === expected.color,
+      textMatches: getComputedStyle(target).color === expected.color,
     }
     sample.remove()
     return colors
@@ -2120,7 +2125,12 @@ async function fileLinkJourney(desktop, phone) {
     for (const colorScheme of ['light', 'dark']) {
       await viewer.emulateMedia({ colorScheme })
       const foreground = await downloadButton.evaluate((button) => {
-        return { text: getComputedStyle(button).color, icon: getComputedStyle(button.querySelector('.mail-icon')).color }
+        const icon = button.querySelector('.mail-icon')
+        for (const element of [button, icon].filter(Boolean)) {
+          void getComputedStyle(element).color
+          for (const animation of element.getAnimations()) animation.finish()
+        }
+        return { text: getComputedStyle(button).color, icon: getComputedStyle(icon).color }
       })
       assert.equal(foreground.icon, foreground.text, `The download icon inherits the primary button foreground in ${colorScheme} mode`)
     }
@@ -2929,6 +2939,8 @@ async function mailEventJourney(page, { phone = false, firstCalendar = false } =
     const theme = document.createElement('span')
     theme.style.cssText = 'color:var(--on-primary);background:var(--primary)'
     node.append(theme)
+    void getComputedStyle(node).backgroundColor
+    for (const animation of node.getAnimations()) animation.finish()
     const expected = getComputedStyle(theme)
     const buttonStyle = getComputedStyle(node)
     const usesPrimary = buttonStyle.color === expected.color && buttonStyle.backgroundColor === expected.backgroundColor
