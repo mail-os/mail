@@ -331,7 +331,11 @@ async function desktopDark(browser) {
     if (engine === 'chromium') {
       await page.emulateMedia({ contrast: 'more' })
       const [eventEdge, inputEdge] = await Promise.all([review, slot(page)].map(control =>
-        control.evaluate(node => getComputedStyle(node).borderColor)))
+        control.evaluate((node) => {
+          void getComputedStyle(node).borderColor
+          for (const animation of node.getAnimations()) animation.finish()
+          return getComputedStyle(node).borderColor
+        })))
       assert.equal(eventEdge, inputEdge, 'Increased contrast retains the shared strong event and field outline')
       await capture(page, 'desktop-day-increased-contrast')
 

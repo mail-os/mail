@@ -109,6 +109,8 @@ async function verifySelectedOptionFits(control, clearance = 0) {
 
 async function verifyControlRow(container, selector, height, sameRow = true, minimumCount = 2) {
   const controls = await container.evaluate((group, selector) => Array.from(group.querySelectorAll(selector), (node) => {
+    void getComputedStyle(node).borderColor
+    for (const animation of node.getAnimations()) animation.finish()
     const style = getComputedStyle(node)
     const box = node.getBoundingClientRect()
     const quiet = node.matches('.wm-list-toggle, .wm-action--quiet')
