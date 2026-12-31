@@ -2192,7 +2192,7 @@ dialog.wm-modal::backdrop { background: var(--scrim); }
 .wm-folder:hover:not([aria-current=page]) { background: var(--hover); color: var(--text); }
 .wm-folder:active:not([aria-current=page]) { background: var(--control-pressed); }
 .wm-msg { border-radius: inherit; }
-.wm-msg:hover { background: var(--hover); }
+.wm-msg:hover:not([aria-current=true], .wm-shared-row) { background: var(--hover); }
 .wm-message-row--active .wm-msg:hover { background: transparent; }
 .wm-library-message:hover { background: var(--hover); }
 .wm-back { border-radius: 6px; }
