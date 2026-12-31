@@ -1,6 +1,6 @@
 # Mail Server
 
-A performant, self-hosted mail server written in Zig. Supports SMTP, IMAP, POP3, CalDAV/CardDAV, and more.
+A performant, self-hosted mail server written in Zig. Supports SMTP, IMAP, CalDAV/CardDAV, and more.
 
 ## Project Structure
 
