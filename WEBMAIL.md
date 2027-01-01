@@ -1384,7 +1384,7 @@ backend work.
    3. **Real data**: replace mock handlers with Maildir + SQLite-backed queries
       that stay consistent with IMAP flag semantics.
    4. **A real compose → delivery-queue/SES send path.**
-3. **Tooling decision needed** (see [Open Questions](#open-questions-decisions)):
+3. **Tooling decision needed** (see [Open Questions](#open-questions--decisions)):
    `crosswind` is not installed and `stx` only runs inside devtools' Bun setup.
 
 ---
@@ -1484,7 +1484,7 @@ Set up the skeleton and resolve the open architectural choices so later phases
 don't churn.
 
 **Tasks**
-- [ ] Resolve [Open Questions](#open-questions-decisions): prod serving model,
+- [ ] Resolve [Open Questions](#open-questions--decisions): prod serving model,
       crosswind setup approach, session storage location.
 - [x] Scaffold `packages/webmail` (Bun + `bun-plugin-stx`, `bunfig.toml` with
       `linker = "hoisted"`). stx layout: `pages/`, `layouts/`, `partials/`,
